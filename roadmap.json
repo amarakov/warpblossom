@@ -15,7 +15,7 @@
     },
     {
       "id": "m1-serial-flat-arena-unit-grid-mwpm",
-      "status": "queued",
+      "status": "done",
       "components": [
         "implicit_4_neighbor_planar_and_torus_grid",
         "flat_u32_soa_arena_zero_arc_zero_rwlock",
@@ -27,11 +27,21 @@
       "verification_gate": {
         "oracle": "fusion-blossom 0.2.12",
         "min_random_instances": 1000,
+        "verified_oracle_instances": 1396,
         "lengths": "4..=300",
         "densities": [0.01, 0.1, 0.5],
-        "weight_mismatches_allowed": 0
+        "weight_mismatches_allowed": 0,
+        "weight_mismatches_observed": 0
       },
-      "target_speedup_vs_baseline_serial": "5x_to_15x_single_thread"
+      "target_speedup_vs_baseline_serial": "5x_to_15x_single_thread",
+      "measured_speedup_vs_baseline_serial": {
+        "torus_50pct_L32_to_L300": "12.0x_to_27.9x_single_thread",
+        "planar_50pct_L32_to_L300": "14.0x_to_32.4x_single_thread",
+        "torus_50pct_L300_ms": 203.84,
+        "fusion_blossom_torus_50pct_L300_ms": 5689.43,
+        "torus_50pct_L500_250k_spins_ms": 797.92,
+        "dist1_prematch_collapse_fraction": "0.81_to_0.86"
+      }
     },
     {
       "id": "m2-multicore-2d-tile-fusion",
