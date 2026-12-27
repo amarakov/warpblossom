@@ -78,27 +78,6 @@ fn build_fusion_initializer(topology: Topology) -> SolverInitializer {
     }
 }
 
-fn bench_fusion_cold(topology: Topology, defects: &[NodeId]) -> (u64, f64) {
-    let labeled: Vec<VertexIndex> = defects.iter().map(|d| d.0 as VertexIndex).collect();
-    let handle = std::thread::Builder::new()
-        .stack_size(64 * 1024 * 1024)
-        .spawn(move || {
-            let t0 = Instant::now();
-            let init = build_fusion_initializer(topology);
-            let mut dual = DualModuleSerial::new_empty(&init);
-            let mut primal = PrimalModuleSerialPtr::new_empty(&init);
-            let iface = DualModuleInterfacePtr::new_empty();
-            let syn = SyndromePattern::new_vertices(labeled);
-            primal.solve(&iface, &syn, &mut dual);
-            let _pm = primal.perfect_matching(&iface, &mut dual);
-            let dual_sum = iface.sum_dual_variables();
-            let ms = t0.elapsed().as_secs_f64() * 1000.0;
-            ((dual_sum / 2) as u64, ms)
-        })
-        .expect("spawn fusion thread");
-    handle.join().expect("join fusion thread")
-}
-
 fn bench_fusion_solve_only(topology: Topology, defects: &[NodeId]) -> (u64, f64) {
     let labeled: Vec<VertexIndex> = defects.iter().map(|d| d.0 as VertexIndex).collect();
     let handle = std::thread::Builder::new()
@@ -120,57 +99,43 @@ fn bench_fusion_solve_only(topology: Topology, defects: &[NodeId]) -> (u64, f64)
     handle.join().expect("join fusion thread")
 }
 
-fn bench_warp_cold(topology: Topology, defects: &[NodeId]) -> (u64, f64, usize, u32, u32) {
-    let cfg = SolverConfig {
-        enable_dist1_prematch: true,
-        verify_certificate_debug: false,
-        ..SolverConfig::default()
-    };
+fn bench_warp_solve_only(
+    solver: &mut WarpBlossomSolver,
+    defects: &[NodeId],
+) -> (u64, f64, u32, u32) {
     let t0 = Instant::now();
-    let mut solver =
-        WarpBlossomSolver::new(topology, WeightMode::UnitWeight, cfg).expect("valid solver");
     let sol = solver.solve(defects, None).expect("solve");
     let ms = t0.elapsed().as_secs_f64() * 1000.0;
     (
         sol.total_weight,
         ms,
-        sol.pairs.len(),
         sol.stats.dist1_prematched_pairs,
-        sol.stats.blossoms_created,
+        sol.stats.tile_merge_rounds,
     )
 }
 
-fn bench_warp_solve_only(
-    solver: &mut WarpBlossomSolver,
-    defects: &[NodeId],
-) -> (u64, f64) {
-    let t0 = Instant::now();
-    let sol = solver.solve(defects, None).expect("solve");
-    let ms = t0.elapsed().as_secs_f64() * 1000.0;
-    (sol.total_weight, ms)
-}
-
-fn run_suite(label: &str, is_torus: bool, sizes: &[u32], include_l500_warp: bool) {
-    println!("=== {} (50% dense defects, single-threaded) ===", label);
+fn run_suite(label: &str, is_torus: bool, threads: usize, tile_grid: Option<(u32, u32)>) {
     println!(
-        "{:>5} {:>8} {:>8} | {:>10} {:>10} {:>8} | {:>10} {:>10} {:>8} | {:>7} {:>8}",
+        "=== {} (50% dense defects, 1c vs {}c, tile_grid={:?}) ===",
+        label, threads, tile_grid
+    );
+    println!(
+        "{:>5} {:>9} {:>8} | {:>10} {:>10} {:>10} | {:>8} {:>8} | {:>6} {:>4}",
         "L",
         "N",
         "Defects",
-        "FusCold_ms",
-        "WrpCold_ms",
-        "SpdCold",
-        "FusSlv_ms",
-        "WrpSlv_ms",
-        "SpdSlv",
-        "Pre%",
-        "Blossoms"
+        "Fus1c_ms",
+        "Wrp1c_ms",
+        "Wrp8c_ms",
+        "8c/1c",
+        "8c/Fus",
+        "Cert",
+        "Rnds"
     );
 
-    let mut warp_points: Vec<(f64, f64)> = Vec::new();
-    let mut fusion_points: Vec<(f64, f64)> = Vec::new();
+    let sizes = [64u32, 100, 200, 300, 500, 1000];
 
-    for &l in sizes {
+    for &l in &sizes {
         let topo = if is_torus {
             Topology::TorusGrid2D {
                 width: l,
@@ -183,35 +148,50 @@ fn run_suite(label: &str, is_torus: bool, sizes: &[u32], include_l500_warp: bool
                 boundary_mode: BoundaryMode::Free,
             }
         };
-        let trials = if l <= 64 {
-            5usize
-        } else if l <= 100 {
+        let trials = if l <= 100 {
             3usize
-        } else {
+        } else if l <= 300 {
             2usize
+        } else {
+            1usize
         };
+        let run_fusion = l <= 300;
 
-        let mut rng = ChaCha8Rng::seed_from_u64(0xBE4C_0000 + u64::from(l) + if is_torus { 1 } else { 1000 });
-        let mut solver = WarpBlossomSolver::new(
+        let mut rng = ChaCha8Rng::seed_from_u64(
+            0xBE4C_2000 + u64::from(l) + if is_torus { 1 } else { 1000 },
+        );
+        let mut solver_1c = WarpBlossomSolver::new(
             topo,
             WeightMode::UnitWeight,
             SolverConfig {
+                parallel_threads: 1,
+                tile_grid: None,
                 enable_dist1_prematch: true,
                 verify_certificate_debug: false,
                 ..SolverConfig::default()
             },
         )
-        .expect("solver");
+        .expect("serial solver");
+        let mut solver_mc = WarpBlossomSolver::new(
+            topo,
+            WeightMode::UnitWeight,
+            SolverConfig {
+                parallel_threads: threads,
+                tile_grid,
+                enable_dist1_prematch: true,
+                verify_certificate_debug: false,
+                ..SolverConfig::default()
+            },
+        )
+        .expect("parallel solver");
 
-        let mut sum_fc = 0.0;
-        let mut sum_wc = 0.0;
-        let mut sum_fs = 0.0;
-        let mut sum_ws = 0.0;
+        let mut sum_fus = 0.0;
+        let mut sum_1c = 0.0;
+        let mut sum_mc = 0.0;
         let mut last_defects = 0usize;
-        let mut last_pre_pct = 0.0;
-        let mut last_blossoms = 0u32;
+        let mut last_rounds = 0u32;
 
-        for _ in 0..trials {
+        for t in 0..trials {
             let defects = if is_torus {
                 gen_pm1_spin_glass_torus_defects(&mut rng, l as usize)
             } else {
@@ -219,135 +199,80 @@ fn run_suite(label: &str, is_torus: bool, sizes: &[u32], include_l500_warp: bool
             };
             last_defects = defects.len();
 
-            let (fw_c, fc_ms) = bench_fusion_cold(topo, &defects);
-            let (fw_s, fs_ms) = bench_fusion_solve_only(topo, &defects);
-            assert_eq!(fw_c, fw_s);
+            let (w1, ms_1c, _pre1, _r1) = bench_warp_solve_only(&mut solver_1c, &defects);
+            let (wm, ms_mc, _prem, rounds) = bench_warp_solve_only(&mut solver_mc, &defects);
+            assert_eq!(w1, wm, "1c vs mc weight mismatch at L={}", l);
+            last_rounds = rounds;
 
-            let (ww_c, wc_ms, _pairs, pre, blos) = bench_warp_cold(topo, &defects);
-            let (ww_s, ws_ms) = bench_warp_solve_only(&mut solver, &defects);
-            assert_eq!(ww_c, fw_c, "MISMATCH at L={}", l);
-            assert_eq!(ww_s, fw_c, "MISMATCH at L={}", l);
+            if run_fusion {
+                let (wf, ms_fus) = bench_fusion_solve_only(topo, &defects);
+                assert_eq!(wf, wm, "fusion vs mc weight mismatch at L={}", l);
+                sum_fus += ms_fus;
+            }
 
-            let (sol_cert, cert) = solver
-                .solve_with_certificate(&defects, None)
-                .expect("cert solve");
-            solver
-                .verify_certificate(&defects, None, &sol_cert, &cert)
-                .expect("cert valid");
-            assert_eq!(sol_cert.total_weight, fw_c);
+            if t == 0 {
+                let (sol_cert, cert) = solver_mc
+                    .solve_with_certificate(&defects, None)
+                    .expect("parallel cert solve");
+                solver_mc
+                    .verify_certificate(&defects, None, &sol_cert, &cert)
+                    .expect("parallel cert valid");
+                assert_eq!(sol_cert.total_weight, w1);
+            }
 
-            sum_fc += fc_ms;
-            sum_wc += wc_ms;
-            sum_fs += fs_ms;
-            sum_ws += ws_ms;
-            last_pre_pct = if defects.is_empty() {
-                0.0
-            } else {
-                (f64::from(pre) * 2.0 / (defects.len() as f64)) * 100.0
-            };
-            last_blossoms = blos;
+            sum_1c += ms_1c;
+            sum_mc += ms_mc;
         }
 
-        let fc = sum_fc / (trials as f64);
-        let wc = sum_wc / (trials as f64);
-        let fs = sum_fs / (trials as f64);
-        let ws = sum_ws / (trials as f64);
+        let avg_1c = sum_1c / (trials as f64);
+        let avg_mc = sum_mc / (trials as f64);
         let n = u64::from(l) * u64::from(l);
-        println!(
-            "{:>5} {:>8} {:>8} | {:>10.2} {:>10.2} {:>7.2}x | {:>10.2} {:>10.2} {:>7.2}x | {:>6.1}% {:>8}",
-            l,
-            n,
-            last_defects,
-            fc,
-            wc,
-            fc / wc,
-            fs,
-            ws,
-            fs / ws,
-            last_pre_pct,
-            last_blossoms
-        );
-        warp_points.push((n as f64, ws));
-        fusion_points.push((n as f64, fs));
-    }
 
-    if include_l500_warp {
-        let l = 500u32;
-        let topo = if is_torus {
-            Topology::TorusGrid2D {
-                width: l,
-                height: l,
-            }
+        if run_fusion {
+            let avg_fus = sum_fus / (trials as f64);
+            println!(
+                "{:>5} {:>9} {:>8} | {:>10.2} {:>10.2} {:>10.2} | {:>7.2}x {:>7.2}x | {:>6} {:>4}",
+                l,
+                n,
+                last_defects,
+                avg_fus,
+                avg_1c,
+                avg_mc,
+                avg_1c / avg_mc,
+                avg_fus / avg_mc,
+                "PASS",
+                last_rounds
+            );
         } else {
-            Topology::PlanarGrid2D {
-                width: l,
-                height: l,
-                boundary_mode: BoundaryMode::Free,
-            }
-        };
-        let mut rng = ChaCha8Rng::seed_from_u64(0xBE4C_0500 + if is_torus { 1 } else { 1000 });
-        let defects = if is_torus {
-            gen_pm1_spin_glass_torus_defects(&mut rng, l as usize)
-        } else {
-            gen_planar_50pct_defects(&mut rng, l as usize)
-        };
-        let (ww_c, wc_ms, _pairs, pre, blos) = bench_warp_cold(topo, &defects);
-        let mut solver = WarpBlossomSolver::new(
-            topo,
-            WeightMode::UnitWeight,
-            SolverConfig {
-                enable_dist1_prematch: true,
-                verify_certificate_debug: false,
-                ..SolverConfig::default()
-            },
-        )
-        .expect("solver");
-        let (ww_s, ws_ms) = bench_warp_solve_only(&mut solver, &defects);
-        assert_eq!(ww_c, ww_s);
-        let t_cert = Instant::now();
-        let (sol_cert, cert) = solver
-            .solve_with_certificate(&defects, None)
-            .expect("cert solve L=500");
-        solver
-            .verify_certificate(&defects, None, &sol_cert, &cert)
-            .expect("cert valid L=500");
-        let cert_ms = t_cert.elapsed().as_secs_f64() * 1000.0;
-        let pre_pct = (f64::from(pre) * 2.0 / (defects.len() as f64)) * 100.0;
-        println!(
-            "{:>5} {:>8} {:>8} | {:>10} {:>10.2} {:>8} | {:>10} {:>10.2} {:>8} | {:>6.1}% {:>8} (cert_total={:.1}ms, W={})",
-            l,
-            u64::from(l) * u64::from(l),
-            defects.len(),
-            "-",
-            wc_ms,
-            "-",
-            "-",
-            ws_ms,
-            "-",
-            pre_pct,
-            blos,
-            cert_ms,
-            ww_c
-        );
-        warp_points.push((250_000.0, ws_ms));
+            println!(
+                "{:>5} {:>9} {:>8} | {:>10} {:>10.2} {:>10.2} | {:>7.2}x {:>8} | {:>6} {:>4}",
+                l,
+                n,
+                last_defects,
+                "-",
+                avg_1c,
+                avg_mc,
+                avg_1c / avg_mc,
+                "-",
+                "PASS",
+                last_rounds
+            );
+        }
     }
-
-    if warp_points.len() >= 2 {
-        let (n1, t1) = warp_points[1];
-        let (n2, t2) = *warp_points.last().unwrap();
-        let alpha_w = (t2 / t1).ln() / (n2 / n1).ln();
-        let (fn1, ft1) = fusion_points[1];
-        let (fn2, ft2) = *fusion_points.last().unwrap();
-        let alpha_f = (ft2 / ft1).ln() / (fn2 / fn1).ln();
-        println!(
-            "Empirical scaling exponent alpha (T ~ N^alpha): warpblossom = {:.3}, fusion-blossom = {:.3}\n",
-            alpha_w, alpha_f
-        );
-    }
+    println!();
 }
 
 fn main() {
-    let sizes = [32u32, 64, 100, 200, 300];
-    run_suite("TorusGrid2D +-1 Spin Glass", true, &sizes, true);
-    run_suite("PlanarGrid2D Free 50% Window", false, &sizes, true);
+    let threads = std::env::var("WARP_THREADS")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(8);
+    let tile_grid = std::env::var("WARP_TILES").ok().and_then(|s| {
+        let mut parts = s.split('x');
+        let tx = parts.next()?.parse::<u32>().ok()?;
+        let ty = parts.next()?.parse::<u32>().ok()?;
+        Some((tx, ty))
+    });
+    run_suite("TorusGrid2D +-1 Spin Glass", true, threads, tile_grid);
+    run_suite("PlanarGrid2D Free 50% Window", false, threads, tile_grid);
 }

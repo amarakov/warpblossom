@@ -11,6 +11,7 @@ name = "warpblossom"
 path = "src/lib.rs"
 
 [dependencies]
+rayon = "1.11.0"
 
 [dev-dependencies]
 fusion-blossom = { version = "0.2.12", default-features = false, features = ["remove_blossom_v", "ordered_conflicts", "u32_index", "i32_weight"] }

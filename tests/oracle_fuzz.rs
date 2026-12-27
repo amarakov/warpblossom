@@ -7,8 +7,8 @@ use rand::Rng;
 use rand::SeedableRng;
 use rand_chacha::ChaCha8Rng;
 use warpblossom::{
-    BoundaryMode, GridEdgeWeights, NodeId, SolverConfig, Topology, WarpBlossomSolver, WarpError,
-    WeightMode,
+    BoundaryMode, GridEdgeWeights, MwpmBackend, NodeId, ParallelWarpBlossomBackend,
+    SerialWarpBlossomBackend, SolverConfig, Topology, WarpBlossomSolver, WarpError, WeightMode,
 };
 
 fn fusion_blossom_oracle(
@@ -567,4 +567,439 @@ fn arena_reuse_and_error_handling_and_certificate_rejection() {
             );
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_parallel_instance(
+    topology: Topology,
+    weights: WeightMode,
+    defects: &[NodeId],
+    edge_weights: Option<&GridEdgeWeights>,
+    threads: usize,
+    tile_grid: Option<(u32, u32)>,
+    prematch: bool,
+    verify_oracle: bool,
+) {
+    let serial_cfg = SolverConfig {
+        parallel_threads: 1,
+        tile_grid: None,
+        enable_dist1_prematch: prematch,
+        verify_certificate_debug: true,
+        ..SolverConfig::default()
+    };
+    let mut serial_solver =
+        WarpBlossomSolver::new(topology, weights, serial_cfg).expect("serial solver");
+    let serial_sol = serial_solver
+        .solve(defects, edge_weights)
+        .expect("serial solve");
+
+    let par_cfg = SolverConfig {
+        parallel_threads: threads,
+        tile_grid,
+        enable_dist1_prematch: prematch,
+        verify_certificate_debug: true,
+        ..SolverConfig::default()
+    };
+    let mut par_solver =
+        WarpBlossomSolver::new(topology, weights, par_cfg).expect("parallel solver");
+    let (par_sol, par_cert) = par_solver
+        .solve_with_certificate(defects, edge_weights)
+        .expect("parallel solve_with_certificate");
+    par_solver
+        .verify_certificate(defects, edge_weights, &par_sol, &par_cert)
+        .expect("parallel certificate valid");
+
+    let (w, h) = topology.dimensions();
+    if !defects.is_empty() && w >= 8 && h >= 8 && threads > 1 {
+        assert!(
+            par_sol.stats.tile_merge_rounds > 0,
+            "expected tile_merge_rounds > 0 on {:?} threads={}",
+            topology,
+            threads
+        );
+    }
+
+    assert_eq!(
+        par_sol.total_weight,
+        serial_sol.total_weight,
+        "parallel vs serial weight mismatch on {:?} (threads={}, tile_grid={:?}, prematch={}, defects={})",
+        topology,
+        threads,
+        tile_grid,
+        prematch,
+        defects.len()
+    );
+
+    if verify_oracle {
+        let oracle_w = fusion_blossom_oracle(topology, defects, edge_weights);
+        assert_eq!(
+            par_sol.total_weight,
+            oracle_w,
+            "parallel vs fusion-blossom mismatch on {:?} (threads={}, tile_grid={:?}, defects={})",
+            topology,
+            threads,
+            tile_grid,
+            defects.len()
+        );
+    }
+}
+
+#[test]
+fn parallel_adversarial_and_backend_trait_parity() {
+    let mut rng = ChaCha8Rng::seed_from_u64(0x9A2A_AD01);
+
+    for &(w, h) in &[(16u32, 16u32), (17, 23), (24, 16), (16, 48), (48, 16), (33, 25)] {
+        let n = (w * h) as usize;
+        for &topo in &[
+            Topology::PlanarGrid2D {
+                width: w,
+                height: h,
+                boundary_mode: BoundaryMode::Free,
+            },
+            Topology::PlanarGrid2D {
+                width: w,
+                height: h,
+                boundary_mode: BoundaryMode::OpenBoundaryVirtualNodes,
+            },
+            Topology::TorusGrid2D {
+                width: w,
+                height: h,
+            },
+        ] {
+            let require_even = !topo.has_open_boundary();
+            let defects = gen_random_defects(&mut rng, n, 0.50, require_even);
+            for &threads in &[2usize, 4, 8] {
+                check_parallel_instance(
+                    topo,
+                    WeightMode::UnitWeight,
+                    &defects,
+                    None,
+                    threads,
+                    None,
+                    true,
+                    true,
+                );
+                check_parallel_instance(
+                    topo,
+                    WeightMode::UnitWeight,
+                    &defects,
+                    None,
+                    threads,
+                    None,
+                    false,
+                    true,
+                );
+            }
+        }
+    }
+
+    let topo16 = Topology::TorusGrid2D {
+        width: 16,
+        height: 16,
+    };
+    let all_defects: Vec<NodeId> = (0..256u32).map(NodeId).collect();
+    for &tg in &[
+        Some((2, 1)),
+        Some((1, 2)),
+        Some((2, 2)),
+        Some((4, 2)),
+        Some((2, 4)),
+        Some((4, 4)),
+    ] {
+        check_parallel_instance(
+            topo16,
+            WeightMode::UnitWeight,
+            &all_defects,
+            None,
+            8,
+            tg,
+            true,
+            true,
+        );
+        check_parallel_instance(
+            topo16,
+            WeightMode::UnitWeight,
+            &all_defects,
+            None,
+            8,
+            tg,
+            false,
+            true,
+        );
+    }
+
+    let mut seam_heavy = Vec::new();
+    for y in 0..32u32 {
+        for x in [0u32, 7, 8, 15, 16, 23, 24, 31] {
+            seam_heavy.push(NodeId(y * 32 + x));
+        }
+    }
+    for &topo in &[
+        Topology::TorusGrid2D {
+            width: 32,
+            height: 32,
+        },
+        Topology::PlanarGrid2D {
+            width: 32,
+            height: 32,
+            boundary_mode: BoundaryMode::Free,
+        },
+        Topology::PlanarGrid2D {
+            width: 32,
+            height: 32,
+            boundary_mode: BoundaryMode::OpenBoundaryVirtualNodes,
+        },
+    ] {
+        check_parallel_instance(
+            topo,
+            WeightMode::UnitWeight,
+            &seam_heavy,
+            None,
+            8,
+            Some((4, 2)),
+            false,
+            true,
+        );
+        check_parallel_instance(
+            topo,
+            WeightMode::UnitWeight,
+            &seam_heavy,
+            None,
+            8,
+            Some((4, 4)),
+            true,
+            true,
+        );
+    }
+
+    let mut serial_backend = SerialWarpBlossomBackend::new(SolverConfig::default());
+    let mut par_backend = ParallelWarpBlossomBackend::new(SolverConfig {
+        parallel_threads: 4,
+        ..SolverConfig::default()
+    });
+    assert_eq!(serial_backend.name(), "warpblossom-serial");
+    assert_eq!(par_backend.name(), "warpblossom-parallel");
+    let defects_b = gen_pm1_spin_glass_torus_defects(&mut rng, 32, 32);
+    let topo32 = Topology::TorusGrid2D {
+        width: 32,
+        height: 32,
+    };
+    let sb = serial_backend
+        .solve(topo32, WeightMode::UnitWeight, &defects_b, None)
+        .expect("serial backend");
+    let pb = par_backend
+        .solve(topo32, WeightMode::UnitWeight, &defects_b, None)
+        .expect("parallel backend");
+    assert_eq!(sb.total_weight, pb.total_weight);
+    assert!(pb.stats.tile_merge_rounds > 0);
+}
+
+#[test]
+fn parallel_oracle_fuzz_600_instances_all_topologies_weights_threads() {
+    let mut rng = ChaCha8Rng::seed_from_u64(0x9A2A_F022_0600);
+    let sizes = [16u32, 24, 32, 48, 64];
+    let densities = [0.01f64, 0.10, 0.50];
+    let thread_counts = [2usize, 4, 8];
+    let mut total_checked = 0usize;
+
+    for &l in &sizes {
+        let reps = if l <= 24 {
+            48usize
+        } else if l <= 32 {
+            32usize
+        } else {
+            18usize
+        };
+        let n = (l * l) as usize;
+
+        for &dens in &densities {
+            for r in 0..reps {
+                let topo = match (r + (l as usize)) % 3 {
+                    0 => Topology::PlanarGrid2D {
+                        width: l,
+                        height: l,
+                        boundary_mode: BoundaryMode::Free,
+                    },
+                    1 => Topology::PlanarGrid2D {
+                        width: l,
+                        height: l,
+                        boundary_mode: BoundaryMode::OpenBoundaryVirtualNodes,
+                    },
+                    _ => Topology::TorusGrid2D {
+                        width: l,
+                        height: l,
+                    },
+                };
+                let defects = if topo.is_torus() && (dens - 0.50).abs() < 1e-9 && r % 2 == 0 {
+                    gen_pm1_spin_glass_torus_defects(&mut rng, l as usize, l as usize)
+                } else {
+                    gen_random_defects(&mut rng, n, dens, !topo.has_open_boundary())
+                };
+                let threads = thread_counts[(r + (l as usize)) % thread_counts.len()];
+                let prematch = (r % 4) != 0;
+                check_parallel_instance(
+                    topo,
+                    WeightMode::UnitWeight,
+                    &defects,
+                    None,
+                    threads,
+                    None,
+                    prematch,
+                    true,
+                );
+                total_checked += 1;
+            }
+        }
+    }
+
+    for i in 0..24 {
+        let topo = match i % 3 {
+            0 => Topology::TorusGrid2D {
+                width: 100,
+                height: 100,
+            },
+            1 => Topology::PlanarGrid2D {
+                width: 100,
+                height: 100,
+                boundary_mode: BoundaryMode::Free,
+            },
+            _ => Topology::PlanarGrid2D {
+                width: 100,
+                height: 100,
+                boundary_mode: BoundaryMode::OpenBoundaryVirtualNodes,
+            },
+        };
+        let dens = densities[i % 3];
+        let defects = if topo.is_torus() && (dens - 0.50).abs() < 1e-9 {
+            gen_pm1_spin_glass_torus_defects(&mut rng, 100, 100)
+        } else {
+            gen_random_defects(&mut rng, 10_000, dens, !topo.has_open_boundary())
+        };
+        let threads = thread_counts[i % thread_counts.len()];
+        check_parallel_instance(
+            topo,
+            WeightMode::UnitWeight,
+            &defects,
+            None,
+            threads,
+            None,
+            true,
+            true,
+        );
+        total_checked += 1;
+    }
+
+    for (w, h, is_torus, open_b) in [
+        (16u32, 16u32, false, false),
+        (16, 16, false, true),
+        (16, 16, true, false),
+        (24, 24, true, false),
+        (24, 24, false, false),
+        (24, 24, false, true),
+        (32, 32, true, false),
+        (32, 32, false, false),
+    ] {
+        let topo = if is_torus {
+            Topology::TorusGrid2D {
+                width: w,
+                height: h,
+            }
+        } else {
+            Topology::PlanarGrid2D {
+                width: w,
+                height: h,
+                boundary_mode: if open_b {
+                    BoundaryMode::OpenBoundaryVirtualNodes
+                } else {
+                    BoundaryMode::Free
+                },
+            }
+        };
+        let wu = w as usize;
+        let hu = h as usize;
+        let h_len = if is_torus { hu * wu } else { hu * (wu - 1) };
+        let v_len = if is_torus { hu * wu } else { (hu - 1) * wu };
+
+        for r in 0..12 {
+            let horizontal: Vec<u16> = (0..h_len).map(|_| rng.random_range(1..=9u16)).collect();
+            let vertical: Vec<u16> = (0..v_len).map(|_| rng.random_range(1..=9u16)).collect();
+            let ew = GridEdgeWeights {
+                horizontal,
+                vertical,
+            };
+            let dens = densities[r % 3];
+            let defects = gen_random_defects(&mut rng, wu * hu, dens, !open_b);
+            let threads = thread_counts[r % thread_counts.len()];
+            check_parallel_instance(
+                topo,
+                WeightMode::SmallIntegerWeight { max_edge_weight: 9 },
+                &defects,
+                Some(&ew),
+                threads,
+                None,
+                false,
+                true,
+            );
+            total_checked += 1;
+        }
+    }
+
+    for &l in &[200u32, 300u32] {
+        let lu = l as usize;
+        let torus_defects = gen_pm1_spin_glass_torus_defects(&mut rng, lu, lu);
+        check_parallel_instance(
+            Topology::TorusGrid2D {
+                width: l,
+                height: l,
+            },
+            WeightMode::UnitWeight,
+            &torus_defects,
+            None,
+            8,
+            None,
+            true,
+            true,
+        );
+        total_checked += 1;
+
+        let planar_defects = gen_random_defects(&mut rng, lu * lu, 0.50, true);
+        check_parallel_instance(
+            Topology::PlanarGrid2D {
+                width: l,
+                height: l,
+                boundary_mode: BoundaryMode::Free,
+            },
+            WeightMode::UnitWeight,
+            &planar_defects,
+            None,
+            8,
+            None,
+            true,
+            true,
+        );
+        total_checked += 1;
+
+        let open_defects = gen_random_defects(&mut rng, lu * lu, 0.50, false);
+        check_parallel_instance(
+            Topology::PlanarGrid2D {
+                width: l,
+                height: l,
+                boundary_mode: BoundaryMode::OpenBoundaryVirtualNodes,
+            },
+            WeightMode::UnitWeight,
+            &open_defects,
+            None,
+            8,
+            None,
+            true,
+            true,
+        );
+        total_checked += 1;
+    }
+
+    assert!(
+        total_checked >= 500,
+        "expected >= 500 parallel oracle fuzz instances, ran {}",
+        total_checked
+    );
 }

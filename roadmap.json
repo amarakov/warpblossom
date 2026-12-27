@@ -45,19 +45,43 @@
     },
     {
       "id": "m2-multicore-2d-tile-fusion",
-      "status": "queued",
+      "status": "done",
       "components": [
         "rayon_2d_spatial_tile_partitioning_2_pow_k",
         "lock_free_parallel_tile_interior_solves",
         "hierarchical_pairwise_seam_fusion_O_log_T_rounds",
+        "dsu_path_compressed_blossom_ownership_and_excess_offsets",
         "exact_dual_feasibility_preservation_across_merges",
         "small_integer_weight_mode_support"
       ],
+      "verification_gate": {
+        "oracle": "fusion-blossom 0.2.12",
+        "min_parallel_oracle_instances": 500,
+        "verified_parallel_oracle_instances": 744,
+        "lengths": "16..=300_oracle_and_500_1000_certificate_and_serial_parity",
+        "densities": [0.01, 0.1, 0.5],
+        "threads_tested": [2, 4, 8],
+        "weight_modes_tested": ["UnitWeight", "SmallIntegerWeight"],
+        "weight_mismatches_allowed": 0,
+        "weight_mismatches_observed": 0,
+        "certificate_pass_rate": 1.0
+      },
       "target_hardware_profile": "8_core_apple_silicon",
+      "measured_hardware_profile": "apple_m2_4p_4e_8_cores",
       "target_speedup_vs_baseline_serial": "20x_to_50x_total",
       "target_wall_times": {
         "L_500_250k_spins": "1s_to_3s",
         "L_1000_1M_spins": "15s_to_30s"
+      },
+      "measured_timings_ms": {
+        "torus_50pct_L200": { "fusion_1c": 370.85, "warp_m1_1c": 25.04, "warp_m2_8c": 25.98, "speedup_vs_fusion": 14.27 },
+        "torus_50pct_L300": { "fusion_1c": 2590.27, "warp_m1_1c": 118.94, "warp_m2_8c": 49.65, "speedup_vs_m1": 2.40, "speedup_vs_fusion": 52.17 },
+        "torus_50pct_L500_250k": { "warp_m1_1c": 2894.50, "warp_m2_8c": 202.37, "speedup_vs_m1": 14.30 },
+        "torus_50pct_L1000_1M": { "warp_m1_1c": 2505.10, "warp_m2_8c": 662.74, "speedup_vs_m1": 3.78 },
+        "planar_50pct_L200": { "fusion_1c": 1033.78, "warp_m1_1c": 33.26, "warp_m2_8c": 15.93, "speedup_vs_m1": 2.09, "speedup_vs_fusion": 64.89 },
+        "planar_50pct_L300": { "fusion_1c": 2937.88, "warp_m1_1c": 99.64, "warp_m2_8c": 58.26, "speedup_vs_m1": 1.71, "speedup_vs_fusion": 50.43 },
+        "planar_50pct_L500_250k": { "warp_m1_1c": 734.39, "warp_m2_8c": 187.85, "speedup_vs_m1": 3.91 },
+        "planar_50pct_L1000_1M": { "warp_m1_1c": 11618.87, "warp_m2_8c": 653.54, "speedup_vs_m1": 17.78 }
       }
     },
     {

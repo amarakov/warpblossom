@@ -2,6 +2,7 @@ pub mod arena;
 pub mod bucket_queue;
 pub mod certificate;
 pub mod grid;
+pub mod parallel_blossom;
 pub mod prematch;
 pub mod serial_blossom;
 pub mod traits;
@@ -10,9 +11,11 @@ pub mod types;
 use crate::arena::SolverArena;
 use crate::certificate::verify_primal_dual_certificate;
 use crate::grid::ImplicitGrid;
+use crate::parallel_blossom::{should_use_parallel, solve_parallel};
 use crate::serial_blossom::solve_serial;
 
 pub use crate::grid::ImplicitGrid as GridMetric2D;
+pub use crate::parallel_blossom::ParallelWarpBlossomBackend;
 pub use crate::traits::{DualGridMetric, MwpmBackend};
 pub use crate::types::{
     BlossomDualEntry, BlossomId, BoundaryMode, DualCertificate, DualCoord, GridEdgeWeights,
@@ -25,7 +28,8 @@ pub struct WarpBlossomSolver {
     grid: ImplicitGrid,
     weight_mode: WeightMode,
     config: SolverConfig,
-    arena: SolverArena,
+    arena: Option<SolverArena>,
+    thread_pool: Option<rayon::ThreadPool>,
 }
 
 impl WarpBlossomSolver {
@@ -35,12 +39,31 @@ impl WarpBlossomSolver {
         config: SolverConfig,
     ) -> Result<Self, WarpError> {
         let grid = ImplicitGrid::new(topology)?;
-        let arena = SolverArena::new(grid.num_nodes() as usize, config.bucket_queue_radix);
+        let use_par_default = should_use_parallel(&grid, &config, 1);
+        let arena = if use_par_default {
+            None
+        } else {
+            Some(SolverArena::new(
+                grid.num_nodes() as usize,
+                config.bucket_queue_radix,
+            ))
+        };
+        let thread_pool = if config.parallel_threads > 1
+            && config.parallel_threads != rayon::current_num_threads()
+        {
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(config.parallel_threads)
+                .build()
+                .ok()
+        } else {
+            None
+        };
         Ok(Self {
             grid,
             weight_mode: weights,
             config,
             arena,
+            thread_pool,
         })
     }
 
@@ -64,21 +87,47 @@ impl WarpBlossomSolver {
         &self.grid
     }
 
+    fn solve_internal(
+        &mut self,
+        defects: &[NodeId],
+        edge_weights: Option<&GridEdgeWeights>,
+        build_certificate: bool,
+    ) -> Result<(MatchingSolution, Option<DualCertificate>), WarpError> {
+        if should_use_parallel(&self.grid, &self.config, defects.len()) {
+            solve_parallel(
+                &self.grid,
+                self.weight_mode,
+                &self.config,
+                defects,
+                edge_weights,
+                build_certificate,
+                self.thread_pool.as_ref(),
+            )
+        } else {
+            let n_nodes = self.grid.num_nodes() as usize;
+            let radix = self.config.bucket_queue_radix;
+            let arena = self
+                .arena
+                .get_or_insert_with(|| SolverArena::new(n_nodes, radix));
+            solve_serial(
+                &self.grid,
+                self.weight_mode,
+                &self.config,
+                arena,
+                defects,
+                edge_weights,
+                build_certificate,
+            )
+        }
+    }
+
     pub fn solve(
         &mut self,
         defects: &[NodeId],
         edge_weights: Option<&GridEdgeWeights>,
     ) -> Result<MatchingSolution, WarpError> {
         let verify_debug = cfg!(debug_assertions) && self.config.verify_certificate_debug;
-        let (sol, cert_opt) = solve_serial(
-            &self.grid,
-            self.weight_mode,
-            &self.config,
-            &mut self.arena,
-            defects,
-            edge_weights,
-            verify_debug,
-        )?;
+        let (sol, cert_opt) = self.solve_internal(defects, edge_weights, verify_debug)?;
         if let Some(cert) = cert_opt {
             verify_primal_dual_certificate(
                 &self.grid,
@@ -97,15 +146,7 @@ impl WarpBlossomSolver {
         defects: &[NodeId],
         edge_weights: Option<&GridEdgeWeights>,
     ) -> Result<(MatchingSolution, DualCertificate), WarpError> {
-        let (sol, cert_opt) = solve_serial(
-            &self.grid,
-            self.weight_mode,
-            &self.config,
-            &mut self.arena,
-            defects,
-            edge_weights,
-            true,
-        )?;
+        let (sol, cert_opt) = self.solve_internal(defects, edge_weights, true)?;
         let cert = cert_opt.ok_or(WarpError::CertificateInvalid)?;
         verify_primal_dual_certificate(
             &self.grid,
@@ -204,7 +245,10 @@ impl MwpmBackend for SerialWarpBlossomBackend {
         defects: &[NodeId],
         edge_weights: Option<&GridEdgeWeights>,
     ) -> Result<MatchingSolution, WarpError> {
-        let mut solver = WarpBlossomSolver::new(topology, weights, self.config)?;
+        let mut cfg = self.config;
+        cfg.parallel_threads = 1;
+        cfg.tile_grid = None;
+        let mut solver = WarpBlossomSolver::new(topology, weights, cfg)?;
         solver.solve(defects, edge_weights)
     }
 }
