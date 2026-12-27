@@ -3,6 +3,7 @@
   "name": "warpblossom",
   "version": "0.1.0",
   "edition": "2021",
+  "license": "MIT OR Apache-2.0",
   "purpose": {
     "summary_token": "clean_room_flat_arena_zero_lock_multithreaded_rust_mwpm",
     "domain": "minimum_weight_perfect_matching_dense_2d_dual_grids_and_qec_surface_codes",

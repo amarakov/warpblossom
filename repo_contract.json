@@ -3,7 +3,7 @@
   "comments_allowed": false,
   "unstructured_prose_allowed": false,
   "local_paths_allowed": false,
-  "license_boilerplate_allowed": false,
+  "license": "MIT OR Apache-2.0",
   "markdown_prose_allowed": false,
   "fusion_blossom_runtime_dep_allowed": false,
   "fusion_blossom_dev_oracle_allowed": true,
@@ -23,8 +23,6 @@
   ],
   "forbidden_files": [
     "LICENSE",
-    "LICENSE-MIT",
-    "LICENSE-APACHE",
     "README.md"
   ],
   "forbidden_runtime_src_primitives": [
@@ -37,6 +35,8 @@
     "spec.json",
     "roadmap.json",
     "repo_contract.json",
+    "LICENSE-MIT",
+    "LICENSE-APACHE",
     ".gitignore"
   ],
   "enforcement": {
