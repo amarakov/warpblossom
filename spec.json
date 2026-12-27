@@ -1,0 +1,458 @@
+{
+  "schema": "warpblossom-spec-v1",
+  "name": "warpblossom",
+  "version": "0.1.0",
+  "edition": "2021",
+  "purpose": {
+    "summary_token": "clean_room_flat_arena_zero_lock_multithreaded_rust_mwpm",
+    "domain": "minimum_weight_perfect_matching_dense_2d_dual_grids_and_qec_surface_codes",
+    "target_defect_density_max": 0.5,
+    "exactness": "exact_integer_mwpm_with_primal_dual_certificate"
+  },
+  "relationship_to_phaseloom": {
+    "layout": "standalone_sibling_crate",
+    "imported_by": "phaseloom",
+    "runtime_replaces": "fusion-blossom 0.2.12",
+    "fusion_blossom_policy": {
+      "runtime_dependency_allowed": false,
+      "dev_dependency_allowed": true,
+      "dev_dependency_version": "0.2.12",
+      "dev_dependency_role": [
+        "fuzz_testing_exact_weight_oracle",
+        "benchmark_baseline"
+      ]
+    }
+  },
+  "repo_contract_ref": "repo_contract.json",
+  "roadmap_ref": "roadmap.json",
+  "supported_topologies": {
+    "PlanarGrid2D": {
+      "fields": {
+        "width": "u32",
+        "height": "u32",
+        "boundary_mode": "BoundaryMode"
+      },
+      "boundary_modes": [
+        {
+          "variant": "Free",
+          "semantics": "no_virtual_boundary_nodes_even_defect_count_required",
+          "use_cases": [
+            "khoshbakht_weigel_L_minus_2_windows"
+          ]
+        },
+        {
+          "variant": "OpenBoundaryVirtualNodes",
+          "semantics": "virtual_boundary_nodes_on_open_perimeter_odd_or_even_defects_allowed",
+          "use_cases": [
+            "open_boundary_2d_ising_dual",
+            "qec_rotated_and_unrotated_surface_codes"
+          ]
+        }
+      ],
+      "adjacency": "clamped_4_neighbor_up_down_left_right",
+      "indexing": "id = y * width + x"
+    },
+    "TorusGrid2D": {
+      "fields": {
+        "width": "u32",
+        "height": "u32"
+      },
+      "adjacency": "periodic_wrap_around_4_neighbor_dual_faces",
+      "indexing": "id = y * width + x",
+      "outputs": [
+        "exact_minimum_weight_perfect_matching",
+        "z2_x_z2_homology_winding_bool_pair",
+        "tight_dual_objective_and_ising_upper_bound_U"
+      ]
+    }
+  },
+  "weight_modes": {
+    "UnitWeight": {
+      "target": "pm1_ising_dual_grids_and_unweighted_manhattan_l1",
+      "metric": "manhattan_L1_on_planar_or_periodic_torus",
+      "edge_weight_value": 1,
+      "fast_path": true
+    },
+    "SmallIntegerWeight": {
+      "fields": {
+        "max_edge_weight": "u16"
+      },
+      "target": "general_small_integer_weighted_2d_grids_and_weighted_qec_decoding",
+      "storage": "flat_horizontal_and_vertical_u16_edge_weight_arrays",
+      "requires_non_negative_weights": true
+    }
+  },
+  "core_architectural_pillars": [
+    {
+      "id": "pillar-1-flat-soa-arena",
+      "description_token": "flat_vec_u32_soa_arena_zero_arc_zero_rwlock_zero_per_node_heap_alloc",
+      "forbidden_primitives": [
+        "std::sync::Arc",
+        "parking_lot::RwLock",
+        "std::sync::RwLock",
+        "std::sync::Mutex_in_hot_dual_loop",
+        "per_node_Box_allocation"
+      ],
+      "typed_indices": {
+        "NodeId": "u32",
+        "BlossomId": "u32",
+        "TreeId": "u32",
+        "Sentinel": "u32::MAX"
+      },
+      "memory_layout": "structure_of_arrays_cache_line_friendly_flat_vectors"
+    },
+    {
+      "id": "pillar-2-implicit-4-neighbor-grid",
+      "description_token": "implicit_4_neighbor_dual_grid_adjacency_zero_stored_edge_list",
+      "offsets": {
+        "left": "-1_mod_or_clamped_within_row",
+        "right": "+1_mod_or_clamped_within_row",
+        "up": "-W_mod_or_clamped_within_col",
+        "down": "+W_mod_or_clamped_within_col"
+      },
+      "stored_edge_list_bytes": 0,
+      "notes": "small_integer_weight_mode_stores_only_compact_u16_h_and_v_weight_arrays_no_adjacency_lists"
+    },
+    {
+      "id": "pillar-3-integer-duals-o1-bucket-queues",
+      "description_token": "discrete_integer_duals_with_o1_radix_or_circular_bucket_priority_queues",
+      "dual_types": {
+        "node_dual_y": "i32",
+        "blossom_dual_z": "u32",
+        "internal_scaled_dual": "2x_integer_scaling_to_avoid_half_integers"
+      },
+      "event_queues": [
+        "tight_edge_events_circular_bucket_queue",
+        "blossom_expand_events_circular_bucket_queue"
+      ],
+      "replaces": "global_BinaryHeap_and_lock_contended_conflict_heap",
+      "complexity_per_push_pop": "O(1)_amortized"
+    },
+    {
+      "id": "pillar-4-dense-50pct-distance1-prematch",
+      "description_token": "greedy_immediate_neighbor_pairing_pass_before_alternating_tree_growth",
+      "target_density": "up_to_0.50_spin_glass_frustration_defects",
+      "mechanism": "scan_defects_in_linear_order_pair_adjacent_distance_1_unit_weight_defects_with_y_eq_0_and_tight_edge_dual",
+      "dual_feasibility_preserved": true,
+      "expected_adjacent_collapse_fraction": ">=0.60",
+      "time_complexity": "O(N)"
+    },
+    {
+      "id": "pillar-5-multicore-2d-spatial-tile-fusion",
+      "description_token": "rayon_2d_spatial_tile_partition_lock_free_solve_hierarchical_seam_fusion",
+      "parallel_runtime": "rayon",
+      "partition_scheme": "2^k_spatial_tiles_e_g_4x2_eq_8_tiles_on_8_core_apple_silicon",
+      "phase_1": "solve_tile_interiors_in_parallel_lock_free_with_tile_boundary_slack_preservation",
+      "phase_2": "hierarchical_pairwise_seam_fusion_in_O_log_T_merge_rounds",
+      "invariant": "exact_dual_feasibility_y_u_plus_y_v_plus_sum_blossom_z_le_w_uv_maintained_across_all_merges"
+    },
+    {
+      "id": "pillar-6-incremental-shifted-seam-warm-start",
+      "description_token": "retain_interior_duals_y_v_and_non_crossing_blossoms_across_shifted_kw_or_torus_seams",
+      "state_type": "WarmState",
+      "entrypoint": "re_solve_shifted_window",
+      "mechanism": [
+        "clone_or_reuse_flat_y_v_and_blossom_forest_from_prior_solve",
+        "identify_old_and_new_1d_seam_coordinates",
+        "unmatch_and_dissolve_only_O_L_alternating_paths_and_blossoms_intersecting_old_or_new_seam",
+        "clamp_boundary_adjacent_duals_if_needed_to_restore_dual_feasibility",
+        "re_augment_only_released_defects_locally"
+      ],
+      "expected_additional_speedup_kw_windows_2_to_6": "3x_to_10x"
+    }
+  ],
+  "planned_crate_layout": {
+    "src/lib.rs": "public_api_exports_and_error_types",
+    "src/types.rs": "typed_u32_ids_topology_weight_mode_config_solution_stats_warm_state",
+    "src/grid.rs": "implicit_4_neighbor_planar_and_torus_indexing_and_manhattan_l1",
+    "src/bucket_queue.rs": "o1_radix_and_circular_bucket_event_queues",
+    "src/arena.rs": "flat_soa_node_blossom_tree_arena_zero_arc_zero_rwlock",
+    "src/prematch.rs": "o_n_distance_1_dense_defect_prematching",
+    "src/serial_blossom.rs": "exact_integer_primal_dual_blossom_solver_with_2x_scaling",
+    "src/tile_fusion.rs": "rayon_2d_spatial_tile_partitioning_and_hierarchical_seam_fusion",
+    "src/warm_start.rs": "incremental_shifted_seam_warm_state_and_local_reaugmentation",
+    "src/certificate.rs": "o_e_primal_dual_optimality_and_complementary_slackness_verifier",
+    "src/traits.rs": "DualGridMetric_and_MwpmBackend_traits",
+    "tests/repo_contract.rs": "zero_comment_zero_local_path_zero_fusion_blossom_runtime_dep_check",
+    "tests/oracle_fusion_blossom.rs": "exact_weight_fuzz_parity_against_fusion_blossom_0_2_12",
+    "tests/certificate_props.rs": "adversarial_and_random_primal_dual_certificate_verification",
+    "benches/mwpm_grid.rs": "serial_tile_fusion_warm_start_vs_fusion_blossom_0_2_12"
+  },
+  "public_rust_api_contract": {
+    "newtypes": [
+      { "name": "NodeId", "repr": "repr(transparent)", "definition": "pub struct NodeId(pub u32);", "constants": { "NONE": "u32::MAX" } },
+      { "name": "BlossomId", "repr": "repr(transparent)", "definition": "pub struct BlossomId(pub u32);", "constants": { "NONE": "u32::MAX" } },
+      { "name": "TreeId", "repr": "repr(transparent)", "definition": "pub struct TreeId(pub u32);", "constants": { "NONE": "u32::MAX" } }
+    ],
+    "structs_and_enums": [
+      {
+        "name": "DualCoord",
+        "derives": ["Clone", "Copy", "Debug", "Eq", "PartialEq", "Hash"],
+        "fields": [
+          { "name": "x", "type": "u32" },
+          { "name": "y", "type": "u32" }
+        ]
+      },
+      {
+        "name": "BoundaryMode",
+        "derives": ["Clone", "Copy", "Debug", "Eq", "PartialEq"],
+        "variants": ["Free", "OpenBoundaryVirtualNodes"]
+      },
+      {
+        "name": "Topology",
+        "derives": ["Clone", "Copy", "Debug", "Eq", "PartialEq"],
+        "variants": [
+          { "name": "PlanarGrid2D", "fields": { "width": "u32", "height": "u32", "boundary_mode": "BoundaryMode" } },
+          { "name": "TorusGrid2D", "fields": { "width": "u32", "height": "u32" } }
+        ]
+      },
+      {
+        "name": "WeightMode",
+        "derives": ["Clone", "Copy", "Debug", "Eq", "PartialEq"],
+        "variants": [
+          { "name": "UnitWeight" },
+          { "name": "SmallIntegerWeight", "fields": { "max_edge_weight": "u16" } }
+        ]
+      },
+      {
+        "name": "GridEdgeWeights",
+        "derives": ["Clone", "Debug"],
+        "fields": [
+          { "name": "horizontal", "type": "Vec<u16>" },
+          { "name": "vertical", "type": "Vec<u16>" }
+        ],
+        "invariants": [
+          "planar_horizontal_len_eq_height_times_width_minus_1",
+          "planar_vertical_len_eq_height_minus_1_times_width",
+          "torus_horizontal_len_eq_height_times_width",
+          "torus_vertical_len_eq_height_times_width",
+          "all_weights_le_max_edge_weight"
+        ]
+      },
+      {
+        "name": "SolverConfig",
+        "derives": ["Clone", "Copy", "Debug", "Eq", "PartialEq"],
+        "fields": [
+          { "name": "parallel_threads", "type": "usize", "default": 1 },
+          { "name": "tile_grid", "type": "Option<(u32, u32)>", "default": null },
+          { "name": "enable_dist1_prematch", "type": "bool", "default": true },
+          { "name": "verify_certificate_debug", "type": "bool", "default": true },
+          { "name": "bucket_queue_radix", "type": "usize", "default": 64 },
+          { "name": "warm_start_retain_blossoms", "type": "bool", "default": true }
+        ]
+      },
+      {
+        "name": "SeamAxis",
+        "derives": ["Clone", "Copy", "Debug", "Eq", "PartialEq"],
+        "variants": ["HorizontalY", "VerticalX"]
+      },
+      {
+        "name": "SeamShift",
+        "derives": ["Clone", "Debug", "Eq", "PartialEq"],
+        "fields": [
+          { "name": "axis", "type": "SeamAxis" },
+          { "name": "old_seam_index", "type": "u32" },
+          { "name": "new_seam_index", "type": "u32" },
+          { "name": "dirty_margin", "type": "u32" },
+          { "name": "dirty_nodes", "type": "Vec<NodeId>" }
+        ]
+      },
+      {
+        "name": "MatchedPair",
+        "derives": ["Clone", "Copy", "Debug", "Eq", "PartialEq"],
+        "fields": [
+          { "name": "u", "type": "NodeId" },
+          { "name": "v", "type": "Option<NodeId>" },
+          { "name": "weight", "type": "u32" },
+          { "name": "torus_crossing", "type": "[bool; 2]" }
+        ]
+      },
+      {
+        "name": "SolveStats",
+        "derives": ["Clone", "Copy", "Debug", "Default", "Eq", "PartialEq"],
+        "fields": [
+          { "name": "num_nodes", "type": "u32" },
+          { "name": "num_defects", "type": "u32" },
+          { "name": "dist1_prematched_pairs", "type": "u32" },
+          { "name": "blossoms_created", "type": "u32" },
+          { "name": "blossoms_expanded", "type": "u32" },
+          { "name": "augmentations", "type": "u32" },
+          { "name": "warm_start_unmatched_paths", "type": "u32" },
+          { "name": "tile_merge_rounds", "type": "u32" },
+          { "name": "elapsed_ns", "type": "u64" }
+        ]
+      },
+      {
+        "name": "MatchingSolution",
+        "derives": ["Clone", "Debug", "Eq", "PartialEq"],
+        "fields": [
+          { "name": "total_weight", "type": "u64" },
+          { "name": "dual_objective_2x", "type": "i64" },
+          { "name": "pairs", "type": "Vec<MatchedPair>" },
+          { "name": "homology_winding", "type": "Option<[bool; 2]>" },
+          { "name": "stats", "type": "SolveStats" }
+        ],
+        "invariants": [
+          "dual_objective_2x_eq_2_times_total_weight_at_optimality",
+          "ising_cut_dual_upper_bound_U_eq_total_positive_or_abs_weight_minus_2_times_total_weight",
+          "homology_winding_is_some_iff_topology_is_TorusGrid2D"
+        ]
+      },
+      {
+        "name": "BlossomDualEntry",
+        "derives": ["Clone", "Debug", "Eq", "PartialEq"],
+        "fields": [
+          { "name": "blossom_id", "type": "BlossomId" },
+          { "name": "z_2x", "type": "u32" },
+          { "name": "parent", "type": "BlossomId" },
+          { "name": "member_nodes", "type": "Vec<NodeId>" }
+        ],
+        "invariants": [
+          "odd_cardinality_ge_3",
+          "laminar_nested_family_only",
+          "z_2x_ge_0"
+        ]
+      },
+      {
+        "name": "DualCertificate",
+        "derives": ["Clone", "Debug", "Eq", "PartialEq"],
+        "fields": [
+          { "name": "node_duals_2x", "type": "Vec<i32>" },
+          { "name": "blossom_duals", "type": "Vec<BlossomDualEntry>" },
+          { "name": "primal_weight", "type": "u64" },
+          { "name": "dual_objective_2x", "type": "i64" }
+        ]
+      },
+      {
+        "name": "WarmState",
+        "derives": ["Clone", "Debug"],
+        "visibility": "opaque_fields_crate_internal",
+        "retained_state": [
+          "topology",
+          "weight_mode",
+          "node_duals_2x_flat_vec",
+          "mate_node_flat_vec",
+          "active_non_crossing_blossom_arena",
+          "defect_flags_bitset"
+        ]
+      },
+      {
+        "name": "WarpError",
+        "derives": ["Clone", "Debug", "Eq", "PartialEq"],
+        "variants": [
+          "InvalidDimensions",
+          "OddDefectCount",
+          "OutOfBoundsNode",
+          "DuplicateDefect",
+          "TopologyMismatch",
+          "WeightLengthMismatch",
+          "WeightExceedsBound",
+          "WeightOverflow",
+          "CertificateInvalid"
+        ]
+      }
+    ],
+    "traits": [
+      {
+        "name": "DualGridMetric",
+        "methods": [
+          "fn topology(&self) -> Topology;",
+          "fn num_nodes(&self) -> u32;",
+          "fn coord(&self, id: NodeId) -> DualCoord;",
+          "fn node_id(&self, x: u32, y: u32) -> NodeId;",
+          "fn neighbors_4(&self, id: NodeId) -> [Option<NodeId>; 4];",
+          "fn manhattan_distance(&self, a: NodeId, b: NodeId) -> (u32, [bool; 2]);",
+          "fn edge_weight(&self, a: NodeId, b: NodeId) -> u16;"
+        ]
+      },
+      {
+        "name": "MwpmBackend",
+        "methods": [
+          "fn name(&self) -> &'static str;",
+          "fn solve(&mut self, topology: Topology, weights: WeightMode, defects: &[NodeId], edge_weights: Option<&GridEdgeWeights>) -> Result<MatchingSolution, WarpError>;"
+        ]
+      }
+    ],
+    "primary_solver_type": {
+      "name": "WarpBlossomSolver",
+      "methods": [
+        "pub fn new(topology: Topology, weights: WeightMode, config: SolverConfig) -> Result<Self, WarpError>",
+        "pub fn topology(&self) -> Topology",
+        "pub fn weight_mode(&self) -> WeightMode",
+        "pub fn config(&self) -> &SolverConfig",
+        "pub fn solve(&mut self, defects: &[NodeId], edge_weights: Option<&GridEdgeWeights>) -> Result<MatchingSolution, WarpError>",
+        "pub fn solve_with_warm_state(&mut self, defects: &[NodeId], edge_weights: Option<&GridEdgeWeights>) -> Result<(MatchingSolution, WarmState), WarpError>",
+        "pub fn re_solve_shifted_window(&mut self, warm_state: &WarmState, shift: &SeamShift, new_defects: &[NodeId], new_edge_weights: Option<&GridEdgeWeights>) -> Result<(MatchingSolution, WarmState), WarpError>",
+        "pub fn solve_with_certificate(&mut self, defects: &[NodeId], edge_weights: Option<&GridEdgeWeights>) -> Result<(MatchingSolution, DualCertificate), WarpError>",
+        "pub fn verify_certificate(&self, defects: &[NodeId], edge_weights: Option<&GridEdgeWeights>, solution: &MatchingSolution, certificate: &DualCertificate) -> Result<(), WarpError>"
+      ]
+    }
+  },
+  "dependencies_policy": {
+    "runtime": {
+      "rayon": "allowed_for_2d_tile_fusion_optional_default_feature",
+      "fusion-blossom": "forbidden",
+      "arc_or_rwlock_crates": "forbidden"
+    },
+    "dev_dependencies": {
+      "fusion-blossom": "0.2.12_allowed_oracle_and_benchmark_baseline_only",
+      "serde_json": "allowed_for_repo_contract_json_validation"
+    }
+  },
+  "verification_and_oracle_contract": {
+    "exact_weight_oracle_fuzzing": {
+      "oracle_crate": "fusion-blossom 0.2.12",
+      "min_random_instances": 1000,
+      "topologies": [
+        "PlanarGrid2D_Free",
+        "PlanarGrid2D_OpenBoundaryVirtualNodes",
+        "TorusGrid2D"
+      ],
+      "weight_modes": [
+        "UnitWeight",
+        "SmallIntegerWeight"
+      ],
+      "lengths": {
+        "min": 4,
+        "max": 300
+      },
+      "defect_densities": [
+        0.01,
+        0.1,
+        0.5
+      ],
+      "adversarial_cases": [
+        "all_defect_checkerboard_and_full_grid",
+        "single_defect_pair_adjacent_and_antipodal",
+        "seam_wrapping_torus_odd_and_even_sizes",
+        "nested_blossoms_depth_ge_3",
+        "shifted_kw_window_sequence_consistency_vs_cold_solve"
+      ],
+      "weight_mismatch_tolerance": 0
+    },
+    "primal_dual_certificate_self_check": {
+      "complexity": "O(E)",
+      "enabled_in": [
+        "debug_builds",
+        "all_unit_and_integration_tests",
+        "explicit_solve_with_certificate_calls"
+      ],
+      "checks": [
+        "every_matched_edge_tight_y_u_plus_y_v_plus_sum_z_B_eq_w_uv",
+        "every_grid_edge_dual_feasible_y_u_plus_y_v_plus_sum_z_B_le_w_uv",
+        "all_blossom_duals_z_B_ge_0",
+        "all_blossoms_odd_cardinality_ge_3_and_laminar",
+        "complementary_slackness_active_blossoms_tight_and_full",
+        "dual_objective_2x_eq_2_times_primal_weight",
+        "torus_z2_x_z2_homology_winding_parity_consistent_with_matched_paths"
+      ]
+    },
+    "repo_contract_enforcement": {
+      "enforced_by": "tests/repo_contract.rs",
+      "comments_allowed": false,
+      "local_paths_allowed": false,
+      "unstructured_prose_allowed": false,
+      "fusion_blossom_runtime_dep_allowed": false
+    }
+  }
+}

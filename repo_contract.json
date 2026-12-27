@@ -1,0 +1,47 @@
+{
+  "schema": "warpblossom-repo-contract-v1",
+  "comments_allowed": false,
+  "unstructured_prose_allowed": false,
+  "local_paths_allowed": false,
+  "license_boilerplate_allowed": false,
+  "markdown_prose_allowed": false,
+  "fusion_blossom_runtime_dep_allowed": false,
+  "fusion_blossom_dev_oracle_allowed": true,
+  "oracle_mismatch_tolerance": 0,
+  "forbidden_comment_kinds": [
+    "rust_line_comment",
+    "rust_outer_doc_comment",
+    "rust_inner_doc_comment",
+    "rust_block_comment",
+    "toml_hash_comment",
+    "yaml_hash_comment",
+    "gitignore_hash_comment"
+  ],
+  "forbidden_local_path_classes": [
+    "unix_macos_user_home_prefix",
+    "private_tmp_prefix"
+  ],
+  "forbidden_files": [
+    "LICENSE",
+    "LICENSE-MIT",
+    "LICENSE-APACHE",
+    "README.md"
+  ],
+  "forbidden_runtime_src_primitives": [
+    "std::sync::Arc",
+    "parking_lot::RwLock",
+    "std::sync::RwLock",
+    "fusion_blossom"
+  ],
+  "allowed_top_level_spec_files": [
+    "spec.json",
+    "roadmap.json",
+    "repo_contract.json",
+    ".gitignore"
+  ],
+  "enforcement": {
+    "planned_ci_test": "tests/repo_contract.rs",
+    "json_schema_parse_required": true,
+    "fail_on_any_violation": true
+  }
+}

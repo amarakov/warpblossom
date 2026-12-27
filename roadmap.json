@@ -1,0 +1,79 @@
+{
+  "schema": "warpblossom-roadmap-v1",
+  "repo_contract_ref": "repo_contract.json",
+  "baseline_reference": "fusion-blossom_0.2.12_serial_DualModuleSerial_PrimalModuleSerialPtr",
+  "milestones": [
+    {
+      "id": "m0-spec-and-contract",
+      "status": "done",
+      "deliverables": [
+        "spec.json",
+        "roadmap.json",
+        "repo_contract.json",
+        ".gitignore"
+      ]
+    },
+    {
+      "id": "m1-serial-flat-arena-unit-grid-mwpm",
+      "status": "queued",
+      "components": [
+        "implicit_4_neighbor_planar_and_torus_grid",
+        "flat_u32_soa_arena_zero_arc_zero_rwlock",
+        "o_n_distance_1_dense_defect_prematching",
+        "integer_2x_scaled_duals_with_o1_circular_bucket_queues",
+        "primal_dual_certificate_self_check_o_e",
+        "repo_contract_test_suite"
+      ],
+      "verification_gate": {
+        "oracle": "fusion-blossom 0.2.12",
+        "min_random_instances": 1000,
+        "lengths": "4..=300",
+        "densities": [0.01, 0.1, 0.5],
+        "weight_mismatches_allowed": 0
+      },
+      "target_speedup_vs_baseline_serial": "5x_to_15x_single_thread"
+    },
+    {
+      "id": "m2-multicore-2d-tile-fusion",
+      "status": "queued",
+      "components": [
+        "rayon_2d_spatial_tile_partitioning_2_pow_k",
+        "lock_free_parallel_tile_interior_solves",
+        "hierarchical_pairwise_seam_fusion_O_log_T_rounds",
+        "exact_dual_feasibility_preservation_across_merges",
+        "small_integer_weight_mode_support"
+      ],
+      "target_hardware_profile": "8_core_apple_silicon",
+      "target_speedup_vs_baseline_serial": "20x_to_50x_total",
+      "target_wall_times": {
+        "L_500_250k_spins": "1s_to_3s",
+        "L_1000_1M_spins": "15s_to_30s"
+      }
+    },
+    {
+      "id": "m3-incremental-shifted-seam-warm-start",
+      "status": "queued",
+      "components": [
+        "WarmState_flat_dual_and_laminar_blossom_snapshot",
+        "re_solve_shifted_window_api",
+        "selective_unmatch_of_O_L_seam_crossing_paths_and_blossoms",
+        "local_reaugmentation_preserving_interior_y_v",
+        "consistency_fuzz_test_warm_vs_cold_exact_weight"
+      ],
+      "target_additional_speedup_kw_windows_2_to_6": "3x_to_10x",
+      "target_wall_times": {
+        "L_500_multi_window_CERT_KW": "sub_second"
+      }
+    },
+    {
+      "id": "m4-phaseloom-integration-and-qec-benchmarks",
+      "status": "queued",
+      "components": [
+        "drop_in_replacement_for_fusion_blossom_in_phaseloom",
+        "head_to_head_bench_vs_fusion_blossom_0_2_12",
+        "head_to_head_bench_vs_PyMatching",
+        "comparison_vs_Khoshbakht_Weigel_Blossom_V_published_curves"
+      ]
+    }
+  ]
+}
