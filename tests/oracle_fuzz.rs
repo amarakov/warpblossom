@@ -7,8 +7,9 @@ use rand::Rng;
 use rand::SeedableRng;
 use rand_chacha::ChaCha8Rng;
 use warpblossom::{
-    BoundaryMode, GridEdgeWeights, MwpmBackend, NodeId, ParallelWarpBlossomBackend,
-    SerialWarpBlossomBackend, SolverConfig, Topology, WarpBlossomSolver, WarpError, WeightMode,
+    BoundaryMode, GridEdgeWeights, MwpmBackend, NodeId, ParallelWarpBlossomBackend, SeamAxis,
+    SeamShift, SerialWarpBlossomBackend, SolverConfig, Topology, WarpBlossomSolver, WarpError,
+    WeightMode, WindowPlacement,
 };
 
 fn fusion_blossom_oracle(
@@ -1000,6 +1001,707 @@ fn parallel_oracle_fuzz_600_instances_all_topologies_weights_threads() {
     assert!(
         total_checked >= 500,
         "expected >= 500 parallel oracle fuzz instances, ran {}",
+        total_checked
+    );
+}
+
+struct KwTorusInstance {
+    w: usize,
+    h: usize,
+    horiz_prefer_cut: Vec<bool>,
+    vert_prefer_cut: Vec<bool>,
+}
+
+impl KwTorusInstance {
+    fn random(rng: &mut ChaCha8Rng, w: usize, h: usize) -> Self {
+        let n = w * h;
+        let horiz_prefer_cut: Vec<bool> = (0..n).map(|_| rng.random::<bool>()).collect();
+        let vert_prefer_cut: Vec<bool> = (0..n).map(|_| rng.random::<bool>()).collect();
+        Self {
+            w,
+            h,
+            horiz_prefer_cut,
+            vert_prefer_cut,
+        }
+    }
+
+    fn torus_defects(&self) -> Vec<NodeId> {
+        let w = self.w;
+        let h = self.h;
+        let mut odd = vec![false; w * h];
+        for y in 0..h {
+            let uy = (y + h - 1) % h;
+            for x in 0..w {
+                let lx = (x + w - 1) % w;
+                let u = y * w + x;
+                if self.horiz_prefer_cut[u] {
+                    odd[u] ^= true;
+                    odd[uy * w + x] ^= true;
+                }
+                if self.vert_prefer_cut[u] {
+                    odd[u] ^= true;
+                    odd[y * w + lx] ^= true;
+                }
+            }
+        }
+        odd.into_iter()
+            .enumerate()
+            .filter_map(|(i, b)| b.then_some(NodeId(i as u32)))
+            .collect()
+    }
+
+    fn kw_window_defects_and_eff_h(
+        &self,
+        spins: &[u8],
+        ax: usize,
+        ay: usize,
+    ) -> (Vec<NodeId>, Vec<bool>) {
+        let w = self.w;
+        let h = self.h;
+        let iw = w - 2;
+        let ih = h - 2;
+        let dw = iw + 1;
+        let dh = ih + 1;
+        let mut prefer_cut_eff_h = vec![false; dw * ih];
+        let mut face_odd = vec![false; dw * dh];
+
+        for iy in 0..ih {
+            let ty = (ay + 2 + iy) % h;
+            let row_base = ty * w;
+            for gx in 0..dw {
+                let tx_left = (ax + 1 + gx) % w;
+                let u_left = row_base + tx_left;
+                let mut pref = self.horiz_prefer_cut[u_left];
+                if gx == 0 {
+                    pref ^= spins[u_left] != 0;
+                } else if gx == iw {
+                    let tx_right = (ax + 2 + gx) % w;
+                    pref ^= spins[row_base + tx_right] != 0;
+                }
+                prefer_cut_eff_h[iy * dw + gx] = pref;
+                if pref {
+                    face_odd[iy * dw + gx] ^= true;
+                    face_odd[(iy + 1) * dw + gx] ^= true;
+                }
+            }
+        }
+
+        for gy in 0..dh {
+            let ty_top = (ay + 1 + gy) % h;
+            let top_base = ty_top * w;
+            let ty_bot = (ay + 2 + gy) % h;
+            let bot_base = ty_bot * w;
+            for ix in 0..iw {
+                let tx = (ax + 2 + ix) % w;
+                let u_top = top_base + tx;
+                let mut pref = self.vert_prefer_cut[u_top];
+                if gy == 0 {
+                    pref ^= spins[u_top] != 0;
+                } else if gy == ih {
+                    pref ^= spins[bot_base + tx] != 0;
+                }
+                if pref {
+                    face_odd[gy * dw + ix] ^= true;
+                    face_odd[gy * dw + ix + 1] ^= true;
+                }
+            }
+        }
+
+        let defects: Vec<NodeId> = face_odd
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, b)| b.then_some(NodeId(i as u32)))
+            .collect();
+        assert_eq!(defects.len() % 2, 0);
+        (defects, prefer_cut_eff_h)
+    }
+
+    fn apply_window_solution_to_spins(
+        &self,
+        spins: &mut [u8],
+        ax: usize,
+        ay: usize,
+        prefer_cut_eff_h: &[bool],
+        pairs: &[warpblossom::MatchedPair],
+    ) {
+        let w = self.w;
+        let h = self.h;
+        let iw = w - 2;
+        let ih = h - 2;
+        let dw = iw + 1;
+        let mut repaired_h = vec![false; dw * ih];
+
+        for p in pairs {
+            let f1 = p.u.index();
+            let f2 = p.v.expect("closed window pair").index();
+            let x2 = f2 % dw;
+            let mut y = f1 / dw;
+            let y2 = f2 / dw;
+            while y < y2 {
+                repaired_h[y * dw + x2] ^= true;
+                y += 1;
+            }
+            while y > y2 {
+                y -= 1;
+                repaired_h[y * dw + x2] ^= true;
+            }
+        }
+
+        for iy in 0..ih {
+            let ty = (ay + 2 + iy) % h;
+            let row_h = iy * dw;
+            let mut cur = (prefer_cut_eff_h[row_h] ^ repaired_h[row_h]) as u8;
+            spins[ty * w + (ax + 2) % w] = cur;
+            for ix in 1..iw {
+                cur ^= (prefer_cut_eff_h[row_h + ix] ^ repaired_h[row_h + ix]) as u8;
+                spins[ty * w + (ax + 2 + ix) % w] = cur;
+            }
+        }
+    }
+
+    fn subwindow_defects_l_minus_2(
+        &self,
+        rng: &mut ChaCha8Rng,
+        ox: usize,
+        oy: usize,
+    ) -> Vec<NodeId> {
+        let w = self.w;
+        let h = self.h;
+        let dw = w - 2;
+        let dh = h - 2;
+        let torus_def = self.torus_defects();
+        let mut torus_odd = vec![false; w * h];
+        for d in torus_def {
+            torus_odd[d.index()] = true;
+        }
+        let mut face_odd = vec![false; dw * dh];
+        for gy in 0..dh {
+            let ty = (oy + gy) % h;
+            for gx in 0..dw {
+                let tx = (ox + gx) % w;
+                let mut odd = torus_odd[ty * w + tx];
+                if (gx == 0 || gx + 1 == dw || gy == 0 || gy + 1 == dh)
+                    && rng.random::<f64>() < 0.35
+                {
+                    odd ^= true;
+                }
+                face_odd[gy * dw + gx] = odd;
+            }
+        }
+        let mut defects: Vec<NodeId> = face_odd
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, b)| b.then_some(NodeId(i as u32)))
+            .collect();
+        if (defects.len() & 1) != 0 {
+            let toggle_id = NodeId(0);
+            if let Some(pos) = defects.iter().position(|&d| d == toggle_id) {
+                defects.swap_remove(pos);
+            } else {
+                defects.push(toggle_id);
+            }
+        }
+        defects
+    }
+}
+
+fn mutate_defects_delta(
+    rng: &mut ChaCha8Rng,
+    n: usize,
+    old_defects: &[NodeId],
+    delta_frac: f64,
+    require_even: bool,
+) -> Vec<NodeId> {
+    let mut mask = vec![false; n];
+    for &d in old_defects {
+        mask[d.index()] = true;
+    }
+    let flips = ((n as f64) * delta_frac).round().max(2.0) as usize;
+    for _ in 0..flips {
+        let u = rng.random_range(0..n);
+        mask[u] ^= true;
+    }
+    let mut out: Vec<NodeId> = mask
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, b)| b.then_some(NodeId(i as u32)))
+        .collect();
+    if require_even && (out.len() & 1) != 0 {
+        let u = rng.random_range(0..n) as u32;
+        if let Some(pos) = out.iter().position(|&d| d.0 == u) {
+            out.swap_remove(pos);
+        } else {
+            out.push(NodeId(u));
+        }
+    }
+    out
+}
+
+#[test]
+fn warm_start_edge_cases_and_error_handling() {
+    let mut rng = ChaCha8Rng::seed_from_u64(0xFA12_ED6E);
+    let topo = Topology::TorusGrid2D {
+        width: 16,
+        height: 16,
+    };
+    let mut solver =
+        WarpBlossomSolver::new(topo, WeightMode::UnitWeight, SolverConfig::default())
+            .expect("solver");
+    let defects = gen_pm1_spin_glass_torus_defects(&mut rng, 16, 16);
+    let (sol0, warm0) = solver
+        .solve_with_warm_state(&defects, None)
+        .expect("cold warm_state");
+
+    let (sol_same, warm_same, cert_same) = solver
+        .re_solve_incremental_with_certificate(&warm0, &defects, None)
+        .expect("identical warm solve");
+    solver
+        .verify_certificate(&defects, None, &sol_same, &cert_same)
+        .expect("valid cert");
+    assert_eq!(sol_same.total_weight, sol0.total_weight);
+    assert_eq!(sol_same.stats.warm_start_unmatched_paths, 0);
+    assert!((warm_same.retained_pair_fraction() - 1.0).abs() < 1e-12);
+    assert_eq!(warm_same.released_defects(), 0);
+
+    let mut inverted = Vec::new();
+    let mut is_old = vec![false; 256];
+    for &d in &defects {
+        is_old[d.index()] = true;
+    }
+    for (u, &old) in is_old.iter().enumerate() {
+        if !old {
+            inverted.push(NodeId(u as u32));
+        }
+    }
+    if (inverted.len() & 1) != 0 {
+        inverted.pop();
+    }
+    let (sol_inv, _warm_inv, cert_inv) = solver
+        .re_solve_incremental_with_certificate(&warm0, &inverted, None)
+        .expect("100pct dirty warm solve");
+    solver
+        .verify_certificate(&inverted, None, &sol_inv, &cert_inv)
+        .expect("valid cert");
+    assert_eq!(
+        sol_inv.total_weight,
+        fusion_blossom_oracle(topo, &inverted, None)
+    );
+
+    let (sol_empty, warm_empty, cert_empty) = solver
+        .re_solve_incremental_with_certificate(&warm0, &[], None)
+        .expect("empty warm solve");
+    solver
+        .verify_certificate(&[], None, &sol_empty, &cert_empty)
+        .expect("valid empty cert");
+    assert_eq!(sol_empty.total_weight, 0);
+
+    let (sol_back, _warm_back, cert_back) = solver
+        .re_solve_incremental_with_certificate(&warm_empty, &defects, None)
+        .expect("from empty warm solve");
+    solver
+        .verify_certificate(&defects, None, &sol_back, &cert_back)
+        .expect("valid back cert");
+    assert_eq!(sol_back.total_weight, sol0.total_weight);
+
+    let shift = SeamShift {
+        axis: SeamAxis::VerticalX,
+        old_seam_index: 3,
+        new_seam_index: 9,
+        dirty_margin: 1,
+        dirty_nodes: vec![NodeId(0), NodeId(17)],
+    };
+    let shifted_defects = mutate_defects_delta(&mut rng, 256, &defects, 0.05, true);
+    let (sol_sh, _warm_sh, cert_sh) = solver
+        .re_solve_shifted_window_with_certificate(&warm0, &shift, &shifted_defects, None)
+        .expect("seam shift solve");
+    solver
+        .verify_certificate(&shifted_defects, None, &sol_sh, &cert_sh)
+        .expect("valid shift cert");
+    assert_eq!(
+        sol_sh.total_weight,
+        fusion_blossom_oracle(topo, &shifted_defects, None)
+    );
+
+    let planar_same = Topology::PlanarGrid2D {
+        width: 16,
+        height: 16,
+        boundary_mode: BoundaryMode::Free,
+    };
+    let mut planar_solver =
+        WarpBlossomSolver::new(planar_same, WeightMode::UnitWeight, SolverConfig::default())
+            .expect("planar solver");
+    let (sol_cut, _warm_cut, cert_cut) = planar_solver
+        .re_solve_shifted_window_with_certificate(&warm0, &shift, &shifted_defects, None)
+        .expect("torus to same-size planar");
+    planar_solver
+        .verify_certificate(&shifted_defects, None, &sol_cut, &cert_cut)
+        .expect("valid cut cert");
+    assert_eq!(
+        sol_cut.total_weight,
+        fusion_blossom_oracle(planar_same, &shifted_defects, None)
+    );
+
+    let mut wrong_dim_solver = WarpBlossomSolver::new(
+        Topology::PlanarGrid2D {
+            width: 12,
+            height: 12,
+            boundary_mode: BoundaryMode::Free,
+        },
+        WeightMode::UnitWeight,
+        SolverConfig::default(),
+    )
+    .expect("wrong dim");
+    assert_eq!(
+        wrong_dim_solver
+            .re_solve_shifted_window(&warm0, &shift, &[], None)
+            .unwrap_err(),
+        WarpError::TopologyMismatch
+    );
+
+    let mut wrong_wt_solver = WarpBlossomSolver::new(
+        topo,
+        WeightMode::SmallIntegerWeight { max_edge_weight: 5 },
+        SolverConfig::default(),
+    )
+    .expect("wrong wt");
+    assert_eq!(
+        wrong_wt_solver
+            .re_solve_incremental(&warm0, &[], None)
+            .unwrap_err(),
+        WarpError::TopologyMismatch
+    );
+
+    let (_, planar_no_place) = planar_solver
+        .solve_with_warm_state(&defects, None)
+        .expect("planar cold");
+    assert_eq!(
+        planar_solver
+            .re_solve_window(
+                &planar_no_place,
+                WindowPlacement::from_origin(16, 16, 0, 0),
+                &defects,
+                None
+            )
+            .unwrap_err(),
+        WarpError::TopologyMismatch
+    );
+
+    assert_eq!(
+        solver
+            .re_solve_incremental(&warm0, &[NodeId(0)], None)
+            .unwrap_err(),
+        WarpError::OddDefectCount
+    );
+    assert_eq!(
+        solver
+            .re_solve_incremental(&warm0, &[NodeId(0), NodeId(0)], None)
+            .unwrap_err(),
+        WarpError::DuplicateDefect
+    );
+    assert_eq!(
+        solver
+            .re_solve_incremental(&warm0, &[NodeId(0), NodeId(256)], None)
+            .unwrap_err(),
+        WarpError::OutOfBoundsNode
+    );
+}
+
+#[test]
+fn warm_start_oracle_fuzz_450_instances_kw_windows_and_deltas() {
+    let mut rng = ChaCha8Rng::seed_from_u64(0x3333_F022_0450);
+    let mut total_checked = 0usize;
+
+    let kw_sizes = [10u32, 16, 24, 32, 48, 64, 100, 200];
+    for &l in &kw_sizes {
+        let lu = l as usize;
+        let reps = if l <= 24 {
+            12usize
+        } else if l <= 48 {
+            8usize
+        } else if l <= 64 {
+            5usize
+        } else if l == 100 {
+            4usize
+        } else {
+            1usize
+        };
+        let torus_topo = Topology::TorusGrid2D {
+            width: l,
+            height: l,
+        };
+        let kw_topo = Topology::PlanarGrid2D {
+            width: l - 1,
+            height: l - 1,
+            boundary_mode: BoundaryMode::Free,
+        };
+        let sub_topo = Topology::PlanarGrid2D {
+            width: l - 2,
+            height: l - 2,
+            boundary_mode: BoundaryMode::Free,
+        };
+
+        for r in 0..reps {
+            let inst = KwTorusInstance::random(&mut rng, lu, lu);
+            let torus_def = inst.torus_defects();
+            let torus_threads = if r % 2 == 0 && l >= 16 { 4 } else { 1 };
+            let mut torus_solver = WarpBlossomSolver::new(
+                torus_topo,
+                WeightMode::UnitWeight,
+                SolverConfig {
+                    parallel_threads: torus_threads,
+                    ..SolverConfig::default()
+                },
+            )
+            .expect("torus solver");
+            let (_torus_sol, torus_warm) = torus_solver
+                .solve_with_warm_state(&torus_def, None)
+                .expect("torus warm_state");
+
+            let retain_blossoms = (r % 3) != 2;
+            let mut win_solver = WarpBlossomSolver::new(
+                kw_topo,
+                WeightMode::UnitWeight,
+                SolverConfig {
+                    parallel_threads: if l >= 64 { 4 } else { 1 },
+                    warm_start_retain_blossoms: retain_blossoms,
+                    ..SolverConfig::default()
+                },
+            )
+            .expect("win solver");
+            let mut cold_solver = WarpBlossomSolver::new(
+                kw_topo,
+                WeightMode::UnitWeight,
+                SolverConfig {
+                    parallel_threads: if l >= 64 { 4 } else { 1 },
+                    ..SolverConfig::default()
+                },
+            )
+            .expect("cold solver");
+
+            let mut spins: Vec<u8> = (0..(lu * lu))
+                .map(|_| u8::from(rng.random::<bool>()))
+                .collect();
+            let anchors = [
+                (0usize, 0usize),
+                (lu / 4, lu / 4),
+                (lu / 2, lu / 2),
+                ((3 * lu) / 4, (3 * lu) / 4),
+            ];
+
+            let mut prev_warm = torus_warm.clone();
+            for (win_idx, &(ax, ay)) in anchors.iter().enumerate() {
+                let (w_def, eff_h) = inst.kw_window_defects_and_eff_h(&spins, ax, ay);
+                let placement =
+                    WindowPlacement::from_kw_anchor(l, l, ax as u32, ay as u32);
+                let (warm_sol, next_warm, warm_cert) = win_solver
+                    .re_solve_window_with_certificate(&prev_warm, placement, &w_def, None)
+                    .expect("warm kw window");
+                win_solver
+                    .verify_certificate(&w_def, None, &warm_sol, &warm_cert)
+                    .expect("kw cert valid");
+
+                let cold_sol = cold_solver.solve(&w_def, None).expect("cold kw window");
+                assert_eq!(
+                    warm_sol.total_weight, cold_sol.total_weight,
+                    "KW warm vs cold mismatch at L={} rep={} win={}",
+                    l, r, win_idx
+                );
+                let oracle_w = fusion_blossom_oracle(kw_topo, &w_def, None);
+                assert_eq!(
+                    warm_sol.total_weight, oracle_w,
+                    "KW warm vs fusion mismatch at L={} rep={} win={}",
+                    l, r, win_idx
+                );
+
+                if retain_blossoms && l >= 64 {
+                    assert!(
+                        next_warm.retained_pair_fraction() > 0.70,
+                        "expected >70% retention at L={} win={}, got {:.2}%",
+                        l,
+                        win_idx,
+                        next_warm.retained_pair_fraction() * 100.0
+                    );
+                }
+
+                inst.apply_window_solution_to_spins(&mut spins, ax, ay, &eff_h, &warm_sol.pairs);
+                prev_warm = next_warm;
+                total_checked += 1;
+            }
+
+            if l <= 64 {
+                let ox = rng.random_range(0..lu);
+                let oy = rng.random_range(0..lu);
+                let sub_def = inst.subwindow_defects_l_minus_2(&mut rng, ox, oy);
+                let mut sub_solver = WarpBlossomSolver::new(
+                    sub_topo,
+                    WeightMode::UnitWeight,
+                    SolverConfig::default(),
+                )
+                .expect("sub solver");
+                let placement = WindowPlacement::from_origin(l, l, ox as u32, oy as u32);
+                let (sub_sol, _sub_warm, sub_cert) = sub_solver
+                    .re_solve_window_with_certificate(&torus_warm, placement, &sub_def, None)
+                    .expect("L-2 subwindow warm");
+                sub_solver
+                    .verify_certificate(&sub_def, None, &sub_sol, &sub_cert)
+                    .expect("L-2 cert valid");
+                let cold_sub = sub_solver.solve(&sub_def, None).expect("cold L-2");
+                assert_eq!(sub_sol.total_weight, cold_sub.total_weight);
+                assert_eq!(
+                    sub_sol.total_weight,
+                    fusion_blossom_oracle(sub_topo, &sub_def, None)
+                );
+                total_checked += 1;
+            }
+        }
+    }
+
+    let delta_sizes = [10u32, 16, 24, 32, 48, 64, 100];
+    let deltas = [0.01f64, 0.05, 0.10];
+    for &l in &delta_sizes {
+        let lu = l as usize;
+        let n = lu * lu;
+        let reps = if l <= 32 {
+            9usize
+        } else if l <= 64 {
+            6usize
+        } else {
+            3usize
+        };
+        for r in 0..reps {
+            let topo = match (r + lu) % 3 {
+                0 => Topology::PlanarGrid2D {
+                    width: l,
+                    height: l,
+                    boundary_mode: BoundaryMode::Free,
+                },
+                1 => Topology::PlanarGrid2D {
+                    width: l,
+                    height: l,
+                    boundary_mode: BoundaryMode::OpenBoundaryVirtualNodes,
+                },
+                _ => Topology::TorusGrid2D {
+                    width: l,
+                    height: l,
+                },
+            };
+            let require_even = !topo.has_open_boundary();
+            let base_def = if topo.is_torus() && r % 2 == 0 {
+                gen_pm1_spin_glass_torus_defects(&mut rng, lu, lu)
+            } else {
+                gen_random_defects(&mut rng, n, 0.50, require_even)
+            };
+            let mut solver = WarpBlossomSolver::new(
+                topo,
+                WeightMode::UnitWeight,
+                SolverConfig {
+                    parallel_threads: if r % 2 == 0 && l >= 16 { 4 } else { 1 },
+                    warm_start_retain_blossoms: (r % 4) != 3,
+                    ..SolverConfig::default()
+                },
+            )
+            .expect("delta solver");
+            let (_, mut warm) = solver
+                .solve_with_warm_state(&base_def, None)
+                .expect("base warm");
+            let mut cur_def = base_def;
+
+            for &delta in &deltas {
+                let next_def = mutate_defects_delta(&mut rng, n, &cur_def, delta, require_even);
+                let (w_sol, next_warm, w_cert) = solver
+                    .re_solve_incremental_with_certificate(&warm, &next_def, None)
+                    .expect("delta warm");
+                solver
+                    .verify_certificate(&next_def, None, &w_sol, &w_cert)
+                    .expect("delta cert valid");
+                let cold_sol = solver.solve(&next_def, None).expect("delta cold");
+                assert_eq!(w_sol.total_weight, cold_sol.total_weight);
+                assert_eq!(
+                    w_sol.total_weight,
+                    fusion_blossom_oracle(topo, &next_def, None)
+                );
+                warm = next_warm;
+                cur_def = next_def;
+                total_checked += 1;
+            }
+        }
+    }
+
+    for &(w, h, is_torus, open_b) in &[
+        (12u32, 12u32, false, false),
+        (12, 12, false, true),
+        (12, 12, true, false),
+        (20, 20, true, false),
+        (20, 20, false, false),
+        (20, 20, false, true),
+    ] {
+        let topo = if is_torus {
+            Topology::TorusGrid2D {
+                width: w,
+                height: h,
+            }
+        } else {
+            Topology::PlanarGrid2D {
+                width: w,
+                height: h,
+                boundary_mode: if open_b {
+                    BoundaryMode::OpenBoundaryVirtualNodes
+                } else {
+                    BoundaryMode::Free
+                },
+            }
+        };
+        let wu = w as usize;
+        let hu = h as usize;
+        let h_len = if is_torus { hu * wu } else { hu * (wu - 1) };
+        let v_len = if is_torus { hu * wu } else { (hu - 1) * wu };
+        let wm = WeightMode::SmallIntegerWeight { max_edge_weight: 7 };
+
+        for r in 0..8 {
+            let mut ew = GridEdgeWeights {
+                horizontal: (0..h_len).map(|_| rng.random_range(1..=7u16)).collect(),
+                vertical: (0..v_len).map(|_| rng.random_range(1..=7u16)).collect(),
+            };
+            let base_def = gen_random_defects(&mut rng, wu * hu, 0.35, !open_b);
+            let mut solver = WarpBlossomSolver::new(
+                topo,
+                wm,
+                SolverConfig {
+                    parallel_threads: if r % 2 == 0 { 4 } else { 1 },
+                    ..SolverConfig::default()
+                },
+            )
+            .expect("weighted solver");
+            let (_, warm0) = solver
+                .solve_with_warm_state(&base_def, Some(&ew))
+                .expect("weighted base");
+
+            let new_def = mutate_defects_delta(&mut rng, wu * hu, &base_def, 0.05, !open_b);
+            for _ in 0..5 {
+                let hi = rng.random_range(0..h_len);
+                ew.horizontal[hi] = rng.random_range(1..=7u16);
+                let vi = rng.random_range(0..v_len);
+                ew.vertical[vi] = rng.random_range(1..=7u16);
+            }
+            let (w_sol, _warm1, w_cert) = solver
+                .re_solve_incremental_with_certificate(&warm0, &new_def, Some(&ew))
+                .expect("weighted warm");
+            solver
+                .verify_certificate(&new_def, Some(&ew), &w_sol, &w_cert)
+                .expect("weighted cert valid");
+            let cold_sol = solver.solve(&new_def, Some(&ew)).expect("weighted cold");
+            assert_eq!(w_sol.total_weight, cold_sol.total_weight);
+            assert_eq!(
+                w_sol.total_weight,
+                fusion_blossom_oracle(topo, &new_def, Some(&ew))
+            );
+            total_checked += 1;
+        }
+    }
+
+    assert!(
+        total_checked >= 450,
+        "expected >= 450 warm-start oracle fuzz instances, ran {}",
         total_checked
     );
 }

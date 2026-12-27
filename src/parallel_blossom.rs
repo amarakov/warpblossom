@@ -8,16 +8,17 @@ use crate::types::{
     BlossomDualEntry, BlossomId, DualCertificate, GridEdgeWeights, MatchedPair, MatchingSolution,
     NodeId, SolveStats, SolverConfig, Topology, WarpError, WeightMode,
 };
+use crate::warm_start::WarmArenaSnapshot;
 use crate::WarpBlossomSolver;
 use rayon::prelude::*;
 use std::time::Instant;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct TileRect {
-    x0: u32,
-    x1: u32,
-    y0: u32,
-    y1: u32,
+pub(crate) struct TileRect {
+    pub(crate) x0: u32,
+    pub(crate) x1: u32,
+    pub(crate) y0: u32,
+    pub(crate) y1: u32,
 }
 
 impl TileRect {
@@ -181,7 +182,7 @@ fn tile_dir_weight_2x<const IS_TORUS: bool, const UNIT_WEIGHT: bool>(
 }
 
 #[inline]
-fn seam_cap_2x<const IS_TORUS: bool, const UNIT_WEIGHT: bool>(
+pub(crate) fn seam_cap_2x<const IS_TORUS: bool, const UNIT_WEIGHT: bool>(
     grid: &ImplicitGrid,
     rect: TileRect,
     u_local: u32,
@@ -195,55 +196,55 @@ fn seam_cap_2x<const IS_TORUS: bool, const UNIT_WEIGHT: bool>(
     (w_2x >> 1) & !1
 }
 
-struct TileArena {
-    rect: TileRect,
-    num_nodes: usize,
-    num_defects: u32,
-    owner: Vec<u32>,
-    source_leaf: Vec<u32>,
-    vert_next: Vec<u32>,
-    frozen_excess: Vec<i32>,
-    defect_region: Vec<u32>,
-    leaf_node: Vec<u32>,
-    parent_blossom: Vec<u32>,
-    uf_parent: Vec<u32>,
-    uf_offset: Vec<i32>,
-    state: Vec<u8>,
-    radius_offset: Vec<i32>,
-    owned_head: Vec<u32>,
-    match_region: Vec<u32>,
-    match_my_leaf: Vec<u32>,
-    match_peer_leaf: Vec<u32>,
-    tree_id: Vec<u32>,
-    tree_parent: Vec<u32>,
-    parent_my_leaf: Vec<u32>,
-    parent_peer_leaf: Vec<u32>,
-    tree_next: Vec<u32>,
-    in_tree_list: Vec<u32>,
-    shrink_gen: Vec<u32>,
-    lca_stamp: Vec<u32>,
-    lca_epoch: u32,
-    blossom_span: Vec<(u32, u32)>,
-    blossom_children_pool: Vec<u32>,
-    blossom_edges_pool: Vec<(u32, u32)>,
-    tree_root_region: Vec<u32>,
-    tree_head: Vec<u32>,
-    stalled_roots: Vec<u32>,
-    dfs_stack: Vec<u32>,
-    uf_stack: Vec<(u32, i32)>,
-    path_a: Vec<u32>,
-    path_b: Vec<u32>,
-    new_children: Vec<u32>,
-    new_edges: Vec<(u32, u32)>,
-    requeue_regions: Vec<u32>,
-    edge_queue: CircularBucketQueue<u64>,
-    shrink_queue: CircularBucketQueue<u64>,
-    seam_queue: CircularBucketQueue<u64>,
-    stats: SolveStats,
+pub(crate) struct TileArena {
+    pub(crate) rect: TileRect,
+    pub(crate) num_nodes: usize,
+    pub(crate) num_defects: u32,
+    pub(crate) owner: Vec<u32>,
+    pub(crate) source_leaf: Vec<u32>,
+    pub(crate) vert_next: Vec<u32>,
+    pub(crate) frozen_excess: Vec<i32>,
+    pub(crate) defect_region: Vec<u32>,
+    pub(crate) leaf_node: Vec<u32>,
+    pub(crate) parent_blossom: Vec<u32>,
+    pub(crate) uf_parent: Vec<u32>,
+    pub(crate) uf_offset: Vec<i32>,
+    pub(crate) state: Vec<u8>,
+    pub(crate) radius_offset: Vec<i32>,
+    pub(crate) owned_head: Vec<u32>,
+    pub(crate) match_region: Vec<u32>,
+    pub(crate) match_my_leaf: Vec<u32>,
+    pub(crate) match_peer_leaf: Vec<u32>,
+    pub(crate) tree_id: Vec<u32>,
+    pub(crate) tree_parent: Vec<u32>,
+    pub(crate) parent_my_leaf: Vec<u32>,
+    pub(crate) parent_peer_leaf: Vec<u32>,
+    pub(crate) tree_next: Vec<u32>,
+    pub(crate) in_tree_list: Vec<u32>,
+    pub(crate) shrink_gen: Vec<u32>,
+    pub(crate) lca_stamp: Vec<u32>,
+    pub(crate) lca_epoch: u32,
+    pub(crate) blossom_span: Vec<(u32, u32)>,
+    pub(crate) blossom_children_pool: Vec<u32>,
+    pub(crate) blossom_edges_pool: Vec<(u32, u32)>,
+    pub(crate) tree_root_region: Vec<u32>,
+    pub(crate) tree_head: Vec<u32>,
+    pub(crate) stalled_roots: Vec<u32>,
+    pub(crate) dfs_stack: Vec<u32>,
+    pub(crate) uf_stack: Vec<(u32, i32)>,
+    pub(crate) path_a: Vec<u32>,
+    pub(crate) path_b: Vec<u32>,
+    pub(crate) new_children: Vec<u32>,
+    pub(crate) new_edges: Vec<(u32, u32)>,
+    pub(crate) requeue_regions: Vec<u32>,
+    pub(crate) edge_queue: CircularBucketQueue<u64>,
+    pub(crate) shrink_queue: CircularBucketQueue<u64>,
+    pub(crate) seam_queue: CircularBucketQueue<u64>,
+    pub(crate) stats: SolveStats,
 }
 
 impl TileArena {
-    fn new(rect: TileRect, bucket_radix: usize, defect_cap: usize) -> Self {
+    pub(crate) fn new(rect: TileRect, bucket_radix: usize, defect_cap: usize) -> Self {
         let num_nodes = rect.num_nodes() as usize;
         let reg_cap = defect_cap.saturating_add(defect_cap / 8);
         let q_radix = bucket_radix.max(256);
@@ -296,12 +297,12 @@ impl TileArena {
     }
 
     #[inline]
-    fn is_blossom(&self, r: u32) -> bool {
+    pub(crate) fn is_blossom(&self, r: u32) -> bool {
         self.leaf_node[r as usize] == NONE_U32
     }
 
     #[inline]
-    fn push_region(
+    pub(crate) fn push_region(
         &mut self,
         leaf: u32,
         init_state: u8,
@@ -391,7 +392,7 @@ impl TileArena {
     }
 
     #[inline]
-    fn vertex_top_and_excess(&mut self, v: u32, time: i32) -> (u32, i32) {
+    pub(crate) fn vertex_top_and_excess(&mut self, v: u32, time: i32) -> (u32, i32) {
         let vi = v as usize;
         let own = self.owner[vi];
         if own == NONE_U32 {
@@ -416,7 +417,7 @@ impl TileArena {
     }
 
     #[inline]
-    fn add_to_tree_list(&mut self, tid: u32, r: u32) {
+    pub(crate) fn add_to_tree_list(&mut self, tid: u32, r: u32) {
         let ri = r as usize;
         if self.in_tree_list[ri] == tid {
             return;
@@ -513,21 +514,51 @@ pub fn solve_parallel(
     build_certificate: bool,
     thread_pool: Option<&rayon::ThreadPool>,
 ) -> Result<(MatchingSolution, Option<DualCertificate>), WarpError> {
+    let (sol, cert, _) = solve_parallel_inner(
+        grid,
+        weight_mode,
+        config,
+        defects,
+        edge_weights,
+        build_certificate,
+        false,
+        thread_pool,
+    )?;
+    Ok((sol, cert))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn solve_parallel_inner(
+    grid: &ImplicitGrid,
+    weight_mode: WeightMode,
+    config: &SolverConfig,
+    defects: &[NodeId],
+    edge_weights: Option<&GridEdgeWeights>,
+    build_certificate: bool,
+    build_warm_snapshot: bool,
+    thread_pool: Option<&rayon::ThreadPool>,
+) -> Result<(MatchingSolution, Option<DualCertificate>, Option<WarmArenaSnapshot>), WarpError> {
     grid.validate_edge_weights(weight_mode, edge_weights)?;
     let is_torus = grid.is_torus();
     let open_boundary = grid.has_open_boundary();
     let unit_weight = matches!(weight_mode, WeightMode::UnitWeight);
 
     let run = || match (is_torus, open_boundary, unit_weight) {
-        (true, false, true) => {
-            solve_parallel_typed::<true, false, true>(grid, config, defects, None, build_certificate)
-        }
+        (true, false, true) => solve_parallel_typed::<true, false, true>(
+            grid,
+            config,
+            defects,
+            None,
+            build_certificate,
+            build_warm_snapshot,
+        ),
         (false, false, true) => solve_parallel_typed::<false, false, true>(
             grid,
             config,
             defects,
             None,
             build_certificate,
+            build_warm_snapshot,
         ),
         (false, true, true) => solve_parallel_typed::<false, true, true>(
             grid,
@@ -535,6 +566,7 @@ pub fn solve_parallel(
             defects,
             None,
             build_certificate,
+            build_warm_snapshot,
         ),
         (true, false, false) => solve_parallel_typed::<true, false, false>(
             grid,
@@ -542,6 +574,7 @@ pub fn solve_parallel(
             defects,
             edge_weights,
             build_certificate,
+            build_warm_snapshot,
         ),
         (false, false, false) => solve_parallel_typed::<false, false, false>(
             grid,
@@ -549,6 +582,7 @@ pub fn solve_parallel(
             defects,
             edge_weights,
             build_certificate,
+            build_warm_snapshot,
         ),
         (false, true, false) => solve_parallel_typed::<false, true, false>(
             grid,
@@ -556,6 +590,7 @@ pub fn solve_parallel(
             defects,
             edge_weights,
             build_certificate,
+            build_warm_snapshot,
         ),
         (true, true, _) => Err(WarpError::InvalidDimensions),
     };
@@ -577,7 +612,8 @@ fn solve_parallel_typed<
     defects: &[NodeId],
     edge_weights: Option<&GridEdgeWeights>,
     build_certificate: bool,
-) -> Result<(MatchingSolution, Option<DualCertificate>), WarpError> {
+    build_warm_snapshot: bool,
+) -> Result<(MatchingSolution, Option<DualCertificate>, Option<WarmArenaSnapshot>), WarpError> {
     let start_instant = Instant::now();
     let w = grid.width();
     let h = grid.height();
@@ -611,7 +647,12 @@ fn solve_parallel_typed<
         } else {
             None
         };
-        return Ok((sol, cert));
+        let snap = if build_warm_snapshot {
+            Some(WarmArenaSnapshot::empty(w, h, edge_weights))
+        } else {
+            None
+        };
+        return Ok((sol, cert, snap));
     }
 
     let (tx, ty) = choose_tile_grid(w, h, config);
@@ -700,7 +741,16 @@ fn solve_parallel_typed<
         None
     };
 
-    Ok((sol, cert))
+    let snap = if build_warm_snapshot {
+        Some(WarmArenaSnapshot::from_tile_arena(
+            root_arena,
+            if UNIT_WEIGHT { None } else { edge_weights },
+        ))
+    } else {
+        None
+    };
+
+    Ok((sol, cert, snap))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -960,7 +1010,7 @@ fn prematch_distance_1_tiled(arena: &mut TileArena) -> u32 {
 }
 
 #[inline]
-fn pair_dist1_tiled(arena: &mut TileArena, r1: u32, r2: u32) {
+pub(crate) fn pair_dist1_tiled(arena: &mut TileArena, r1: u32, r2: u32) {
     let i1 = r1 as usize;
     let i2 = r2 as usize;
     arena.state[i1] = STATE_FROZEN;
@@ -1022,7 +1072,7 @@ const fn remap_node_right_x(v: u32, rw: u32, lw: u32, tw: u32) -> u32 {
     }
 }
 
-fn merge_tiles_y(mut top: TileArena, bot: TileArena) -> TileArena {
+pub(crate) fn merge_tiles_y(mut top: TileArena, bot: TileArena) -> TileArena {
     debug_assert_eq!(top.rect.x0, bot.rect.x0);
     debug_assert_eq!(top.rect.x1, bot.rect.x1);
     debug_assert_eq!(top.rect.y1, bot.rect.y0);
@@ -1283,7 +1333,7 @@ fn merge_row_i32(left: &[i32], right: &[i32], lw: usize, rw: usize, th: usize) -
     out
 }
 
-fn merge_tiles_x(mut left: TileArena, right: TileArena) -> TileArena {
+pub(crate) fn merge_tiles_x(mut left: TileArena, right: TileArena) -> TileArena {
     debug_assert_eq!(left.rect.y0, right.rect.y0);
     debug_assert_eq!(left.rect.y1, right.rect.y1);
     debug_assert_eq!(left.rect.x1, right.rect.x0);
@@ -1467,7 +1517,7 @@ fn merge_tiles_x(mut left: TileArena, right: TileArena) -> TileArena {
     left
 }
 
-fn resume_merged_arena<
+pub(crate) fn resume_merged_arena<
     const IS_TORUS: bool,
     const OPEN_BOUNDARY: bool,
     const UNIT_WEIGHT: bool,
@@ -1538,7 +1588,11 @@ fn resume_merged_arena<
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_blossom_loop<const IS_TORUS: bool, const OPEN_BOUNDARY: bool, const UNIT_WEIGHT: bool>(
+pub(crate) fn run_blossom_loop<
+    const IS_TORUS: bool,
+    const OPEN_BOUNDARY: bool,
+    const UNIT_WEIGHT: bool,
+>(
     grid: &ImplicitGrid,
     edge_weights: Option<&GridEdgeWeights>,
     arena: &mut TileArena,
@@ -1621,7 +1675,7 @@ fn run_blossom_loop<const IS_TORUS: bool, const OPEN_BOUNDARY: bool, const UNIT_
 
 #[allow(clippy::too_many_arguments)]
 #[inline]
-fn schedule_outgoing_vertex_tiled<
+pub(crate) fn schedule_outgoing_vertex_tiled<
     const IS_TORUS: bool,
     const OPEN_BOUNDARY: bool,
     const UNIT_WEIGHT: bool,
@@ -2831,7 +2885,7 @@ fn leaf_dual_sum_total_tiled(arena: &TileArena, leaf: u32) -> i32 {
     sum
 }
 
-fn extract_matching_tiled<const IS_TORUS: bool, const UNIT_WEIGHT: bool>(
+pub(crate) fn extract_matching_tiled<const IS_TORUS: bool, const UNIT_WEIGHT: bool>(
     grid: &ImplicitGrid,
     arena: &TileArena,
 ) -> (Vec<MatchedPair>, u64, Option<[bool; 2]>) {
@@ -2933,7 +2987,7 @@ fn extract_matching_tiled<const IS_TORUS: bool, const UNIT_WEIGHT: bool>(
     (pairs, total_weight, homology_winding)
 }
 
-fn compute_dual_objective_2x_tiled(arena: &TileArena) -> i64 {
+pub(crate) fn compute_dual_objective_2x_tiled(arena: &TileArena) -> i64 {
     let mut sum = 0i64;
     for r in 0..arena.state.len() {
         if arena.state[r] != STATE_DEAD {
@@ -2961,7 +3015,7 @@ fn collect_blossom_member_defects_tiled(arena: &TileArena, blossom: u32) -> Vec<
     members
 }
 
-fn build_dual_certificate_tiled(
+pub(crate) fn build_dual_certificate_tiled(
     arena: &TileArena,
     num_nodes: usize,
     primal_weight: u64,

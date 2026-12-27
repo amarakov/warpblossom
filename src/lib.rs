@@ -7,12 +7,16 @@ pub mod prematch;
 pub mod serial_blossom;
 pub mod traits;
 pub mod types;
+pub mod warm_start;
 
 use crate::arena::SolverArena;
 use crate::certificate::verify_primal_dual_certificate;
 use crate::grid::ImplicitGrid;
-use crate::parallel_blossom::{should_use_parallel, solve_parallel};
-use crate::serial_blossom::solve_serial;
+use crate::parallel_blossom::{should_use_parallel, solve_parallel_inner};
+use crate::serial_blossom::solve_serial_inner;
+use crate::warm_start::{
+    build_warm_state_from_snapshot, solve_incremental_warm, solve_window_warm, WarmArenaSnapshot,
+};
 
 pub use crate::grid::ImplicitGrid as GridMetric2D;
 pub use crate::parallel_blossom::ParallelWarpBlossomBackend;
@@ -20,7 +24,7 @@ pub use crate::traits::{DualGridMetric, MwpmBackend};
 pub use crate::types::{
     BlossomDualEntry, BlossomId, BoundaryMode, DualCertificate, DualCoord, GridEdgeWeights,
     MatchedPair, MatchingSolution, NodeId, SeamAxis, SeamShift, SolveStats, SolverConfig,
-    Topology, TreeId, WarmState, WarpError, WeightMode,
+    Topology, TreeId, WarmState, WarpError, WeightMode, WindowPlacement,
 };
 
 #[derive(Debug)]
@@ -92,15 +96,18 @@ impl WarpBlossomSolver {
         defects: &[NodeId],
         edge_weights: Option<&GridEdgeWeights>,
         build_certificate: bool,
-    ) -> Result<(MatchingSolution, Option<DualCertificate>), WarpError> {
+        build_warm_snapshot: bool,
+    ) -> Result<(MatchingSolution, Option<DualCertificate>, Option<WarmArenaSnapshot>), WarpError>
+    {
         if should_use_parallel(&self.grid, &self.config, defects.len()) {
-            solve_parallel(
+            solve_parallel_inner(
                 &self.grid,
                 self.weight_mode,
                 &self.config,
                 defects,
                 edge_weights,
                 build_certificate,
+                build_warm_snapshot,
                 self.thread_pool.as_ref(),
             )
         } else {
@@ -109,7 +116,7 @@ impl WarpBlossomSolver {
             let arena = self
                 .arena
                 .get_or_insert_with(|| SolverArena::new(n_nodes, radix));
-            solve_serial(
+            solve_serial_inner(
                 &self.grid,
                 self.weight_mode,
                 &self.config,
@@ -117,6 +124,7 @@ impl WarpBlossomSolver {
                 defects,
                 edge_weights,
                 build_certificate,
+                build_warm_snapshot,
             )
         }
     }
@@ -127,7 +135,7 @@ impl WarpBlossomSolver {
         edge_weights: Option<&GridEdgeWeights>,
     ) -> Result<MatchingSolution, WarpError> {
         let verify_debug = cfg!(debug_assertions) && self.config.verify_certificate_debug;
-        let (sol, cert_opt) = self.solve_internal(defects, edge_weights, verify_debug)?;
+        let (sol, cert_opt, _) = self.solve_internal(defects, edge_weights, verify_debug, false)?;
         if let Some(cert) = cert_opt {
             verify_primal_dual_certificate(
                 &self.grid,
@@ -146,7 +154,7 @@ impl WarpBlossomSolver {
         defects: &[NodeId],
         edge_weights: Option<&GridEdgeWeights>,
     ) -> Result<(MatchingSolution, DualCertificate), WarpError> {
-        let (sol, cert_opt) = self.solve_internal(defects, edge_weights, true)?;
+        let (sol, cert_opt, _) = self.solve_internal(defects, edge_weights, true, false)?;
         let cert = cert_opt.ok_or(WarpError::CertificateInvalid)?;
         verify_primal_dual_certificate(
             &self.grid,
@@ -181,44 +189,217 @@ impl WarpBlossomSolver {
         defects: &[NodeId],
         edge_weights: Option<&GridEdgeWeights>,
     ) -> Result<(MatchingSolution, WarmState), WarpError> {
-        let (sol, cert) = self.solve_with_certificate(defects, edge_weights)?;
-        let n_nodes = self.grid.num_nodes() as usize;
-        let mut mate_node = vec![NodeId::NONE; n_nodes];
-        for p in &sol.pairs {
-            if let Some(v) = p.v {
-                mate_node[p.u.index()] = v;
-                mate_node[v.index()] = p.u;
-            }
+        let verify_debug = cfg!(debug_assertions) && self.config.verify_certificate_debug;
+        let (sol, cert_opt, snap_opt) =
+            self.solve_internal(defects, edge_weights, verify_debug, true)?;
+        if let Some(cert) = cert_opt {
+            verify_primal_dual_certificate(
+                &self.grid,
+                self.weight_mode,
+                defects,
+                edge_weights,
+                &sol,
+                &cert,
+            )?;
         }
-        let mut defect_flags = vec![0u64; n_nodes.div_ceil(64)];
-        for &d in defects {
-            let idx = d.index();
-            defect_flags[idx >> 6] |= 1u64 << (idx & 63);
-        }
-        let warm = WarmState {
-            topology: self.grid.topology(),
-            weight_mode: self.weight_mode,
-            node_duals_2x: cert.node_duals_2x,
-            mate_node,
-            blossom_duals: cert.blossom_duals,
-            defect_flags,
-        };
+        let snap = snap_opt.ok_or(WarpError::CertificateInvalid)?;
+        let warm = build_warm_state_from_snapshot(
+            self.grid.topology(),
+            self.weight_mode,
+            defects,
+            &sol,
+            snap,
+            None,
+            0,
+            0,
+            0,
+            defects.len() as u32,
+        );
         Ok((sol, warm))
     }
 
     pub fn re_solve_shifted_window(
         &mut self,
         warm_state: &WarmState,
-        _shift: &SeamShift,
+        shift: &SeamShift,
         new_defects: &[NodeId],
         new_edge_weights: Option<&GridEdgeWeights>,
     ) -> Result<(MatchingSolution, WarmState), WarpError> {
-        if warm_state.topology != self.grid.topology()
-            || warm_state.weight_mode != self.weight_mode
-        {
-            return Err(WarpError::TopologyMismatch);
+        let verify_debug = cfg!(debug_assertions) && self.config.verify_certificate_debug;
+        let (sol, next_warm, cert_opt) = solve_incremental_warm(
+            &self.grid,
+            self.weight_mode,
+            &self.config,
+            warm_state,
+            Some(shift),
+            new_defects,
+            new_edge_weights,
+            verify_debug,
+            self.thread_pool.as_ref(),
+        )?;
+        if let Some(cert) = cert_opt {
+            verify_primal_dual_certificate(
+                &self.grid,
+                self.weight_mode,
+                new_defects,
+                new_edge_weights,
+                &sol,
+                &cert,
+            )?;
         }
-        self.solve_with_warm_state(new_defects, new_edge_weights)
+        Ok((sol, next_warm))
+    }
+
+    pub fn re_solve_shifted_window_with_certificate(
+        &mut self,
+        warm_state: &WarmState,
+        shift: &SeamShift,
+        new_defects: &[NodeId],
+        new_edge_weights: Option<&GridEdgeWeights>,
+    ) -> Result<(MatchingSolution, WarmState, DualCertificate), WarpError> {
+        let (sol, next_warm, cert_opt) = solve_incremental_warm(
+            &self.grid,
+            self.weight_mode,
+            &self.config,
+            warm_state,
+            Some(shift),
+            new_defects,
+            new_edge_weights,
+            true,
+            self.thread_pool.as_ref(),
+        )?;
+        let cert = cert_opt.ok_or(WarpError::CertificateInvalid)?;
+        verify_primal_dual_certificate(
+            &self.grid,
+            self.weight_mode,
+            new_defects,
+            new_edge_weights,
+            &sol,
+            &cert,
+        )?;
+        Ok((sol, next_warm, cert))
+    }
+
+    pub fn re_solve_incremental(
+        &mut self,
+        warm_state: &WarmState,
+        new_defects: &[NodeId],
+        new_edge_weights: Option<&GridEdgeWeights>,
+    ) -> Result<(MatchingSolution, WarmState), WarpError> {
+        let verify_debug = cfg!(debug_assertions) && self.config.verify_certificate_debug;
+        let (sol, next_warm, cert_opt) = solve_incremental_warm(
+            &self.grid,
+            self.weight_mode,
+            &self.config,
+            warm_state,
+            None,
+            new_defects,
+            new_edge_weights,
+            verify_debug,
+            self.thread_pool.as_ref(),
+        )?;
+        if let Some(cert) = cert_opt {
+            verify_primal_dual_certificate(
+                &self.grid,
+                self.weight_mode,
+                new_defects,
+                new_edge_weights,
+                &sol,
+                &cert,
+            )?;
+        }
+        Ok((sol, next_warm))
+    }
+
+    pub fn re_solve_incremental_with_certificate(
+        &mut self,
+        warm_state: &WarmState,
+        new_defects: &[NodeId],
+        new_edge_weights: Option<&GridEdgeWeights>,
+    ) -> Result<(MatchingSolution, WarmState, DualCertificate), WarpError> {
+        let (sol, next_warm, cert_opt) = solve_incremental_warm(
+            &self.grid,
+            self.weight_mode,
+            &self.config,
+            warm_state,
+            None,
+            new_defects,
+            new_edge_weights,
+            true,
+            self.thread_pool.as_ref(),
+        )?;
+        let cert = cert_opt.ok_or(WarpError::CertificateInvalid)?;
+        verify_primal_dual_certificate(
+            &self.grid,
+            self.weight_mode,
+            new_defects,
+            new_edge_weights,
+            &sol,
+            &cert,
+        )?;
+        Ok((sol, next_warm, cert))
+    }
+
+    pub fn re_solve_window(
+        &mut self,
+        warm_state: &WarmState,
+        new_placement: WindowPlacement,
+        new_defects: &[NodeId],
+        new_edge_weights: Option<&GridEdgeWeights>,
+    ) -> Result<(MatchingSolution, WarmState), WarpError> {
+        let verify_debug = cfg!(debug_assertions) && self.config.verify_certificate_debug;
+        let (sol, next_warm, cert_opt) = solve_window_warm(
+            &self.grid,
+            self.weight_mode,
+            &self.config,
+            warm_state,
+            new_placement,
+            new_defects,
+            new_edge_weights,
+            verify_debug,
+            self.thread_pool.as_ref(),
+        )?;
+        if let Some(cert) = cert_opt {
+            verify_primal_dual_certificate(
+                &self.grid,
+                self.weight_mode,
+                new_defects,
+                new_edge_weights,
+                &sol,
+                &cert,
+            )?;
+        }
+        Ok((sol, next_warm))
+    }
+
+    pub fn re_solve_window_with_certificate(
+        &mut self,
+        warm_state: &WarmState,
+        new_placement: WindowPlacement,
+        new_defects: &[NodeId],
+        new_edge_weights: Option<&GridEdgeWeights>,
+    ) -> Result<(MatchingSolution, WarmState, DualCertificate), WarpError> {
+        let (sol, next_warm, cert_opt) = solve_window_warm(
+            &self.grid,
+            self.weight_mode,
+            &self.config,
+            warm_state,
+            new_placement,
+            new_defects,
+            new_edge_weights,
+            true,
+            self.thread_pool.as_ref(),
+        )?;
+        let cert = cert_opt.ok_or(WarpError::CertificateInvalid)?;
+        verify_primal_dual_certificate(
+            &self.grid,
+            self.weight_mode,
+            new_defects,
+            new_edge_weights,
+            &sol,
+            &cert,
+        )?;
+        Ok((sol, next_warm, cert))
     }
 }
 

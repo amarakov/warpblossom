@@ -1,3 +1,4 @@
+use crate::warm_start::WarmArenaSnapshot;
 use std::fmt;
 
 #[repr(transparent)]
@@ -201,6 +202,46 @@ pub struct DualCertificate {
     pub dual_objective_2x: i64,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct WindowPlacement {
+    pub torus_width: u32,
+    pub torus_height: u32,
+    pub origin_x: u32,
+    pub origin_y: u32,
+}
+
+impl WindowPlacement {
+    #[inline]
+    pub const fn from_origin(
+        torus_width: u32,
+        torus_height: u32,
+        origin_x: u32,
+        origin_y: u32,
+    ) -> Self {
+        Self {
+            torus_width,
+            torus_height,
+            origin_x: origin_x % torus_width,
+            origin_y: origin_y % torus_height,
+        }
+    }
+
+    #[inline]
+    pub const fn from_kw_anchor(
+        torus_width: u32,
+        torus_height: u32,
+        anchor_x: u32,
+        anchor_y: u32,
+    ) -> Self {
+        Self {
+            torus_width,
+            torus_height,
+            origin_x: (anchor_x + 1) % torus_width,
+            origin_y: (anchor_y + 1) % torus_height,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct WarmState {
     pub(crate) topology: Topology,
@@ -209,6 +250,12 @@ pub struct WarmState {
     pub(crate) mate_node: Vec<NodeId>,
     pub(crate) blossom_duals: Vec<BlossomDualEntry>,
     pub(crate) defect_flags: Vec<u64>,
+    pub(crate) placement: Option<WindowPlacement>,
+    pub(crate) snapshot: WarmArenaSnapshot,
+    pub(crate) last_retained_pairs: u32,
+    pub(crate) last_dissolved_pairs: u32,
+    pub(crate) last_retained_defects: u32,
+    pub(crate) last_released_defects: u32,
 }
 
 impl WarmState {
@@ -240,6 +287,47 @@ impl WarmState {
     #[inline]
     pub fn defect_flags(&self) -> &[u64] {
         &self.defect_flags
+    }
+
+    #[inline]
+    pub fn placement(&self) -> Option<WindowPlacement> {
+        self.placement
+    }
+
+    #[inline]
+    pub fn with_placement(mut self, placement: WindowPlacement) -> Self {
+        self.placement = Some(placement);
+        self
+    }
+
+    #[inline]
+    pub fn retained_pairs(&self) -> u32 {
+        self.last_retained_pairs
+    }
+
+    #[inline]
+    pub fn dissolved_pairs(&self) -> u32 {
+        self.last_dissolved_pairs
+    }
+
+    #[inline]
+    pub fn retained_defects(&self) -> u32 {
+        self.last_retained_defects
+    }
+
+    #[inline]
+    pub fn released_defects(&self) -> u32 {
+        self.last_released_defects
+    }
+
+    #[inline]
+    pub fn retained_pair_fraction(&self) -> f64 {
+        let total = u64::from(self.last_retained_pairs) + u64::from(self.last_dissolved_pairs);
+        if total == 0 {
+            1.0
+        } else {
+            (self.last_retained_pairs as f64) / (total as f64)
+        }
     }
 }
 

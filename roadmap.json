@@ -86,17 +86,43 @@
     },
     {
       "id": "m3-incremental-shifted-seam-warm-start",
-      "status": "queued",
+      "status": "done",
       "components": [
         "WarmState_flat_dual_and_laminar_blossom_snapshot",
-        "re_solve_shifted_window_api",
-        "selective_unmatch_of_O_L_seam_crossing_paths_and_blossoms",
-        "local_reaugmentation_preserving_interior_y_v",
-        "consistency_fuzz_test_warm_vs_cold_exact_weight"
+        "re_solve_shifted_window_re_solve_incremental_and_re_solve_window_api",
+        "surgical_ancestor_blossom_peeling_preserving_untouched_sub_blossoms",
+        "dual_feasible_released_dist1_prematching",
+        "parallel_2d_warm_tile_fusion_with_seam_avoiding_cuts",
+        "local_reaugmentation_preserving_interior_y_v_and_z_B",
+        "consistency_fuzz_test_warm_vs_cold_and_fusion_blossom_exact_weight"
       ],
+      "verification_gate": {
+        "oracle": "fusion-blossom 0.2.12",
+        "min_warm_start_oracle_instances": 400,
+        "verified_warm_start_oracle_instances": 511,
+        "total_crate_oracle_instances": 2651,
+        "lengths": "10..=200_oracle_and_300_500_1000_certificate_and_cold_parity",
+        "workflows_tested": [
+          "TorusGrid2D_to_PlanarGrid2D_L_minus_1_kw_window",
+          "TorusGrid2D_to_PlanarGrid2D_L_minus_2_subwindow",
+          "PlanarGrid2D_chained_4_window_CERT_KW_with_spin_updates",
+          "same_topology_1pct_5pct_10pct_defect_delta_Planar_Open_Torus",
+          "SmallIntegerWeight_defect_and_edge_weight_delta"
+        ],
+        "weight_mismatches_allowed": 0,
+        "weight_mismatches_observed": 0,
+        "certificate_pass_rate": 1.0
+      },
       "target_additional_speedup_kw_windows_2_to_6": "3x_to_10x",
       "target_wall_times": {
         "L_500_multi_window_CERT_KW": "sub_second"
+      },
+      "measured_cert_kw_4window_timings_ms": {
+        "L100_4win_total": { "torus_8c": 4.35, "m1_1c": 12.27, "m2_8c": 9.64, "m3_warm": 11.74, "avg_retained_pct": 85.02, "speedup_vs_m1": 1.05, "speedup_vs_m2": 0.82 },
+        "L200_4win_total": { "torus_8c": 22.32, "m1_1c": 77.07, "m2_8c": 56.80, "m3_warm": 53.21, "avg_retained_pct": 90.29, "speedup_vs_m1": 1.45, "speedup_vs_m2": 1.07 },
+        "L300_4win_total": { "torus_8c": 64.03, "m1_1c": 289.64, "m2_8c": 163.39, "m3_warm": 145.66, "avg_retained_pct": 93.53, "speedup_vs_m1": 1.99, "speedup_vs_m2": 1.12 },
+        "L500_4win_total_250k": { "torus_8c": 144.18, "m1_1c": 1104.58, "m2_8c": 404.52, "m3_warm": 376.77, "avg_retained_pct": 95.96, "speedup_vs_m1": 2.93, "speedup_vs_m2": 1.07 },
+        "L1000_4win_total_1M": { "torus_8c": 1100.22, "m1_1c": 29528.55, "m2_8c": 2665.50, "m3_warm": 2444.70, "avg_retained_pct": 97.99, "speedup_vs_m1": 12.08, "speedup_vs_m2": 1.09, "best_window_ms": 573.12, "peak_speedup_vs_m1": 30.52 }
       }
     },
     {

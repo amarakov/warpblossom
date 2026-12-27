@@ -8,6 +8,7 @@ use crate::types::{
     BlossomDualEntry, BlossomId, DualCertificate, GridEdgeWeights, MatchedPair, MatchingSolution,
     NodeId, SolveStats, SolverConfig, WarpError, WeightMode,
 };
+use crate::warm_start::WarmArenaSnapshot;
 use std::time::Instant;
 
 #[inline]
@@ -49,21 +50,63 @@ pub fn solve_serial(
     edge_weights: Option<&GridEdgeWeights>,
     build_certificate: bool,
 ) -> Result<(MatchingSolution, Option<DualCertificate>), WarpError> {
+    let (sol, cert, _) = solve_serial_inner(
+        grid,
+        weight_mode,
+        config,
+        arena,
+        defects,
+        edge_weights,
+        build_certificate,
+        false,
+    )?;
+    Ok((sol, cert))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn solve_serial_inner(
+    grid: &ImplicitGrid,
+    weight_mode: WeightMode,
+    config: &SolverConfig,
+    arena: &mut SolverArena,
+    defects: &[NodeId],
+    edge_weights: Option<&GridEdgeWeights>,
+    build_certificate: bool,
+    build_warm_snapshot: bool,
+) -> Result<(MatchingSolution, Option<DualCertificate>, Option<WarmArenaSnapshot>), WarpError> {
     grid.validate_edge_weights(weight_mode, edge_weights)?;
     let is_torus = grid.is_torus();
     let open_boundary = grid.has_open_boundary();
     let unit_weight = matches!(weight_mode, WeightMode::UnitWeight);
 
     match (is_torus, open_boundary, unit_weight) {
-        (true, false, true) => {
-            solve_serial_typed::<true, false, true>(grid, config, arena, defects, None, build_certificate)
-        }
-        (false, false, true) => {
-            solve_serial_typed::<false, false, true>(grid, config, arena, defects, None, build_certificate)
-        }
-        (false, true, true) => {
-            solve_serial_typed::<false, true, true>(grid, config, arena, defects, None, build_certificate)
-        }
+        (true, false, true) => solve_serial_typed::<true, false, true>(
+            grid,
+            config,
+            arena,
+            defects,
+            None,
+            build_certificate,
+            build_warm_snapshot,
+        ),
+        (false, false, true) => solve_serial_typed::<false, false, true>(
+            grid,
+            config,
+            arena,
+            defects,
+            None,
+            build_certificate,
+            build_warm_snapshot,
+        ),
+        (false, true, true) => solve_serial_typed::<false, true, true>(
+            grid,
+            config,
+            arena,
+            defects,
+            None,
+            build_certificate,
+            build_warm_snapshot,
+        ),
         (true, false, false) => solve_serial_typed::<true, false, false>(
             grid,
             config,
@@ -71,6 +114,7 @@ pub fn solve_serial(
             defects,
             edge_weights,
             build_certificate,
+            build_warm_snapshot,
         ),
         (false, false, false) => solve_serial_typed::<false, false, false>(
             grid,
@@ -79,6 +123,7 @@ pub fn solve_serial(
             defects,
             edge_weights,
             build_certificate,
+            build_warm_snapshot,
         ),
         (false, true, false) => solve_serial_typed::<false, true, false>(
             grid,
@@ -87,6 +132,7 @@ pub fn solve_serial(
             defects,
             edge_weights,
             build_certificate,
+            build_warm_snapshot,
         ),
         (true, true, _) => Err(WarpError::InvalidDimensions),
     }
@@ -99,7 +145,8 @@ fn solve_serial_typed<const IS_TORUS: bool, const OPEN_BOUNDARY: bool, const UNI
     defects: &[NodeId],
     edge_weights: Option<&GridEdgeWeights>,
     build_certificate: bool,
-) -> Result<(MatchingSolution, Option<DualCertificate>), WarpError> {
+    build_warm_snapshot: bool,
+) -> Result<(MatchingSolution, Option<DualCertificate>, Option<WarmArenaSnapshot>), WarpError> {
     let start_instant = Instant::now();
     arena.clear_previous_solve();
 
@@ -133,7 +180,16 @@ fn solve_serial_typed<const IS_TORUS: bool, const OPEN_BOUNDARY: bool, const UNI
         } else {
             None
         };
-        return Ok((sol, cert));
+        let snap = if build_warm_snapshot {
+            Some(WarmArenaSnapshot::empty(
+                grid.width(),
+                grid.height(),
+                if UNIT_WEIGHT { None } else { edge_weights },
+            ))
+        } else {
+            None
+        };
+        return Ok((sol, cert, snap));
     }
 
     for (idx, &d) in defects.iter().enumerate() {
@@ -251,7 +307,18 @@ fn solve_serial_typed<const IS_TORUS: bool, const OPEN_BOUNDARY: bool, const UNI
         None
     };
 
-    Ok((sol, cert))
+    let snap = if build_warm_snapshot {
+        Some(WarmArenaSnapshot::from_solver_arena(
+            arena,
+            grid.width(),
+            grid.height(),
+            if UNIT_WEIGHT { None } else { edge_weights },
+        ))
+    } else {
+        None
+    };
+
+    Ok((sol, cert, snap))
 }
 
 #[inline]
