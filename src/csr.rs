@@ -1,10 +1,12 @@
 use crate::arena::{BOUNDARY_SENTINEL, NONE_U32, STATE_DEAD, STATE_FROZEN, STATE_MINUS, STATE_PLUS};
 use crate::radix_heap::{EventRadixHeap, RadixHeap};
 use crate::types::{BlossomDualEntry, BlossomId, NodeId, WarpError};
-use std::collections::HashMap;
+use std::collections::hash_map::Entry;
+use std::collections::{HashMap, VecDeque};
 use std::time::Instant;
 
 pub const NO_BOUNDARY_W2X: i32 = i32::MAX;
+pub const MAX_CSR_WEIGHT: u32 = (i32::MAX as u32) / 8;
 const BOUNDARY_SLOT: u32 = 0x7FFF_FFFF;
 const SLOT_MASK: u64 = 0x7FFF_FFFF;
 const GEN_MASK: u32 = 0x7FFF_FFFF;
@@ -199,7 +201,7 @@ impl CsrGraph {
             if e.u >= num_nodes || e.v >= num_nodes || e.u == e.v {
                 return Err(WarpError::OutOfBoundsNode);
             }
-            if e.weight > (i32::MAX as u32) / 4 {
+            if e.weight > MAX_CSR_WEIGHT {
                 return Err(WarpError::WeightOverflow);
             }
             deg[e.u as usize] += 1;
@@ -213,7 +215,7 @@ impl CsrGraph {
             if b.u >= num_nodes {
                 return Err(WarpError::OutOfBoundsNode);
             }
-            if b.weight > (i32::MAX as u32) / 4 {
+            if b.weight > MAX_CSR_WEIGHT {
                 return Err(WarpError::WeightOverflow);
             }
             let w2 = (b.weight as i32) * 2;
@@ -378,7 +380,7 @@ impl CsrGraph {
         if edge_id >= self.num_edges {
             return Err(WarpError::OutOfBoundsNode);
         }
-        if new_weight > (i32::MAX as u32) / 4 {
+        if new_weight > MAX_CSR_WEIGHT {
             return Err(WarpError::WeightOverflow);
         }
         let ei = edge_id as usize;
@@ -401,7 +403,7 @@ impl CsrGraph {
         if u >= self.num_nodes {
             return Err(WarpError::OutOfBoundsNode);
         }
-        if new_weight > (i32::MAX as u32) / 4 {
+        if new_weight > MAX_CSR_WEIGHT {
             return Err(WarpError::WeightOverflow);
         }
         let ui = u as usize;
@@ -432,6 +434,9 @@ impl CsrGraph {
         let ui = u as usize;
         let old = self.bnd_weight_2x[ui];
         self.bnd_weight_2x[ui] = new_w2x;
+        if new_w2x != NO_BOUNDARY_W2X {
+            self.has_any_boundary = true;
+        }
         old
     }
 }
@@ -463,7 +468,7 @@ struct CsrArena {
     leaf_node: Vec<u32>,
     parent_blossom: Vec<u32>,
     state: Vec<u8>,
-    radius_offset: Vec<i32>,
+    radius_offset: Vec<i64>,
     owned_head: Vec<u32>,
     match_region: Vec<u32>,
     match_my_leaf: Vec<u32>,
@@ -504,7 +509,7 @@ struct CsrArena {
     retained_mates: Vec<u32>,
     released_leaves: Vec<u32>,
     event_queue: EventRadixHeap,
-    dijk_dist: Vec<u32>,
+    dijk_dist: Vec<u64>,
     dijk_prev_v: Vec<u32>,
     dijk_prev_eid: Vec<u32>,
     dijk_touched: Vec<u32>,
@@ -560,7 +565,7 @@ impl CsrArena {
             retained_mates: Vec::new(),
             released_leaves: Vec::new(),
             event_queue: EventRadixHeap::new(),
-            dijk_dist: vec![u32::MAX; num_nodes],
+            dijk_dist: vec![u64::MAX; num_nodes],
             dijk_prev_v: vec![NONE_U32; num_nodes],
             dijk_prev_eid: vec![NONE_U32; num_nodes],
             dijk_touched: Vec::new(),
@@ -634,7 +639,7 @@ impl CsrArena {
         &mut self,
         leaf: u32,
         init_state: u8,
-        init_radius_offset: i32,
+        init_radius_offset: i64,
         init_owned_head: u32,
         init_tree_id: u32,
     ) -> u32 {
@@ -663,7 +668,7 @@ impl CsrArena {
     }
 
     #[inline]
-    fn current_radius(&self, r: u32, time: i32) -> i32 {
+    fn current_radius(&self, r: u32, time: i64) -> i64 {
         let ri = r as usize;
         match self.state[ri] {
             STATE_PLUS => self.radius_offset[ri] + time,
@@ -673,17 +678,17 @@ impl CsrArena {
     }
 
     #[inline]
-    fn vertex_excess(&self, v: u32, time: i32) -> i32 {
+    fn vertex_excess(&self, v: u32, time: i64) -> i64 {
         let node = &self.nodes[v as usize];
         let top = node.top_owner;
         if top == NONE_U32 {
             return 0;
         }
-        node.frozen_excess + self.current_radius(top, time)
+        i64::from(node.frozen_excess) + self.current_radius(top, time)
     }
 
     #[inline]
-    fn set_region_state(&mut self, r: u32, new_state: u8, time: i32) {
+    fn set_region_state(&mut self, r: u32, new_state: u8, time: i64) {
         let ri = r as usize;
         let cur_r = self.current_radius(r, time);
         self.state[ri] = new_state;
@@ -762,7 +767,7 @@ impl CsrArena {
     }
 
     #[inline]
-    fn shrink_frozen_leaf_radius_in_place(&mut self, r: u32, new_radius: i32) {
+    fn shrink_frozen_leaf_radius_in_place(&mut self, r: u32, new_radius: i64) {
         let ri = r as usize;
         let leaf_v = self.leaf_node[ri];
         loop {
@@ -771,7 +776,7 @@ impl CsrArena {
                 break;
             }
             let hi = head as usize;
-            if self.nodes[hi].frozen_excess + new_radius >= 0 {
+            if i64::from(self.nodes[hi].frozen_excess) + new_radius >= 0 {
                 break;
             }
             let next = self.nodes[hi].vert_next;
@@ -782,14 +787,24 @@ impl CsrArena {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+struct WeightUndoEntry {
+    target: EdgeWeightTarget,
+    old_w2x: i32,
+    old_min_u: i32,
+    old_min_v: i32,
+    old_has_any_boundary: bool,
+}
+
 #[derive(Debug)]
 pub struct CsrSolver {
     graph: CsrGraph,
     config: CsrSolverConfig,
     arena: CsrArena,
-    weight_undo_log: Vec<(EdgeWeightTarget, i32)>,
+    weight_undo_log: Vec<WeightUndoEntry>,
+    min_inc_dirty_nodes: Vec<u32>,
+    defect_scratch: Vec<NodeId>,
     has_live_solution: bool,
-    min_inc_dirty: bool,
 }
 
 impl CsrSolver {
@@ -800,8 +815,90 @@ impl CsrSolver {
             config,
             arena: CsrArena::new(n),
             weight_undo_log: Vec::new(),
+            min_inc_dirty_nodes: Vec::new(),
+            defect_scratch: Vec::new(),
             has_live_solution: false,
-            min_inc_dirty: false,
+        }
+    }
+
+    #[inline]
+    fn flush_min_inc_dirty(&mut self) {
+        for u in self.min_inc_dirty_nodes.drain(..) {
+            self.graph.recompute_min_inc_w2x(u);
+        }
+    }
+
+    #[inline]
+    fn validate_updates(&self, updates: &[EdgeWeightUpdate]) -> Result<(), WarpError> {
+        for &upd in updates {
+            if upd.new_weight > MAX_CSR_WEIGHT {
+                return Err(WarpError::WeightOverflow);
+            }
+            match upd.target {
+                EdgeWeightTarget::Edge(eid) => {
+                    if eid >= self.graph.num_edges {
+                        return Err(WarpError::OutOfBoundsNode);
+                    }
+                }
+                EdgeWeightTarget::Boundary(u) => {
+                    if u >= self.graph.num_nodes {
+                        return Err(WarpError::OutOfBoundsNode);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn apply_raw_weight_update_logged(&mut self, target: EdgeWeightTarget, new_w2x: i32) -> i32 {
+        let old_has_any_boundary = self.graph.has_any_boundary;
+        match target {
+            EdgeWeightTarget::Edge(eid) => {
+                let (u, v) = self.graph.edge_endpoints[eid as usize];
+                let old_min_u = self.graph.min_inc_w2x[u as usize];
+                let old_min_v = self.graph.min_inc_w2x[v as usize];
+                let old_w2x = self.graph.set_edge_weight_raw_2x(eid, new_w2x);
+                self.weight_undo_log.push(WeightUndoEntry {
+                    target,
+                    old_w2x,
+                    old_min_u,
+                    old_min_v,
+                    old_has_any_boundary,
+                });
+                if new_w2x != old_w2x {
+                    if new_w2x < old_min_u {
+                        self.graph.min_inc_w2x[u as usize] = new_w2x;
+                    } else if old_w2x == old_min_u && new_w2x > old_w2x {
+                        self.min_inc_dirty_nodes.push(u);
+                    }
+                    if new_w2x < old_min_v {
+                        self.graph.min_inc_w2x[v as usize] = new_w2x;
+                    } else if old_w2x == old_min_v && new_w2x > old_w2x {
+                        self.min_inc_dirty_nodes.push(v);
+                    }
+                }
+                old_w2x
+            }
+            EdgeWeightTarget::Boundary(u) => {
+                let old_min_u = self.graph.min_inc_w2x[u as usize];
+                let old_w2x = self.graph.set_boundary_weight_raw_2x(u, new_w2x);
+                self.weight_undo_log.push(WeightUndoEntry {
+                    target,
+                    old_w2x,
+                    old_min_u,
+                    old_min_v: NO_BOUNDARY_W2X,
+                    old_has_any_boundary,
+                });
+                if new_w2x != old_w2x {
+                    if new_w2x < old_min_u {
+                        self.graph.min_inc_w2x[u as usize] = new_w2x;
+                    } else if old_w2x == old_min_u && new_w2x > old_w2x {
+                        self.min_inc_dirty_nodes.push(u);
+                    }
+                }
+                old_w2x
+            }
         }
     }
 
@@ -812,8 +909,9 @@ impl CsrSolver {
 
     #[inline]
     pub fn graph_mut(&mut self) -> &mut CsrGraph {
-        self.has_live_solution = false;
+        self.flush_min_inc_dirty();
         self.weight_undo_log.clear();
+        self.has_live_solution = false;
         &mut self.graph
     }
 
@@ -822,29 +920,42 @@ impl CsrSolver {
         &self.config
     }
 
+    pub fn apply_scoped_weight_updates(
+        &mut self,
+        updates: &[EdgeWeightUpdate],
+    ) -> Result<(), WarpError> {
+        self.validate_updates(updates)?;
+        self.has_live_solution = false;
+        for &upd in updates {
+            let new_w2x = (upd.new_weight as i32) * 2;
+            self.apply_raw_weight_update_logged(upd.target, new_w2x);
+        }
+        Ok(())
+    }
+
     pub fn revert_weights(&mut self) {
-        while let Some((target, old_w2x)) = self.weight_undo_log.pop() {
-            match target {
+        while let Some(entry) = self.weight_undo_log.pop() {
+            match entry.target {
                 EdgeWeightTarget::Edge(eid) => {
-                    self.graph.set_edge_weight_raw_2x(eid, old_w2x);
+                    self.graph.set_edge_weight_raw_2x(eid, entry.old_w2x);
+                    let (u, v) = self.graph.edge_endpoints[eid as usize];
+                    self.graph.min_inc_w2x[u as usize] = entry.old_min_u;
+                    self.graph.min_inc_w2x[v as usize] = entry.old_min_v;
                 }
                 EdgeWeightTarget::Boundary(u) => {
-                    self.graph.set_boundary_weight_raw_2x(u, old_w2x);
+                    self.graph.set_boundary_weight_raw_2x(u, entry.old_w2x);
+                    self.graph.min_inc_w2x[u as usize] = entry.old_min_u;
                 }
             }
+            self.graph.has_any_boundary = entry.old_has_any_boundary;
         }
-        self.min_inc_dirty = false;
+        self.min_inc_dirty_nodes.clear();
         self.has_live_solution = false;
     }
 
     fn run_fresh_solve(&mut self, defects: &[NodeId]) -> Result<CsrSolveStats, WarpError> {
         let start_instant = Instant::now();
-        if self.min_inc_dirty {
-            for u in 0..self.graph.num_nodes {
-                self.graph.recompute_min_inc_w2x(u);
-            }
-            self.min_inc_dirty = false;
-        }
+        self.flush_min_inc_dirty();
         self.arena.clear_previous_solve();
         self.has_live_solution = false;
 
@@ -922,7 +1033,7 @@ impl CsrSolver {
 
     pub fn solve(&mut self, defects: &[NodeId]) -> Result<CsrMatchingSolution, WarpError> {
         let stats = self.run_fresh_solve(defects)?;
-        let (pairs, total_weight, obs_mask) = extract_matching(&mut self.arena);
+        let (pairs, total_weight, obs_mask) = extract_matching(&mut self.arena)?;
         let dual_objective_2x = compute_dual_objective_2x(&self.arena);
         let sol = CsrMatchingSolution {
             total_weight,
@@ -949,12 +1060,91 @@ impl CsrSolver {
         Ok((total_weight, obs_mask))
     }
 
+    pub fn solve_weight_and_obs_dense_u8(
+        &mut self,
+        syndrome: &[u8],
+    ) -> Result<(u64, u64), WarpError> {
+        let n_nodes = self.graph.num_nodes as usize;
+        if syndrome.len() > n_nodes {
+            return Err(WarpError::OutOfBoundsNode);
+        }
+        let mut scratch = std::mem::take(&mut self.defect_scratch);
+        scratch.clear();
+        let chunks = syndrome.chunks_exact(8);
+        let rem = chunks.remainder();
+        let mut base = 0usize;
+        for chunk in chunks {
+            let mut w = u64::from_le_bytes([
+                chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+            ]);
+            while w != 0 {
+                let tz = (w.trailing_zeros() >> 3) as usize;
+                scratch.push(NodeId((base + tz) as u32));
+                w &= !(0xFFu64 << (tz << 3));
+            }
+            base += 8;
+        }
+        for (off, &b) in rem.iter().enumerate() {
+            if b != 0 {
+                scratch.push(NodeId((base + off) as u32));
+            }
+        }
+        let res = self.solve_weight_and_obs(&scratch);
+        self.defect_scratch = scratch;
+        res
+    }
+
+    pub fn solve_weight_and_obs_bitpacked(
+        &mut self,
+        packed: &[u8],
+    ) -> Result<(u64, u64), WarpError> {
+        let n_nodes = self.graph.num_nodes as usize;
+        let mut scratch = std::mem::take(&mut self.defect_scratch);
+        scratch.clear();
+        let chunks = packed.chunks_exact(8);
+        let rem = chunks.remainder();
+        let mut base = 0usize;
+        for chunk in chunks {
+            let mut w = u64::from_le_bytes([
+                chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+            ]);
+            while w != 0 {
+                let tz = w.trailing_zeros() as usize;
+                let idx = base + tz;
+                if idx >= n_nodes {
+                    self.defect_scratch = scratch;
+                    return Err(WarpError::OutOfBoundsNode);
+                }
+                scratch.push(NodeId(idx as u32));
+                w &= w - 1;
+            }
+            base += 64;
+        }
+        for &byte in rem {
+            let mut b = byte;
+            while b != 0 {
+                let tz = b.trailing_zeros() as usize;
+                let idx = base + tz;
+                if idx >= n_nodes {
+                    self.defect_scratch = scratch;
+                    return Err(WarpError::OutOfBoundsNode);
+                }
+                scratch.push(NodeId(idx as u32));
+                b &= b - 1;
+            }
+            base += 8;
+        }
+        let res = self.solve_weight_and_obs(&scratch);
+        self.defect_scratch = scratch;
+        res
+    }
+
     pub fn solve_with_certificate(
         &mut self,
         defects: &[NodeId],
     ) -> Result<(CsrMatchingSolution, CsrDualCertificate), WarpError> {
         let stats = self.run_fresh_solve(defects)?;
-        let (pairs, total_weight, obs_mask) = extract_matching(&mut self.arena);
+        let (pairs, total_weight, obs_mask) = extract_matching(&mut self.arena)?;
         let dual_objective_2x = compute_dual_objective_2x(&self.arena);
         let sol = CsrMatchingSolution {
             total_weight,
@@ -986,6 +1176,7 @@ impl CsrSolver {
                 pair.u.0,
                 pair.v.map(|x| x.0),
                 pair.weight,
+                pair.obs_mask,
                 &mut out_edges,
             )?;
         }
@@ -996,7 +1187,7 @@ impl CsrSolver {
         if !self.has_live_solution {
             return Err(WarpError::CertificateInvalid);
         }
-        let (pairs, _tw, _obs) = extract_matching(&mut self.arena);
+        let (pairs, _tw, _obs) = extract_matching(&mut self.arena)?;
         let mut out_edges = Vec::with_capacity(pairs.len() * 2);
         for pair in &pairs {
             extract_pair_edges(
@@ -1005,6 +1196,7 @@ impl CsrSolver {
                 pair.u.0,
                 pair.v.map(|x| x.0),
                 pair.weight,
+                pair.obs_mask,
                 &mut out_edges,
             )?;
         }
@@ -1019,6 +1211,7 @@ impl CsrSolver {
         if !self.has_live_solution {
             return Err(WarpError::CertificateInvalid);
         }
+        self.validate_updates(updates)?;
 
         let n_def = self.arena.num_defects;
         let mut wstats = CsrWarmStats {
@@ -1032,6 +1225,7 @@ impl CsrSolver {
             return Ok(wstats);
         }
 
+        self.has_live_solution = false;
         let epoch = self.arena.next_peel_epoch();
         self.arena.peel_list.clear();
         self.arena.kept_mates.clear();
@@ -1039,21 +1233,15 @@ impl CsrSolver {
         self.arena.released_leaves.clear();
 
         for &upd in updates {
-            if upd.new_weight > (i32::MAX as u32) / 4 {
-                return Err(WarpError::WeightOverflow);
-            }
             let new_w2x = (upd.new_weight as i32) * 2;
+            let new_w2x_i64 = i64::from(new_w2x);
             match upd.target {
                 EdgeWeightTarget::Edge(eid) => {
-                    if eid >= self.graph.num_edges {
-                        return Err(WarpError::OutOfBoundsNode);
-                    }
-                    let old_w2x = self.graph.set_edge_weight_raw_2x(eid, new_w2x);
-                    self.weight_undo_log.push((upd.target, old_w2x));
+                    let old_w2x = self.apply_raw_weight_update_logged(upd.target, new_w2x);
                     if new_w2x == old_w2x {
                         continue;
                     }
-                    self.min_inc_dirty = true;
+                    let old_w2x_i64 = i64::from(old_w2x);
                     let (u, v) = self.graph.edge_endpoints[eid as usize];
                     let ru = self.arena.nodes[u as usize].top_owner;
                     let rv = self.arena.nodes[v as usize].top_owner;
@@ -1064,7 +1252,7 @@ impl CsrSolver {
                         let ex_u = self.arena.vertex_excess(u, 0);
                         let ex_v = self.arena.vertex_excess(v, 0);
                         if ru != rv {
-                            if ex_u + ex_v > new_w2x {
+                            if ex_u + ex_v > new_w2x_i64 {
                                 if ru != NONE_U32
                                     && rv != NONE_U32
                                     && ru < n_def
@@ -1075,13 +1263,13 @@ impl CsrSolver {
                                     && self.arena.peel_stamp[ru as usize] != epoch
                                     && self.arena.peel_stamp[rv as usize] != epoch
                                 {
-                                    let half = new_w2x >> 1;
+                                    let half = new_w2x_i64 >> 1;
                                     let (new_ru, new_rv) = if half <= ex_u && half <= ex_v {
                                         (half, half)
                                     } else if ex_u < half {
-                                        (ex_u, new_w2x - ex_u)
+                                        (ex_u, new_w2x_i64 - ex_u)
                                     } else {
-                                        (new_w2x - ex_v, ex_v)
+                                        (new_w2x_i64 - ex_v, ex_v)
                                     };
                                     self.arena.shrink_frozen_leaf_radius_in_place(ru, new_ru);
                                     self.arena.shrink_frozen_leaf_radius_in_place(rv, new_rv);
@@ -1096,7 +1284,7 @@ impl CsrSolver {
                                             &mut self.arena,
                                             ru,
                                             u,
-                                            new_w2x,
+                                            new_w2x_i64,
                                             epoch,
                                         )
                                     } else if ru == NONE_U32 {
@@ -1105,25 +1293,29 @@ impl CsrSolver {
                                             &mut self.arena,
                                             rv,
                                             v,
-                                            new_w2x,
+                                            new_w2x_i64,
                                             epoch,
                                         )
-                                    } else if ex_u > (new_w2x >> 1) && ex_v <= (new_w2x >> 1) {
+                                    } else if ex_u > (new_w2x_i64 >> 1)
+                                        && ex_v <= (new_w2x_i64 >> 1)
+                                    {
                                         try_dual_transfer_leaf(
                                             &self.graph,
                                             &mut self.arena,
                                             ru,
                                             u,
-                                            new_w2x - ex_v,
+                                            new_w2x_i64 - ex_v,
                                             epoch,
                                         )
-                                    } else if ex_v > (new_w2x >> 1) && ex_u <= (new_w2x >> 1) {
+                                    } else if ex_v > (new_w2x_i64 >> 1)
+                                        && ex_u <= (new_w2x_i64 >> 1)
+                                    {
                                         try_dual_transfer_leaf(
                                             &self.graph,
                                             &mut self.arena,
                                             rv,
                                             v,
-                                            new_w2x - ex_u,
+                                            new_w2x_i64 - ex_u,
                                             epoch,
                                         )
                                     } else {
@@ -1142,7 +1334,7 @@ impl CsrSolver {
                                     }
                                 }
                             }
-                        } else if ru >= n_def || (ex_u - ex_v).abs() > new_w2x {
+                        } else if ru >= n_def || (ex_u - ex_v).abs() > new_w2x_i64 {
                             wstats.violated_updates += 1;
                             mark_peel_region(&mut self.arena, ru, epoch);
                         }
@@ -1153,37 +1345,46 @@ impl CsrSolver {
                         } else {
                             let ex_u = self.arena.vertex_excess(u, 0);
                             let ex_v = self.arena.vertex_excess(v, 0);
-                            if ex_u + ex_v >= old_w2x {
+                            if ex_u + ex_v >= old_w2x_i64 {
                                 wstats.violated_updates += 1;
                                 mark_peel_region(&mut self.arena, ru, epoch);
                                 mark_peel_region(&mut self.arena, rv, epoch);
                             }
                         }
+                    } else if ru != NONE_U32 {
+                        let ex_u = self.arena.vertex_excess(u, 0);
+                        if ex_u >= old_w2x_i64 {
+                            wstats.violated_updates += 1;
+                            mark_peel_region(&mut self.arena, ru, epoch);
+                        }
+                    } else if rv != NONE_U32 {
+                        let ex_v = self.arena.vertex_excess(v, 0);
+                        if ex_v >= old_w2x_i64 {
+                            wstats.violated_updates += 1;
+                            mark_peel_region(&mut self.arena, rv, epoch);
+                        }
                     }
                 }
                 EdgeWeightTarget::Boundary(u) => {
-                    if u >= self.graph.num_nodes {
-                        return Err(WarpError::OutOfBoundsNode);
-                    }
-                    let old_w2x = self.graph.set_boundary_weight_raw_2x(u, new_w2x);
-                    self.weight_undo_log.push((upd.target, old_w2x));
+                    let old_w2x = self.apply_raw_weight_update_logged(upd.target, new_w2x);
                     if new_w2x == old_w2x {
                         continue;
                     }
-                    self.min_inc_dirty = true;
+                    let old_w2x_i64 = i64::from(old_w2x);
                     let ru = self.arena.nodes[u as usize].top_owner;
                     if ru == NONE_U32 {
                         continue;
                     }
                     let ex_u = self.arena.vertex_excess(u, 0);
                     if new_w2x < old_w2x {
-                        if ex_u > new_w2x {
+                        if ex_u > new_w2x_i64 {
                             if ru < n_def
                                 && self.arena.match_region[ru as usize] == BOUNDARY_SENTINEL
                                 && self.arena.leaf_node[ru as usize] == u
                                 && self.arena.peel_stamp[ru as usize] != epoch
                             {
-                                self.arena.shrink_frozen_leaf_radius_in_place(ru, new_w2x);
+                                self.arena
+                                    .shrink_frozen_leaf_radius_in_place(ru, new_w2x_i64);
                                 self.arena.match_obs[ru as usize] = self.graph.bnd_obs[u as usize];
                                 wstats.in_place_shrunk_pairs += 1;
                             } else if try_dual_transfer_leaf(
@@ -1191,7 +1392,7 @@ impl CsrSolver {
                                 &mut self.arena,
                                 ru,
                                 u,
-                                new_w2x,
+                                new_w2x_i64,
                                 epoch,
                             ) {
                                 wstats.in_place_shrunk_pairs += 1;
@@ -1200,7 +1401,7 @@ impl CsrSolver {
                                 mark_peel_region(&mut self.arena, ru, epoch);
                             }
                         }
-                    } else if ex_u >= old_w2x {
+                    } else if ex_u >= old_w2x_i64 {
                         wstats.violated_updates += 1;
                         mark_peel_region(&mut self.arena, ru, epoch);
                     }
@@ -1209,6 +1410,7 @@ impl CsrSolver {
         }
 
         if self.arena.peel_list.is_empty() {
+            self.has_live_solution = true;
             wstats.elapsed_ns = start_instant.elapsed().as_nanos() as u64;
             return Ok(wstats);
         }
@@ -1361,6 +1563,7 @@ impl CsrSolver {
             unmatched_trees,
             &mut repair_stats,
         )?;
+        self.has_live_solution = true;
 
         wstats.peeled_regions = dissolved_regions;
         wstats.peeled_defects = n_rel as u32;
@@ -1378,7 +1581,7 @@ impl CsrSolver {
         updates: &[EdgeWeightUpdate],
     ) -> Result<(CsrMatchingSolution, CsrWarmStats), WarpError> {
         let wstats = self.run_repair_in_place(updates)?;
-        let (pairs, total_weight, obs_mask) = extract_matching(&mut self.arena);
+        let (pairs, total_weight, obs_mask) = extract_matching(&mut self.arena)?;
         let dual_objective_2x = compute_dual_objective_2x(&self.arena);
         let stats = CsrSolveStats {
             num_nodes: self.graph.num_nodes,
@@ -1441,7 +1644,7 @@ fn try_dual_transfer_leaf(
     arena: &mut CsrArena,
     ru: u32,
     u: u32,
-    max_new_yu: i32,
+    max_new_yu: i64,
     epoch: u32,
 ) -> bool {
     if ru >= arena.num_defects || max_new_yu < 0 {
@@ -1474,7 +1677,7 @@ fn try_dual_transfer_leaf(
     let delta = old_yu - max_new_yu;
     let new_ym = arena.radius_offset[mi] + delta;
     let mni = m_node as usize;
-    if new_ym > graph.bnd_weight_2x[mni] {
+    if new_ym > i64::from(graph.bnd_weight_2x[mni]) || new_ym > i64::from(i32::MAX) {
         return false;
     }
     let lo = graph.row_ptr[mni] as usize;
@@ -1484,7 +1687,7 @@ fn try_dual_transfer_leaf(
             continue;
         }
         let ez = arena.vertex_excess(e.to, 0);
-        if new_ym + ez > e.w_2x {
+        if new_ym + ez > i64::from(e.w_2x) {
             return false;
         }
     }
@@ -1498,11 +1701,11 @@ fn can_prematch_released_pair(
     arena: &CsrArena,
     u: u32,
     v: u32,
-    half_w: i32,
+    half_w: i64,
 ) -> bool {
     let ui = u as usize;
     let vi = v as usize;
-    if half_w > graph.bnd_weight_2x[ui] || half_w > graph.bnd_weight_2x[vi] {
+    if half_w > i64::from(graph.bnd_weight_2x[ui]) || half_w > i64::from(graph.bnd_weight_2x[vi]) {
         return false;
     }
     let lo_u = graph.row_ptr[ui] as usize;
@@ -1511,7 +1714,7 @@ fn can_prematch_released_pair(
         if e.to == v {
             continue;
         }
-        if half_w + arena.vertex_excess(e.to, 0) > e.w_2x {
+        if half_w + arena.vertex_excess(e.to, 0) > i64::from(e.w_2x) {
             return false;
         }
     }
@@ -1521,7 +1724,7 @@ fn can_prematch_released_pair(
         if e.to == u {
             continue;
         }
-        if half_w + arena.vertex_excess(e.to, 0) > e.w_2x {
+        if half_w + arena.vertex_excess(e.to, 0) > i64::from(e.w_2x) {
             return false;
         }
     }
@@ -1546,6 +1749,9 @@ fn prematch_released_leaves(graph: &CsrGraph, arena: &mut CsrArena, n_rel: usize
             let vr = arena.nodes[e.to as usize].defect_region;
             if vr != NONE_U32
                 && vr != r
+                && arena.parent_blossom[vr as usize] == NONE_U32
+                && arena.nodes[e.to as usize].top_owner == vr
+                && arena.state[vr as usize] == STATE_PLUS
                 && arena.match_region[vr as usize] == NONE_U32
                 && arena.radius_offset[vr as usize] == 0
                 && arena.owned_head[vr as usize] == e.to
@@ -1559,7 +1765,7 @@ fn prematch_released_leaves(graph: &CsrGraph, arena: &mut CsrArena, n_rel: usize
             }
         }
         if best_vr != NONE_U32 {
-            let half_w = best_w2 >> 1;
+            let half_w = i64::from(best_w2 >> 1);
             if can_prematch_released_pair(graph, arena, u, best_v, half_w) {
                 let eid = graph.adj_edge_id[best_slot] as usize;
                 let obs = graph.edge_obs[eid];
@@ -1610,12 +1816,12 @@ fn can_prematch_pair_dual_feasible(
     arena: &CsrArena,
     u: u32,
     v: u32,
-    half_w: i32,
+    half_w: i64,
     check_u_neighbors: bool,
 ) -> bool {
     let ui = u as usize;
     let vi = v as usize;
-    if half_w > graph.min_inc_w2x[ui] || half_w > graph.min_inc_w2x[vi] {
+    if half_w > i64::from(graph.min_inc_w2x[ui]) || half_w > i64::from(graph.min_inc_w2x[vi]) {
         return false;
     }
     if check_u_neighbors {
@@ -1628,7 +1834,7 @@ fn can_prematch_pair_dual_feasible(
             let rx = arena.nodes[e.to as usize].defect_region;
             if rx != NONE_U32
                 && arena.state[rx as usize] == STATE_FROZEN
-                && half_w + arena.radius_offset[rx as usize] > e.w_2x
+                && half_w + arena.radius_offset[rx as usize] > i64::from(e.w_2x)
             {
                 return false;
             }
@@ -1643,7 +1849,7 @@ fn can_prematch_pair_dual_feasible(
         let rx = arena.nodes[e.to as usize].defect_region;
         if rx != NONE_U32
             && arena.state[rx as usize] == STATE_FROZEN
-            && half_w + arena.radius_offset[rx as usize] > e.w_2x
+            && half_w + arena.radius_offset[rx as usize] > i64::from(e.w_2x)
         {
             return false;
         }
@@ -1687,7 +1893,7 @@ fn prematch_csr(graph: &CsrGraph, arena: &mut CsrArena) -> (u32, u32) {
             let bw2 = graph.bnd_weight_2x[ui];
             if bw2 != NO_BOUNDARY_W2X && bw2 == graph.min_inc_w2x[ui] {
                 arena.state[r] = STATE_FROZEN;
-                arena.radius_offset[r] = bw2;
+                arena.radius_offset[r] = i64::from(bw2);
                 arena.match_region[r] = BOUNDARY_SENTINEL;
                 arena.match_my_leaf[r] = r as u32;
                 arena.match_peer_leaf[r] = NONE_U32;
@@ -1696,7 +1902,7 @@ fn prematch_csr(graph: &CsrGraph, arena: &mut CsrArena) -> (u32, u32) {
                 bnd_paired += 1;
             }
         } else if def_deg == 1 && best_vr != NONE_U32 {
-            let half_w = best_w2 >> 1;
+            let half_w = i64::from(best_w2 >> 1);
             if can_prematch_pair_dual_feasible(graph, arena, u, best_v, half_w, false) {
                 let eid = graph.adj_edge_id[best_slot] as usize;
                 let obs = graph.edge_obs[eid];
@@ -1717,7 +1923,7 @@ fn prematch_csr(graph: &CsrGraph, arena: &mut CsrArena) -> (u32, u32) {
         for (off, &e) in graph.adj[lo..hi].iter().enumerate() {
             let vr = arena.nodes[e.to as usize].defect_region;
             if vr != NONE_U32 && arena.match_region[vr as usize] == NONE_U32 {
-                let half_w = e.w_2x >> 1;
+                let half_w = i64::from(e.w_2x >> 1);
                 if can_prematch_pair_dual_feasible(graph, arena, u, e.to, half_w, true) {
                     let eid = graph.adj_edge_id[lo + off] as usize;
                     let obs = graph.edge_obs[eid];
@@ -1733,7 +1939,7 @@ fn prematch_csr(graph: &CsrGraph, arena: &mut CsrArena) -> (u32, u32) {
 }
 
 #[inline]
-fn freeze_prematched_pair(arena: &mut CsrArena, r1: u32, r2: u32, half_w: i32, obs: u64) {
+fn freeze_prematched_pair(arena: &mut CsrArena, r1: u32, r2: u32, half_w: i64, obs: u64) {
     let i1 = r1 as usize;
     let i2 = r2 as usize;
     arena.state[i1] = STATE_FROZEN;
@@ -1759,26 +1965,36 @@ fn run_blossom_loop(
     stats: &mut CsrSolveStats,
 ) -> Result<(), WarpError> {
     while unmatched_trees > 0 {
-        let Some((t_u32, is_shrink, payload)) = arena.event_queue.pop_min() else {
+        let Some((t_u64, is_shrink, payload)) = arena.event_queue.pop_min() else {
             return Err(WarpError::CertificateInvalid);
         };
-        let time = t_u32 as i32;
+        if t_u64 > i64::MAX as u64 {
+            return Err(WarpError::WeightOverflow);
+        }
+        let time = t_u64 as i64;
         if is_shrink {
-            handle_shrink_event(graph, arena, payload, time, stats);
+            handle_shrink_event(graph, arena, payload, time, stats)?;
         } else {
-            handle_edge_event(graph, arena, payload, time, &mut unmatched_trees, stats);
+            handle_edge_event(graph, arena, payload, time, &mut unmatched_trees, stats)?;
+        }
+    }
+    for r in 0..arena.state.len() {
+        if arena.state[r] != STATE_DEAD
+            && (arena.radius_offset[r] < 0 || arena.radius_offset[r] > i64::from(i32::MAX))
+        {
+            return Err(WarpError::WeightOverflow);
         }
     }
     Ok(())
 }
 
 #[inline]
-fn schedule_outgoing_vertex(graph: &CsrGraph, arena: &mut CsrArena, u: u32, time: i32) {
+fn schedule_outgoing_vertex(graph: &CsrGraph, arena: &mut CsrArena, u: u32, time: i64) {
     let ui = u as usize;
     let u_slot = arena.nodes[ui];
     let ru = u_slot.top_owner;
     debug_assert!(ru != NONE_U32 && arena.state[ru as usize] == STATE_PLUS);
-    let ex_u = u_slot.frozen_excess + arena.radius_offset[ru as usize] + time;
+    let ex_u = i64::from(u_slot.frozen_excess) + arena.radius_offset[ru as usize] + time;
 
     let lo = graph.row_ptr[ui] as usize;
     let hi = graph.row_ptr[ui + 1] as usize;
@@ -1790,44 +2006,45 @@ fn schedule_outgoing_vertex(graph: &CsrGraph, arena: &mut CsrArena, u: u32, time
             continue;
         }
         let slot = (lo + off) as u32;
-        let w_2x = e.w_2x;
+        let w_2x = i64::from(e.w_2x);
         if rv == NONE_U32 {
             let dt = w_2x - ex_u;
             debug_assert!(dt >= 0);
             arena
                 .event_queue
-                .push_edge((time + dt) as u32, pack_edge_event(u, slot));
+                .push_edge((time + dt) as u64, pack_edge_event(u, slot));
         } else {
             let sv = arena.state[rv as usize];
             if sv == STATE_FROZEN {
-                let ex_v = v_slot.frozen_excess + arena.radius_offset[rv as usize];
+                let ex_v = i64::from(v_slot.frozen_excess) + arena.radius_offset[rv as usize];
                 let dt = w_2x - ex_u - ex_v;
                 debug_assert!(dt >= 0);
                 arena
                     .event_queue
-                    .push_edge((time + dt) as u32, pack_edge_event(u, slot));
+                    .push_edge((time + dt) as u64, pack_edge_event(u, slot));
             } else if sv == STATE_PLUS {
-                let ex_v = v_slot.frozen_excess + arena.radius_offset[rv as usize] + time;
+                let ex_v =
+                    i64::from(v_slot.frozen_excess) + arena.radius_offset[rv as usize] + time;
                 let slack = w_2x - ex_u - ex_v;
                 debug_assert!(slack >= 0 && (slack & 1) == 0);
                 arena
                     .event_queue
-                    .push_edge((time + (slack >> 1)) as u32, pack_edge_event(u, slot));
+                    .push_edge((time + (slack >> 1)) as u64, pack_edge_event(u, slot));
             }
         }
     }
 
     let bw_2x = graph.bnd_weight_2x[ui];
     if bw_2x != NO_BOUNDARY_W2X {
-        let dt = bw_2x - ex_u;
+        let dt = i64::from(bw_2x) - ex_u;
         debug_assert!(dt >= 0);
         arena
             .event_queue
-            .push_edge((time + dt) as u32, pack_edge_event(u, BOUNDARY_SLOT));
+            .push_edge((time + dt) as u64, pack_edge_event(u, BOUNDARY_SLOT));
     }
 }
 
-fn schedule_region_as_plus(graph: &CsrGraph, arena: &mut CsrArena, root_r: u32, time: i32) {
+fn schedule_region_as_plus(graph: &CsrGraph, arena: &mut CsrArena, root_r: u32, time: i64) {
     arena.dfs_stack.clear();
     arena.dfs_stack.push(root_r);
     while let Some(r) = arena.dfs_stack.pop() {
@@ -1851,7 +2068,7 @@ fn notify_plus_neighbors_of_frozen_region(
     graph: &CsrGraph,
     arena: &mut CsrArena,
     root_r: u32,
-    time: i32,
+    time: i64,
 ) {
     arena.dfs_stack.clear();
     arena.dfs_stack.push(root_r);
@@ -1867,13 +2084,14 @@ fn notify_plus_neighbors_of_frozen_region(
                 let u_slot = arena.nodes[u as usize];
                 let ru = u_slot.top_owner;
                 if ru != NONE_U32 && arena.state[ru as usize] == STATE_PLUS {
-                    let ex_u = u_slot.frozen_excess + arena.radius_offset[ru as usize] + time;
-                    let dt = e.w_2x - ex_u - ex_v;
+                    let ex_u =
+                        i64::from(u_slot.frozen_excess) + arena.radius_offset[ru as usize] + time;
+                    let dt = i64::from(e.w_2x) - ex_u - ex_v;
                     debug_assert!(dt >= 0);
                     let rev_slot = graph.adj_rev_slot[lo + off];
                     arena
                         .event_queue
-                        .push_edge((time + dt) as u32, pack_edge_event(u, rev_slot));
+                        .push_edge((time + dt) as u64, pack_edge_event(u, rev_slot));
                 }
             }
             v = arena.nodes[vi].vert_next;
@@ -1890,7 +2108,7 @@ fn notify_plus_neighbors_of_frozen_region(
 }
 
 #[inline]
-fn schedule_shrink_event(arena: &mut CsrArena, r: u32, time: i32) {
+fn schedule_shrink_event(arena: &mut CsrArena, r: u32, time: i64) {
     let ri = r as usize;
     debug_assert_eq!(arena.state[ri], STATE_MINUS);
     let head = arena.owned_head[ri];
@@ -1903,23 +2121,23 @@ fn schedule_shrink_event(arena: &mut CsrArena, r: u32, time: i32) {
     let gen = arena.shrink_gen[ri];
     arena
         .event_queue
-        .push_shrink((time + dt) as u32, pack_shrink_event(r, gen));
+        .push_shrink((time + dt) as u64, pack_shrink_event(r, gen));
 }
 
 fn handle_shrink_event(
     graph: &CsrGraph,
     arena: &mut CsrArena,
     packed: u64,
-    time: i32,
+    time: i64,
     stats: &mut CsrSolveStats,
-) {
+) -> Result<(), WarpError> {
     let (r, gen) = unpack_shrink_event(packed);
     let ri = r as usize;
     if arena.shrink_gen[ri] != gen
         || arena.state[ri] != STATE_MINUS
         || arena.parent_blossom[ri] != NONE_U32
     {
-        return;
+        return Ok(());
     }
 
     let head = arena.owned_head[ri];
@@ -1936,24 +2154,25 @@ fn handle_shrink_event(
             let u_slot = arena.nodes[u as usize];
             let ru = u_slot.top_owner;
             if ru != NONE_U32 && arena.state[ru as usize] == STATE_PLUS {
-                let ex_u = u_slot.frozen_excess + arena.radius_offset[ru as usize] + time;
-                let dt = e.w_2x - ex_u;
+                let ex_u =
+                    i64::from(u_slot.frozen_excess) + arena.radius_offset[ru as usize] + time;
+                let dt = i64::from(e.w_2x) - ex_u;
                 debug_assert!(dt >= 0);
                 let rev_slot = graph.adj_rev_slot[lo + off];
                 arena
                     .event_queue
-                    .push_edge((time + dt) as u32, pack_edge_event(u, rev_slot));
+                    .push_edge((time + dt) as u64, pack_edge_event(u, rev_slot));
             }
         }
 
         arena.shrink_gen[ri] = (arena.shrink_gen[ri].wrapping_add(1)) & GEN_MASK;
         schedule_shrink_event(arena, r, time);
-        return;
+        return Ok(());
     }
 
     debug_assert_eq!(arena.current_radius(r, time), 0);
     if r >= arena.num_defects {
-        expand_blossom(graph, arena, r, time);
+        expand_blossom(graph, arena, r, time)?;
         stats.blossoms_expanded += 1;
     } else {
         let u_reg = arena.match_region[ri];
@@ -1961,47 +2180,49 @@ fn handle_shrink_event(
         let leaf_u = arena.match_peer_leaf[ri];
         let leaf_w = arena.parent_peer_leaf[ri];
         let closing_obs = arena.match_obs[ri] ^ arena.parent_obs[ri];
-        shrink_blossom(graph, arena, u_reg, w_reg, leaf_u, leaf_w, closing_obs, time);
+        shrink_blossom(graph, arena, u_reg, w_reg, leaf_u, leaf_w, closing_obs, time)?;
         stats.blossoms_created += 1;
     }
+    Ok(())
 }
 
 fn handle_edge_event(
     graph: &CsrGraph,
     arena: &mut CsrArena,
     packed: u64,
-    time: i32,
+    time: i64,
     unmatched_trees: &mut u32,
     stats: &mut CsrSolveStats,
-) {
+) -> Result<(), WarpError> {
     let (u, slot) = unpack_edge_event(packed);
     let ui = u as usize;
     let u_slot = arena.nodes[ui];
     let ru = u_slot.top_owner;
     if ru == NONE_U32 || arena.state[ru as usize] != STATE_PLUS {
-        return;
+        return Ok(());
     }
 
-    let ex_u = u_slot.frozen_excess + arena.radius_offset[ru as usize] + time;
+    let ex_u = i64::from(u_slot.frozen_excess) + arena.radius_offset[ru as usize] + time;
 
     if slot == BOUNDARY_SLOT {
         let bw_2x = graph.bnd_weight_2x[ui];
         if bw_2x == NO_BOUNDARY_W2X {
-            return;
+            return Ok(());
         }
-        if ex_u < bw_2x {
+        let bw_2x_i64 = i64::from(bw_2x);
+        if ex_u < bw_2x_i64 {
             arena
                 .event_queue
-                .push_edge((time + (bw_2x - ex_u)) as u32, packed);
-            return;
+                .push_edge((time + (bw_2x_i64 - ex_u)) as u64, packed);
+            return Ok(());
         }
-        debug_assert_eq!(ex_u, bw_2x);
+        debug_assert_eq!(ex_u, bw_2x_i64);
         let leaf_u = u_slot.source_leaf;
         let obs = u_slot.pred_obs ^ graph.bnd_obs[ui];
         augment_to_boundary(graph, arena, ru, leaf_u, obs, time);
         *unmatched_trees -= 1;
         stats.augmentations += 1;
-        return;
+        return Ok(());
     }
 
     let e = graph.adj[slot as usize];
@@ -2010,53 +2231,56 @@ fn handle_edge_event(
     let v_slot = arena.nodes[vi];
     let rv = v_slot.top_owner;
     if rv == ru {
-        return;
+        return Ok(());
     }
 
-    let w_2x = e.w_2x;
+    let w_2x = i64::from(e.w_2x);
     if rv == NONE_U32 {
         if ex_u < w_2x {
             arena
                 .event_queue
-                .push_edge((time + (w_2x - ex_u)) as u32, packed);
-            return;
+                .push_edge((time + (w_2x - ex_u)) as u64, packed);
+            return Ok(());
         }
         debug_assert_eq!(ex_u, w_2x);
         let cur_r = arena.radius_offset[ru as usize] + time;
+        if cur_r > i64::from(i32::MAX) {
+            return Err(WarpError::WeightOverflow);
+        }
         let eid = graph.adj_edge_id[slot as usize] as usize;
         let vs = &mut arena.nodes[vi];
         vs.top_owner = ru;
         vs.owner = ru;
         vs.source_leaf = u_slot.source_leaf;
-        vs.frozen_excess = -cur_r;
+        vs.frozen_excess = -(cur_r as i32);
         vs.pred_obs = u_slot.pred_obs ^ graph.edge_obs[eid];
         vs.vert_next = arena.owned_head[ru as usize];
         arena.owned_head[ru as usize] = v;
         schedule_outgoing_vertex(graph, arena, v, time);
-        return;
+        return Ok(());
     }
 
     let sv = arena.state[rv as usize];
     if sv == STATE_MINUS {
-        return;
+        return Ok(());
     }
 
     let ex_v = if sv == STATE_FROZEN {
-        v_slot.frozen_excess + arena.radius_offset[rv as usize]
+        i64::from(v_slot.frozen_excess) + arena.radius_offset[rv as usize]
     } else {
-        v_slot.frozen_excess + arena.radius_offset[rv as usize] + time
+        i64::from(v_slot.frozen_excess) + arena.radius_offset[rv as usize] + time
     };
     let slack = w_2x - ex_u - ex_v;
     if slack > 0 {
         if sv == STATE_FROZEN {
-            arena.event_queue.push_edge((time + slack) as u32, packed);
+            arena.event_queue.push_edge((time + slack) as u64, packed);
         } else {
             debug_assert_eq!(slack & 1, 0);
             arena
                 .event_queue
-                .push_edge((time + (slack >> 1)) as u32, packed);
+                .push_edge((time + (slack >> 1)) as u64, packed);
         }
-        return;
+        return Ok(());
     }
     debug_assert_eq!(slack, 0);
 
@@ -2090,10 +2314,11 @@ fn handle_edge_event(
             *unmatched_trees -= 2;
             stats.augmentations += 1;
         } else {
-            shrink_blossom(graph, arena, ru, rv, leaf_u, leaf_v, bridge_obs, time);
+            shrink_blossom(graph, arena, ru, rv, leaf_u, leaf_v, bridge_obs, time)?;
             stats.blossoms_created += 1;
         }
     }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2105,7 +2330,7 @@ fn grow_tree(
     frozen_r: u32,
     frozen_leaf: u32,
     bridge_obs: u64,
-    time: i32,
+    time: i64,
 ) {
     let tid = arena.tree_id[plus_r as usize];
     let fi = frozen_r as usize;
@@ -2222,7 +2447,7 @@ fn augment_tree_path(
     }
 }
 
-fn freeze_tree(graph: &CsrGraph, arena: &mut CsrArena, tid: u32, time: i32) {
+fn freeze_tree(graph: &CsrGraph, arena: &mut CsrArena, tid: u32, time: i64) {
     let ti = tid as usize;
     arena.tree_root_region[ti] = NONE_U32;
     arena.requeue_regions.clear();
@@ -2259,7 +2484,7 @@ fn augment_two_trees(
     r2: u32,
     leaf2: u32,
     bridge_obs: u64,
-    time: i32,
+    time: i64,
 ) {
     let tid1 = arena.tree_id[r1 as usize];
     let tid2 = arena.tree_id[r2 as usize];
@@ -2275,7 +2500,7 @@ fn augment_to_boundary(
     r1: u32,
     leaf1: u32,
     obs: u64,
-    time: i32,
+    time: i64,
 ) {
     let tid1 = arena.tree_id[r1 as usize];
     augment_tree_path(arena, r1, BOUNDARY_SENTINEL, leaf1, NONE_U32, obs);
@@ -2291,7 +2516,7 @@ fn augment_into_boundary_matched(
     rv: u32,
     leaf_v: u32,
     bridge_obs: u64,
-    time: i32,
+    time: i64,
 ) {
     let tid1 = arena.tree_id[r1 as usize];
     let vi = rv as usize;
@@ -2304,7 +2529,12 @@ fn augment_into_boundary_matched(
     freeze_tree(graph, arena, tid1, time);
 }
 
-fn update_subtree_vertices(arena: &mut CsrArena, root_r: u32, new_top: u32, delta_excess: i32) {
+fn update_subtree_vertices(
+    arena: &mut CsrArena,
+    root_r: u32,
+    new_top: u32,
+    delta_excess: i64,
+) -> Result<(), WarpError> {
     arena.dfs_stack.clear();
     arena.dfs_stack.push(root_r);
     while let Some(r) = arena.dfs_stack.pop() {
@@ -2312,7 +2542,11 @@ fn update_subtree_vertices(arena: &mut CsrArena, root_r: u32, new_top: u32, delt
         while v != NONE_U32 {
             let slot = &mut arena.nodes[v as usize];
             slot.top_owner = new_top;
-            slot.frozen_excess += delta_excess;
+            let next_fe = i64::from(slot.frozen_excess) + delta_excess;
+            if next_fe < -i64::from(i32::MAX) || next_fe > i64::from(i32::MAX) {
+                return Err(WarpError::WeightOverflow);
+            }
+            slot.frozen_excess = next_fe as i32;
             v = slot.vert_next;
         }
         if r >= arena.num_defects {
@@ -2324,6 +2558,7 @@ fn update_subtree_vertices(arena: &mut CsrArena, root_r: u32, new_top: u32, delt
             }
         }
     }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2335,8 +2570,8 @@ fn shrink_blossom(
     leaf1: u32,
     leaf2: u32,
     closing_obs: u64,
-    time: i32,
-) {
+    time: i64,
+) -> Result<(), WarpError> {
     let tid = arena.tree_id[r1 as usize];
     debug_assert_eq!(tid, arena.tree_id[r2 as usize]);
 
@@ -2440,7 +2675,7 @@ fn shrink_blossom(
         let r_c = arena.current_radius(c, time);
         arena.set_region_state(c, STATE_FROZEN, time);
         arena.parent_blossom[ci] = b;
-        update_subtree_vertices(arena, c, b, r_c);
+        update_subtree_vertices(arena, c, b, r_c)?;
     }
 
     let n_req = arena.requeue_regions.len();
@@ -2448,9 +2683,15 @@ fn shrink_blossom(
         let c = arena.requeue_regions[idx];
         schedule_region_as_plus(graph, arena, c, time);
     }
+    Ok(())
 }
 
-fn expand_blossom(graph: &CsrGraph, arena: &mut CsrArena, b: u32, time: i32) {
+fn expand_blossom(
+    graph: &CsrGraph,
+    arena: &mut CsrArena,
+    b: u32,
+    time: i64,
+) -> Result<(), WarpError> {
     let bi = b as usize;
     let tid = arena.tree_id[bi];
     let par = arena.tree_parent_top(b);
@@ -2473,7 +2714,7 @@ fn expand_blossom(graph: &CsrGraph, arena: &mut CsrArena, b: u32, time: i32) {
         let ci = c as usize;
         let r_c = arena.radius_offset[ci];
         arena.parent_blossom[ci] = NONE_U32;
-        update_subtree_vertices(arena, c, c, -r_c);
+        update_subtree_vertices(arena, c, c, -r_c)?;
     }
 
     let mut entry_c = par_my_leaf;
@@ -2691,6 +2932,7 @@ fn expand_blossom(graph: &CsrGraph, arena: &mut CsrArena, b: u32, time: i32) {
         let r = arena.requeue_frozen[idx];
         notify_plus_neighbors_of_frozen_region(graph, arena, r, time);
     }
+    Ok(())
 }
 
 #[inline]
@@ -2701,7 +2943,7 @@ fn freeze_expanded_pair(
     u_leaf: u32,
     v_leaf: u32,
     obs: u64,
-    time: i32,
+    time: i64,
 ) {
     let i1 = c1 as usize;
     let i2 = c2 as usize;
@@ -2723,7 +2965,7 @@ fn freeze_expanded_pair(
 }
 
 #[inline]
-fn leaf_dual_sum_below_lca(arena: &mut CsrArena, leaf_a: u32, leaf_b: u32) -> i32 {
+fn leaf_dual_sum_below_lca(arena: &mut CsrArena, leaf_a: u32, leaf_b: u32) -> i64 {
     if arena.parent_blossom[leaf_a as usize] == NONE_U32
         && arena.parent_blossom[leaf_b as usize] == NONE_U32
     {
@@ -2735,7 +2977,7 @@ fn leaf_dual_sum_below_lca(arena: &mut CsrArena, leaf_a: u32, leaf_b: u32) -> i3
         arena.anc_scratch.push(cur);
         cur = arena.parent_blossom[cur as usize];
     }
-    let mut sum = 0i32;
+    let mut sum = 0i64;
     let mut lca = NONE_U32;
     let mut cur_b = leaf_b;
     while cur_b != NONE_U32 {
@@ -2756,8 +2998,8 @@ fn leaf_dual_sum_below_lca(arena: &mut CsrArena, leaf_a: u32, leaf_b: u32) -> i3
 }
 
 #[inline]
-fn leaf_dual_sum_total(arena: &CsrArena, leaf: u32) -> i32 {
-    let mut sum = 0i32;
+fn leaf_dual_sum_total(arena: &CsrArena, leaf: u32) -> i64 {
+    let mut sum = 0i64;
     let mut cur = leaf;
     while cur != NONE_U32 {
         sum += arena.radius_offset[cur as usize];
@@ -2776,7 +3018,7 @@ fn extract_weight_and_obs(arena: &mut CsrArena) -> (u64, u64) {
         if arena.state[r] == STATE_DEAD {
             continue;
         }
-        dual_sum += i64::from(arena.radius_offset[r]);
+        dual_sum += arena.radius_offset[r];
         if arena.parent_blossom[r] != NONE_U32 {
             continue;
         }
@@ -2824,7 +3066,7 @@ fn extract_weight_and_obs(arena: &mut CsrArena) -> (u64, u64) {
     ((dual_sum / 2) as u64, total_obs)
 }
 
-fn extract_matching(arena: &mut CsrArena) -> (Vec<CsrMatchedPair>, u64, u64) {
+fn extract_matching(arena: &mut CsrArena) -> Result<(Vec<CsrMatchedPair>, u64, u64), WarpError> {
     let n_regions = arena.state.len();
     let mut pairs = Vec::with_capacity((arena.num_defects as usize).div_ceil(2));
     arena.unpack_stack.clear();
@@ -2839,7 +3081,8 @@ fn extract_matching(arena: &mut CsrArena) -> (Vec<CsrMatchedPair>, u64, u64) {
         if m == BOUNDARY_SENTINEL {
             let leaf = arena.match_my_leaf[r];
             let u = NodeId(arena.leaf_node[leaf as usize]);
-            let weight = (leaf_dual_sum_total(arena, leaf) / 2) as u32;
+            let weight =
+                u32::try_from(leaf_dual_sum_total(arena, leaf) / 2).map_err(|_| WarpError::WeightOverflow)?;
             let obs = arena.match_obs[r];
             pairs.push(CsrMatchedPair {
                 u,
@@ -2857,7 +3100,8 @@ fn extract_matching(arena: &mut CsrArena) -> (Vec<CsrMatchedPair>, u64, u64) {
             let lv = arena.match_peer_leaf[r];
             let u = NodeId(arena.leaf_node[lu as usize]);
             let v = NodeId(arena.leaf_node[lv as usize]);
-            let weight = (leaf_dual_sum_below_lca(arena, lu, lv) / 2) as u32;
+            let weight = u32::try_from(leaf_dual_sum_below_lca(arena, lu, lv) / 2)
+                .map_err(|_| WarpError::WeightOverflow)?;
             let obs = arena.match_obs[r];
             pairs.push(CsrMatchedPair {
                 u,
@@ -2892,7 +3136,8 @@ fn extract_matching(arena: &mut CsrArena) -> (Vec<CsrMatchedPair>, u64, u64) {
             let obs = arena.blossom_edges_obs_pool[s + i];
             let u = NodeId(arena.leaf_node[lu as usize]);
             let v = NodeId(arena.leaf_node[lv as usize]);
-            let weight = (leaf_dual_sum_below_lca(arena, lu, lv) / 2) as u32;
+            let weight = u32::try_from(leaf_dual_sum_below_lca(arena, lu, lv) / 2)
+                .map_err(|_| WarpError::WeightOverflow)?;
             pairs.push(CsrMatchedPair {
                 u,
                 v: Some(v),
@@ -2911,7 +3156,7 @@ fn extract_matching(arena: &mut CsrArena) -> (Vec<CsrMatchedPair>, u64, u64) {
         }
     }
 
-    (pairs, total_weight, total_obs)
+    Ok((pairs, total_weight, total_obs))
 }
 
 fn extract_pair_edges(
@@ -2920,13 +3165,17 @@ fn extract_pair_edges(
     u: u32,
     v_opt: Option<u32>,
     target_weight: u32,
+    target_obs: u64,
     out: &mut Vec<CsrMatchedEdge>,
 ) -> Result<(), WarpError> {
-    let target_w2x = (target_weight as i32) * 2;
+    let target_w2x = i64::from(target_weight) * 2;
     let ui = u as usize;
     match v_opt {
         None => {
-            if graph.bnd_weight_2x[ui] == target_w2x {
+            if graph.bnd_weight_2x[ui] != NO_BOUNDARY_W2X
+                && i64::from(graph.bnd_weight_2x[ui]) == target_w2x
+                && graph.bnd_obs[ui] == target_obs
+            {
                 out.push(CsrMatchedEdge::Boundary(u));
                 return Ok(());
             }
@@ -2935,14 +3184,18 @@ fn extract_pair_edges(
             let lo = graph.row_ptr[ui] as usize;
             let hi = graph.row_ptr[ui + 1] as usize;
             for (off, &e) in graph.adj[lo..hi].iter().enumerate() {
-                if e.to == v && e.w_2x == target_w2x {
-                    out.push(CsrMatchedEdge::Edge(graph.adj_edge_id[lo + off]));
-                    return Ok(());
+                if e.to == v && i64::from(e.w_2x) == target_w2x {
+                    let eid = graph.adj_edge_id[lo + off];
+                    if graph.edge_obs[eid as usize] == target_obs {
+                        out.push(CsrMatchedEdge::Edge(eid));
+                        return Ok(());
+                    }
                 }
             }
         }
     }
 
+    let target_u64 = u64::from(target_weight);
     arena.dijk_heap.clear();
     arena.dijk_touched.clear();
     arena.dijk_dist[ui] = 0;
@@ -2951,28 +3204,49 @@ fn extract_pair_edges(
     arena.dijk_touched.push(u);
     arena.dijk_heap.push(0, u);
 
-    let mut found_end: Option<(u32, bool)> = None;
+    let mut fast_found: Option<(u32, bool)> = None;
 
-    while let Some((d_cur, x)) = arena.dijk_heap.pop_min() {
+    while let Some((d_cur_u32, x)) = arena.dijk_heap.pop_min() {
+        let d_cur = u64::from(d_cur_u32);
         let xi = x as usize;
         if d_cur > arena.dijk_dist[xi] {
             continue;
         }
-        if d_cur > target_weight {
+        if d_cur > target_u64 {
             break;
         }
         match v_opt {
             Some(target_v) => {
-                if x == target_v {
-                    found_end = Some((x, false));
-                    break;
+                if x == target_v && d_cur == target_u64 {
+                    let mut obs = 0u64;
+                    let mut cur = x;
+                    while cur != u {
+                        let ci = cur as usize;
+                        obs ^= graph.edge_obs[arena.dijk_prev_eid[ci] as usize];
+                        cur = arena.dijk_prev_v[ci];
+                    }
+                    if obs == target_obs {
+                        fast_found = Some((x, false));
+                        break;
+                    }
                 }
             }
             None => {
                 let bw2 = graph.bnd_weight_2x[xi];
-                if bw2 != NO_BOUNDARY_W2X && d_cur + ((bw2 / 2) as u32) == target_weight {
-                    found_end = Some((x, true));
-                    break;
+                if bw2 != NO_BOUNDARY_W2X
+                    && d_cur.saturating_add(u64::from((bw2 / 2) as u32)) == target_u64
+                {
+                    let mut obs = graph.bnd_obs[xi];
+                    let mut cur = x;
+                    while cur != u {
+                        let ci = cur as usize;
+                        obs ^= graph.edge_obs[arena.dijk_prev_eid[ci] as usize];
+                        cur = arena.dijk_prev_v[ci];
+                    }
+                    if obs == target_obs {
+                        fast_found = Some((x, true));
+                        break;
+                    }
                 }
             }
         }
@@ -2981,20 +3255,20 @@ fn extract_pair_edges(
         for (off, &e) in graph.adj[lo..hi].iter().enumerate() {
             let y = e.to;
             let yi = y as usize;
-            let nd = d_cur + ((e.w_2x / 2) as u32);
-            if nd <= target_weight && nd < arena.dijk_dist[yi] {
-                if arena.dijk_dist[yi] == u32::MAX {
+            let nd = d_cur.saturating_add(u64::from((e.w_2x / 2) as u32));
+            if nd <= target_u64 && nd < arena.dijk_dist[yi] {
+                if arena.dijk_dist[yi] == u64::MAX {
                     arena.dijk_touched.push(y);
                 }
                 arena.dijk_dist[yi] = nd;
                 arena.dijk_prev_v[yi] = x;
                 arena.dijk_prev_eid[yi] = graph.adj_edge_id[lo + off];
-                arena.dijk_heap.push(nd, y);
+                arena.dijk_heap.push(nd as u32, y);
             }
         }
     }
 
-    let result = if let Some((end_v, is_bnd)) = found_end {
+    let result = if let Some((end_v, is_bnd)) = fast_found {
         if is_bnd {
             out.push(CsrMatchedEdge::Boundary(end_v));
         }
@@ -3006,12 +3280,20 @@ fn extract_pair_edges(
         }
         Ok(())
     } else {
-        Err(WarpError::CertificateInvalid)
+        extract_pair_edges_exact_obs_fallback(
+            graph,
+            arena,
+            u,
+            v_opt,
+            target_u64,
+            target_obs,
+            out,
+        )
     };
 
     for &t in &arena.dijk_touched {
         let ti = t as usize;
-        arena.dijk_dist[ti] = u32::MAX;
+        arena.dijk_dist[ti] = u64::MAX;
         arena.dijk_prev_v[ti] = NONE_U32;
         arena.dijk_prev_eid[ti] = NONE_U32;
     }
@@ -3020,11 +3302,132 @@ fn extract_pair_edges(
     result
 }
 
+fn extract_pair_edges_exact_obs_fallback(
+    graph: &CsrGraph,
+    arena: &CsrArena,
+    u: u32,
+    v_opt: Option<u32>,
+    target_u64: u64,
+    target_obs: u64,
+    out: &mut Vec<CsrMatchedEdge>,
+) -> Result<(), WarpError> {
+    let mut rev_dist: HashMap<u32, u64> = HashMap::with_capacity(arena.dijk_touched.len());
+    let mut rev_heap: RadixHeap<u32> = RadixHeap::new();
+
+    match v_opt {
+        Some(tv) => {
+            if arena.dijk_dist[tv as usize] != target_u64 {
+                return Err(WarpError::CertificateInvalid);
+            }
+            rev_dist.insert(tv, 0);
+            rev_heap.push(0, tv);
+        }
+        None => {
+            for &x in &arena.dijk_touched {
+                let bw2 = graph.bnd_weight_2x[x as usize];
+                if bw2 != NO_BOUNDARY_W2X {
+                    let bw = u64::from((bw2 / 2) as u32);
+                    if arena.dijk_dist[x as usize].saturating_add(bw) == target_u64 {
+                        rev_dist.insert(x, bw);
+                        rev_heap.push(bw as u32, x);
+                    }
+                }
+            }
+        }
+    }
+
+    while let Some((rd_u32, x)) = rev_heap.pop_min() {
+        let rd = u64::from(rd_u32);
+        if rev_dist.get(&x).copied().unwrap_or(u64::MAX) < rd {
+            continue;
+        }
+        let xi = x as usize;
+        let lo = graph.row_ptr[xi] as usize;
+        let hi = graph.row_ptr[xi + 1] as usize;
+        for &e in &graph.adj[lo..hi] {
+            let y = e.to;
+            let dy = arena.dijk_dist[y as usize];
+            if dy == u64::MAX {
+                continue;
+            }
+            let nrd = rd.saturating_add(u64::from((e.w_2x / 2) as u32));
+            if dy.saturating_add(nrd) <= target_u64
+                && nrd < rev_dist.get(&y).copied().unwrap_or(u64::MAX)
+            {
+                rev_dist.insert(y, nrd);
+                rev_heap.push(nrd as u32, y);
+            }
+        }
+    }
+
+    let mut queue: VecDeque<(u32, u64)> = VecDeque::new();
+    let mut parent: HashMap<(u32, u64), (u32, u64, u32)> = HashMap::new();
+    queue.push_back((u, 0));
+    parent.insert((u, 0), (NONE_U32, 0, NONE_U32));
+    let mut goal: Option<(u32, u64, bool)> = None;
+
+    while let Some((x, cur_obs)) = queue.pop_front() {
+        let xi = x as usize;
+        let dx = arena.dijk_dist[xi];
+        match v_opt {
+            Some(tv) => {
+                if x == tv && cur_obs == target_obs {
+                    goal = Some((x, cur_obs, false));
+                    break;
+                }
+            }
+            None => {
+                let bw2 = graph.bnd_weight_2x[xi];
+                if bw2 != NO_BOUNDARY_W2X
+                    && dx.saturating_add(u64::from((bw2 / 2) as u32)) == target_u64
+                    && (cur_obs ^ graph.bnd_obs[xi]) == target_obs
+                {
+                    goal = Some((x, cur_obs, true));
+                    break;
+                }
+            }
+        }
+
+        let lo = graph.row_ptr[xi] as usize;
+        let hi = graph.row_ptr[xi + 1] as usize;
+        for (off, &e) in graph.adj[lo..hi].iter().enumerate() {
+            let y = e.to;
+            let Some(&rdy) = rev_dist.get(&y) else {
+                continue;
+            };
+            let ew = u64::from((e.w_2x / 2) as u32);
+            if dx.saturating_add(ew).saturating_add(rdy) == target_u64 {
+                let eid = graph.adj_edge_id[lo + off];
+                let next_obs = cur_obs ^ graph.edge_obs[eid as usize];
+                if let Entry::Vacant(ent) = parent.entry((y, next_obs)) {
+                    ent.insert((x, cur_obs, eid));
+                    queue.push_back((y, next_obs));
+                }
+            }
+        }
+    }
+
+    if let Some((end_v, end_obs, is_bnd)) = goal {
+        if is_bnd {
+            out.push(CsrMatchedEdge::Boundary(end_v));
+        }
+        let mut cur = (end_v, end_obs);
+        while cur != (u, 0) {
+            let (px, pobs, eid) = parent[&cur];
+            out.push(CsrMatchedEdge::Edge(eid));
+            cur = (px, pobs);
+        }
+        Ok(())
+    } else {
+        Err(WarpError::CertificateInvalid)
+    }
+}
+
 fn compute_dual_objective_2x(arena: &CsrArena) -> i64 {
     let mut sum = 0i64;
     for r in 0..arena.state.len() {
         if arena.state[r] != STATE_DEAD {
-            sum += i64::from(arena.radius_offset[r]);
+            sum += arena.radius_offset[r];
         }
     }
     sum
@@ -3057,7 +3460,7 @@ fn build_csr_certificate(
     let mut node_duals_2x = vec![0i32; num_nodes];
     for r in 0..(arena.num_defects as usize) {
         let d = arena.leaf_node[r] as usize;
-        node_duals_2x[d] = arena.radius_offset[r];
+        node_duals_2x[d] = arena.radius_offset[r] as i32;
     }
 
     let n_regions = arena.state.len();
@@ -3183,6 +3586,9 @@ pub fn verify_csr_primal_dual_certificate(
             return Err(WarpError::CertificateInvalid);
         }
         if b.member_nodes.len() < 3 || (b.member_nodes.len() & 1) == 0 {
+            return Err(WarpError::CertificateInvalid);
+        }
+        if i32::try_from(b.z_2x).is_err() {
             return Err(WarpError::CertificateInvalid);
         }
     }
@@ -3388,7 +3794,113 @@ pub fn verify_csr_primal_dual_certificate(
         &b_parent,
         &b_depth,
         &deepest_blossom,
-    )
+    )?;
+
+    verify_csr_primal_paths(graph, solution)
+}
+
+fn verify_csr_primal_paths(
+    graph: &CsrGraph,
+    solution: &CsrMatchingSolution,
+) -> Result<(), WarpError> {
+    let n_nodes = graph.num_nodes as usize;
+    let mut dist: Vec<u64> = Vec::new();
+    let mut touched: Vec<u32> = Vec::new();
+    let mut heap: RadixHeap<u32> = RadixHeap::new();
+
+    for pair in &solution.pairs {
+        let u = pair.u.0;
+        let ui = u as usize;
+        let target = u64::from(pair.weight);
+
+        match pair.v {
+            None => {
+                let bw2 = graph.bnd_weight_2x[ui];
+                if bw2 != NO_BOUNDARY_W2X && u64::from((bw2 / 2) as u32) <= target {
+                    continue;
+                }
+            }
+            Some(v) => {
+                let v_id = v.0;
+                let lo = graph.row_ptr[ui] as usize;
+                let hi = graph.row_ptr[ui + 1] as usize;
+                let mut direct = false;
+                for &e in &graph.adj[lo..hi] {
+                    if e.to == v_id && u64::from((e.w_2x / 2) as u32) <= target {
+                        direct = true;
+                        break;
+                    }
+                }
+                if direct {
+                    continue;
+                }
+            }
+        }
+
+        if dist.is_empty() {
+            dist.resize(n_nodes, u64::MAX);
+        }
+        heap.clear();
+        touched.clear();
+        dist[ui] = 0;
+        touched.push(u);
+        heap.push(0, u);
+
+        let mut reachable = false;
+        while let Some((d_cur_u32, x)) = heap.pop_min() {
+            let d_cur = u64::from(d_cur_u32);
+            let xi = x as usize;
+            if d_cur > dist[xi] {
+                continue;
+            }
+            if d_cur > target {
+                break;
+            }
+            match pair.v {
+                Some(target_v) => {
+                    if x == target_v.0 {
+                        reachable = true;
+                        break;
+                    }
+                }
+                None => {
+                    let bw2 = graph.bnd_weight_2x[xi];
+                    if bw2 != NO_BOUNDARY_W2X
+                        && d_cur.saturating_add(u64::from((bw2 / 2) as u32)) <= target
+                    {
+                        reachable = true;
+                        break;
+                    }
+                }
+            }
+            let lo = graph.row_ptr[xi] as usize;
+            let hi = graph.row_ptr[xi + 1] as usize;
+            for &e in &graph.adj[lo..hi] {
+                let y = e.to;
+                let yi = y as usize;
+                let nd = d_cur.saturating_add(u64::from((e.w_2x / 2) as u32));
+                if nd <= target && nd < dist[yi] {
+                    if dist[yi] == u64::MAX {
+                        touched.push(y);
+                    }
+                    dist[yi] = nd;
+                    heap.push(nd as u32, y);
+                }
+            }
+        }
+
+        for &t in &touched {
+            dist[t as usize] = u64::MAX;
+        }
+        touched.clear();
+        heap.clear();
+
+        if !reachable {
+            return Err(WarpError::CertificateInvalid);
+        }
+    }
+
+    Ok(())
 }
 
 fn verify_csr_moats(
@@ -3459,7 +3971,9 @@ fn verify_csr_moats(
                 let vi = v as usize;
                 let next = vert_next[vi];
                 reg_owner[vi] = r;
-                reg_excess[vi] += z;
+                reg_excess[vi] = reg_excess[vi]
+                    .checked_add(z)
+                    .ok_or(WarpError::CertificateInvalid)?;
                 vert_next[vi] = reg_head[r as usize];
                 reg_head[r as usize] = v;
                 v = next;
@@ -3516,7 +4030,7 @@ fn verify_csr_moats(
             let ov = reg_owner[v];
             if ou != ov {
                 let ex_v = if ov == NONE_U32 { 0 } else { reg_excess[v] };
-                if ex_u + ex_v > e.w_2x {
+                if i64::from(ex_u) + i64::from(ex_v) > i64::from(e.w_2x) {
                     return Err(WarpError::CertificateInvalid);
                 }
             }
@@ -3575,7 +4089,7 @@ fn propagate_csr_region(
                     prop_heap.push((max_ex - cand) as u32, v);
                 }
             } else if ov != NONE_U32 {
-                if cur_ex + reg_excess[vi] > w_2x {
+                if i64::from(cur_ex) + i64::from(reg_excess[vi]) > i64::from(w_2x) {
                     return Err(WarpError::CertificateInvalid);
                 }
             } else if cur_ex >= w_2x {

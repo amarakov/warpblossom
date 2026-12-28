@@ -111,9 +111,9 @@ const PAYLOAD_MASK: u64 = !SHRINK_TAG;
 pub struct EventRadixHeap {
     shrink_now: Vec<u64>,
     edge_now: Vec<u64>,
-    buckets: [Vec<(u32, u64)>; 32],
-    non_empty: u32,
-    last_key: u32,
+    buckets: [Vec<(u64, u64)>; 64],
+    non_empty: u64,
+    last_key: u64,
     len: usize,
 }
 
@@ -146,37 +146,37 @@ impl EventRadixHeap {
     }
 
     #[inline]
-    pub fn push_edge(&mut self, key: u32, payload: u64) {
+    pub fn push_edge(&mut self, key: u64, payload: u64) {
         debug_assert!(key >= self.last_key);
         debug_assert!((payload & SHRINK_TAG) == 0);
         let diff = key ^ self.last_key;
         if diff == 0 {
             self.edge_now.push(payload);
         } else {
-            let b = (31 - diff.leading_zeros()) as usize;
+            let b = (63 - diff.leading_zeros()) as usize;
             self.buckets[b].push((key, payload));
-            self.non_empty |= 1u32 << b;
+            self.non_empty |= 1u64 << b;
         }
         self.len += 1;
     }
 
     #[inline]
-    pub fn push_shrink(&mut self, key: u32, payload: u64) {
+    pub fn push_shrink(&mut self, key: u64, payload: u64) {
         debug_assert!(key >= self.last_key);
         debug_assert!((payload & SHRINK_TAG) == 0);
         let diff = key ^ self.last_key;
         if diff == 0 {
             self.shrink_now.push(payload);
         } else {
-            let b = (31 - diff.leading_zeros()) as usize;
+            let b = (63 - diff.leading_zeros()) as usize;
             self.buckets[b].push((key, payload | SHRINK_TAG));
-            self.non_empty |= 1u32 << b;
+            self.non_empty |= 1u64 << b;
         }
         self.len += 1;
     }
 
     #[inline]
-    pub fn pop_min(&mut self) -> Option<(u32, bool, u64)> {
+    pub fn pop_min(&mut self) -> Option<(u64, bool, u64)> {
         if let Some(p) = self.shrink_now.pop() {
             self.len -= 1;
             return Some((self.last_key, true, p));
@@ -200,14 +200,14 @@ impl EventRadixHeap {
 
     fn pull(&mut self) {
         let b = self.non_empty.trailing_zeros() as usize;
-        let mut min_key = u32::MAX;
+        let mut min_key = u64::MAX;
         for &(k, _) in &self.buckets[b] {
             if k < min_key {
                 min_key = k;
             }
         }
         self.last_key = min_key;
-        self.non_empty &= !(1u32 << b);
+        self.non_empty &= !(1u64 << b);
         let mut src = std::mem::take(&mut self.buckets[b]);
         for (k, tagged) in src.drain(..) {
             let diff = k ^ min_key;
@@ -218,9 +218,9 @@ impl EventRadixHeap {
                     self.edge_now.push(tagged);
                 }
             } else {
-                let nb = (31 - diff.leading_zeros()) as usize;
+                let nb = (63 - diff.leading_zeros()) as usize;
                 self.buckets[nb].push((k, tagged));
-                self.non_empty |= 1u32 << nb;
+                self.non_empty |= 1u64 << nb;
             }
         }
         self.buckets[b] = src;

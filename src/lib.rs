@@ -23,7 +23,8 @@ use crate::warm_start::{
 pub use crate::csr::{
     verify_csr_primal_dual_certificate, CsrBoundaryInput, CsrDualCertificate, CsrEdgeInput,
     CsrGraph, CsrMatchedEdge, CsrMatchedPair, CsrMatchingSolution, CsrSolveStats, CsrSolver,
-    CsrSolverConfig, CsrWarmStats, EdgeWeightTarget, EdgeWeightUpdate, NO_BOUNDARY_W2X,
+    CsrSolverConfig, CsrWarmStats, EdgeWeightTarget, EdgeWeightUpdate, MAX_CSR_WEIGHT,
+    NO_BOUNDARY_W2X,
 };
 pub use crate::grid::ImplicitGrid as GridMetric2D;
 pub use crate::parallel_blossom::ParallelWarpBlossomBackend;

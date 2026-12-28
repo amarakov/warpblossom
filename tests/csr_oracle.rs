@@ -8,9 +8,10 @@ use rand::SeedableRng;
 use rand_chacha::ChaCha8Rng;
 use std::collections::HashSet;
 use warpblossom::{
-    verify_csr_primal_dual_certificate, CsrBoundaryInput, CsrEdgeInput, CsrGraph, CsrMatchedEdge,
-    CsrSolver, CsrSolverConfig, EdgeWeightTarget, EdgeWeightUpdate, EventRadixHeap, NodeId,
-    RadixHeap,
+    verify_csr_primal_dual_certificate, CsrBoundaryInput, CsrDualCertificate, CsrEdgeInput,
+    CsrGraph, CsrMatchedEdge, CsrMatchedPair, CsrMatchingSolution, CsrSolveStats, CsrSolver,
+    CsrSolverConfig, EdgeWeightTarget, EdgeWeightUpdate, EventRadixHeap, NodeId, RadixHeap,
+    WarpError, MAX_CSR_WEIGHT,
 };
 
 fn fusion_csr_oracle(
@@ -285,6 +286,14 @@ fn csr_weighted_3d_spacetime_oracle_and_certificates() {
                     solver_pre.decode_to_edges(&defects).expect("decode edges");
                 assert_eq!(sol_e.total_weight, oracle_w);
                 verify_decoded_edges(&graph, &defects, oracle_w, &matched_edges);
+                let mut edge_obs_xor = 0u64;
+                for &me in &matched_edges {
+                    match me {
+                        CsrMatchedEdge::Edge(eid) => edge_obs_xor ^= graph.edge_obs_mask(eid),
+                        CsrMatchedEdge::Boundary(u) => edge_obs_xor ^= graph.boundary_obs_mask(u),
+                    }
+                }
+                assert_eq!(edge_obs_xor, sol_e.obs_mask);
             }
         }
     }
@@ -307,8 +316,16 @@ fn csr_zero_weight_edges_and_nested_blossoms_oracle() {
                 .expect("zero-weight solve");
             assert_eq!(sol.total_weight, oracle_w);
             verify_csr_primal_dual_certificate(&graph, &defects, &sol, &cert).expect("valid cert");
-            let (_, matched_edges) = solver.decode_to_edges(&defects).expect("edges");
+            let (sol_e, matched_edges) = solver.decode_to_edges(&defects).expect("edges");
             verify_decoded_edges(&graph, &defects, oracle_w, &matched_edges);
+            let mut edge_obs_xor = 0u64;
+            for &me in &matched_edges {
+                match me {
+                    CsrMatchedEdge::Edge(eid) => edge_obs_xor ^= graph.edge_obs_mask(eid),
+                    CsrMatchedEdge::Boundary(u) => edge_obs_xor ^= graph.boundary_obs_mask(u),
+                }
+            }
+            assert_eq!(edge_obs_xor, sol_e.obs_mask);
         }
     }
 }
@@ -463,11 +480,661 @@ fn csr_warm_start_dense_blossoms_and_obs_parity() {
                 CsrMatchedEdge::Boundary(u) => edge_obs_xor ^= fresh_graph.boundary_obs_mask(u),
             }
         }
-        if base_sol.stats.blossoms_created == 0 && fresh_sol.stats.blossoms_created == 0 {
-            let _ = (obs_mask, edge_obs_xor);
-        }
+        assert_eq!(obs_mask, edge_obs_xor);
 
         warm_solver.revert_weights();
     }
     assert!(total_blossoms > 0);
+}
+
+#[test]
+fn csr_bug1_prematch_released_leaves_does_not_steal_blossom_lca() {
+    let edges = vec![
+        CsrEdgeInput {
+            u: 0,
+            v: 1,
+            weight: 0,
+            obs_mask: 0b0001,
+        },
+        CsrEdgeInput {
+            u: 0,
+            v: 2,
+            weight: 0,
+            obs_mask: 0b0010,
+        },
+        CsrEdgeInput {
+            u: 1,
+            v: 2,
+            weight: 0,
+            obs_mask: 0b0100,
+        },
+        CsrEdgeInput {
+            u: 0,
+            v: 3,
+            weight: 0,
+            obs_mask: 0b1000,
+        },
+        CsrEdgeInput {
+            u: 4,
+            v: 5,
+            weight: 0,
+            obs_mask: 0b0011,
+        },
+        CsrEdgeInput {
+            u: 2,
+            v: 4,
+            weight: 5,
+            obs_mask: 0b0101,
+        },
+        CsrEdgeInput {
+            u: 3,
+            v: 5,
+            weight: 10,
+            obs_mask: 0b1010,
+        },
+    ];
+    let defects = vec![
+        NodeId(0),
+        NodeId(1),
+        NodeId(4),
+        NodeId(5),
+        NodeId(3),
+        NodeId(2),
+    ];
+
+    let base_graph = CsrGraph::build(6, &edges, &[]).expect("valid graph");
+    let mut solver = CsrSolver::new(
+        base_graph,
+        CsrSolverConfig {
+            enable_min_edge_prematch: true,
+            verify_certificate_debug: true,
+        },
+    );
+    let (base_sol, base_cert) = solver.solve_with_certificate(&defects).expect("base solve");
+    let base_oracle = fusion_csr_oracle(6, &edges, &[], &defects);
+    assert_eq!(base_sol.total_weight, base_oracle);
+    assert!(base_sol.stats.blossoms_created >= 1);
+    verify_csr_primal_dual_certificate(solver.graph(), &defects, &base_sol, &base_cert)
+        .expect("base cert");
+
+    let updates = vec![
+        EdgeWeightUpdate {
+            target: EdgeWeightTarget::Edge(5),
+            new_weight: 0,
+        },
+        EdgeWeightUpdate {
+            target: EdgeWeightTarget::Edge(4),
+            new_weight: 5,
+        },
+    ];
+    let mut updated_edges = edges.clone();
+    updated_edges[5].weight = 0;
+    updated_edges[4].weight = 5;
+
+    let (warm_sol, _wstats, warm_cert) = solver
+        .reweight_and_repair_with_certificate(&defects, &updates)
+        .expect("warm repair");
+    let oracle_after = fusion_csr_oracle(6, &updated_edges, &[], &defects);
+    assert_eq!(warm_sol.total_weight, oracle_after);
+    verify_csr_primal_dual_certificate(solver.graph(), &defects, &warm_sol, &warm_cert)
+        .expect("warm cert");
+
+    let warm_edges = solver.extract_current_matched_edges().expect("warm edges");
+    verify_decoded_edges(solver.graph(), &defects, oracle_after, &warm_edges);
+    let mut edge_obs_xor = 0u64;
+    for &me in &warm_edges {
+        match me {
+            CsrMatchedEdge::Edge(eid) => edge_obs_xor ^= solver.graph().edge_obs_mask(eid),
+            CsrMatchedEdge::Boundary(u) => edge_obs_xor ^= solver.graph().boundary_obs_mask(u),
+        }
+    }
+    assert_eq!(edge_obs_xor, warm_sol.obs_mask);
+}
+
+#[test]
+fn csr_bug2_forged_certificate_primal_infeasibility_rejected() {
+    let disc_graph = CsrGraph::build(2, &[], &[]).expect("disconnected graph");
+    let defects = vec![NodeId(0), NodeId(1)];
+    let forged_sol = CsrMatchingSolution {
+        total_weight: 5,
+        dual_objective_2x: 10,
+        obs_mask: 0,
+        pairs: vec![CsrMatchedPair {
+            u: NodeId(0),
+            v: Some(NodeId(1)),
+            weight: 5,
+            obs_mask: 0,
+        }],
+        stats: CsrSolveStats::default(),
+    };
+    let forged_cert = CsrDualCertificate {
+        node_duals_2x: vec![5, 5],
+        blossom_duals: Vec::new(),
+        primal_weight: 5,
+        dual_objective_2x: 10,
+    };
+    assert_eq!(
+        verify_csr_primal_dual_certificate(&disc_graph, &defects, &forged_sol, &forged_cert),
+        Err(WarpError::CertificateInvalid)
+    );
+
+    let heavy_graph = CsrGraph::build(
+        2,
+        &[CsrEdgeInput {
+            u: 0,
+            v: 1,
+            weight: 20,
+            obs_mask: 0,
+        }],
+        &[],
+    )
+    .expect("heavy graph");
+    assert_eq!(
+        verify_csr_primal_dual_certificate(&heavy_graph, &defects, &forged_sol, &forged_cert),
+        Err(WarpError::CertificateInvalid)
+    );
+
+    let far_bnd_graph = CsrGraph::build(
+        2,
+        &[CsrEdgeInput {
+            u: 0,
+            v: 1,
+            weight: 20,
+            obs_mask: 0,
+        }],
+        &[CsrBoundaryInput {
+            u: 1,
+            weight: 10,
+            obs_mask: 0,
+        }],
+    )
+    .expect("far boundary graph");
+    let single_defect = vec![NodeId(0)];
+    let forged_bnd_sol = CsrMatchingSolution {
+        total_weight: 5,
+        dual_objective_2x: 10,
+        obs_mask: 0,
+        pairs: vec![CsrMatchedPair {
+            u: NodeId(0),
+            v: None,
+            weight: 5,
+            obs_mask: 0,
+        }],
+        stats: CsrSolveStats::default(),
+    };
+    let forged_bnd_cert = CsrDualCertificate {
+        node_duals_2x: vec![10, 0],
+        blossom_duals: Vec::new(),
+        primal_weight: 5,
+        dual_objective_2x: 10,
+    };
+    assert_eq!(
+        verify_csr_primal_dual_certificate(
+            &far_bnd_graph,
+            &single_defect,
+            &forged_bnd_sol,
+            &forged_bnd_cert,
+        ),
+        Err(WarpError::CertificateInvalid)
+    );
+
+    let disc_bnd_graph = CsrGraph::build(
+        2,
+        &[],
+        &[CsrBoundaryInput {
+            u: 1,
+            weight: 5,
+            obs_mask: 0,
+        }],
+    )
+    .expect("disconnected boundary graph");
+    assert_eq!(
+        verify_csr_primal_dual_certificate(
+            &disc_bnd_graph,
+            &single_defect,
+            &forged_bnd_sol,
+            &forged_bnd_cert,
+        ),
+        Err(WarpError::CertificateInvalid)
+    );
+}
+
+#[test]
+fn csr_bug3_min_inc_revert_graph_mut_boundary_addition_and_unowned_increase() {
+    let edges = vec![
+        CsrEdgeInput {
+            u: 0,
+            v: 1,
+            weight: 2,
+            obs_mask: 1,
+        },
+        CsrEdgeInput {
+            u: 1,
+            v: 2,
+            weight: 2,
+            obs_mask: 2,
+        },
+        CsrEdgeInput {
+            u: 0,
+            v: 2,
+            weight: 10,
+            obs_mask: 4,
+        },
+    ];
+    let graph = CsrGraph::build(3, &edges, &[]).expect("triangle");
+    let mut solver = CsrSolver::new(graph, CsrSolverConfig::default());
+    let defects = vec![NodeId(0), NodeId(2)];
+
+    let sol0 = solver.solve(&defects).expect("base solve");
+    assert_eq!(sol0.total_weight, 4);
+
+    let inc_updates = vec![
+        EdgeWeightUpdate {
+            target: EdgeWeightTarget::Edge(0),
+            new_weight: 12,
+        },
+        EdgeWeightUpdate {
+            target: EdgeWeightTarget::Edge(1),
+            new_weight: 12,
+        },
+    ];
+    let (rep_sol, _ws, rep_cert) = solver
+        .reweight_and_repair_with_certificate(&defects, &inc_updates)
+        .expect("repair increase");
+    assert_eq!(rep_sol.total_weight, 10);
+    verify_csr_primal_dual_certificate(solver.graph(), &defects, &rep_sol, &rep_cert)
+        .expect("rep cert");
+
+    let mid_sol = solver.solve(&defects).expect("fresh solve while modified");
+    assert_eq!(mid_sol.total_weight, 10);
+
+    solver.revert_weights();
+    let (rev_sol, rev_cert) = solver
+        .solve_with_certificate(&defects)
+        .expect("solve after revert");
+    assert_eq!(rev_sol.total_weight, 4);
+    verify_csr_primal_dual_certificate(solver.graph(), &defects, &rev_sol, &rev_cert)
+        .expect("rev cert");
+
+    solver
+        .reweight_and_repair_in_place(&[EdgeWeightUpdate {
+            target: EdgeWeightTarget::Edge(0),
+            new_weight: 12,
+        }])
+        .expect("repair edge 0");
+    solver
+        .graph_mut()
+        .set_edge_weight(1, 12)
+        .expect("graph_mut edge 1");
+    let (gm_sol, gm_cert) = solver
+        .solve_with_certificate(&defects)
+        .expect("solve after graph_mut");
+    assert_eq!(gm_sol.total_weight, 10);
+    verify_csr_primal_dual_certificate(solver.graph(), &defects, &gm_sol, &gm_cert)
+        .expect("gm cert");
+
+    let bndless_graph = CsrGraph::build(
+        2,
+        &[CsrEdgeInput {
+            u: 0,
+            v: 1,
+            weight: 20,
+            obs_mask: 1,
+        }],
+        &[],
+    )
+    .expect("boundaryless");
+    let mut bsolver = CsrSolver::new(bndless_graph, CsrSolverConfig::default());
+    assert!(!bsolver.graph().has_any_boundary());
+    assert_eq!(bsolver.solve(&[NodeId(0)]), Err(WarpError::OddDefectCount));
+
+    let pair_defs = vec![NodeId(0), NodeId(1)];
+    let base_b = bsolver.solve(&pair_defs).expect("base pair");
+    assert_eq!(base_b.total_weight, 20);
+
+    let bnd_adds = vec![
+        EdgeWeightUpdate {
+            target: EdgeWeightTarget::Boundary(0),
+            new_weight: 3,
+        },
+        EdgeWeightUpdate {
+            target: EdgeWeightTarget::Boundary(1),
+            new_weight: 4,
+        },
+    ];
+    let (b_sol, _bws, b_cert) = bsolver
+        .reweight_and_repair_with_certificate(&pair_defs, &bnd_adds)
+        .expect("boundary add repair");
+    assert!(bsolver.graph().has_any_boundary());
+    assert_eq!(b_sol.total_weight, 7);
+    verify_csr_primal_dual_certificate(bsolver.graph(), &pair_defs, &b_sol, &b_cert)
+        .expect("boundary add cert");
+
+    let odd_sol = bsolver.solve(&[NodeId(0)]).expect("odd defect with bnd");
+    assert_eq!(odd_sol.total_weight, 3);
+
+    bsolver.revert_weights();
+    assert!(!bsolver.graph().has_any_boundary());
+    assert_eq!(bsolver.graph().boundary_weight(0), None);
+    assert_eq!(bsolver.solve(&[NodeId(0)]), Err(WarpError::OddDefectCount));
+    let (back_sol, back_cert) = bsolver
+        .solve_with_certificate(&pair_defs)
+        .expect("back to base");
+    assert_eq!(back_sol.total_weight, 20);
+    verify_csr_primal_dual_certificate(bsolver.graph(), &pair_defs, &back_sol, &back_cert)
+        .expect("back cert");
+
+    let unowned_graph = CsrGraph::build(
+        4,
+        &[
+            CsrEdgeInput {
+                u: 0,
+                v: 1,
+                weight: 10,
+                obs_mask: 1,
+            },
+            CsrEdgeInput {
+                u: 0,
+                v: 2,
+                weight: 5,
+                obs_mask: 2,
+            },
+            CsrEdgeInput {
+                u: 1,
+                v: 3,
+                weight: 15,
+                obs_mask: 4,
+            },
+            CsrEdgeInput {
+                u: 2,
+                v: 3,
+                weight: 5,
+                obs_mask: 8,
+            },
+        ],
+        &[],
+    )
+    .expect("unowned graph");
+    let mut usolver = CsrSolver::new(unowned_graph, CsrSolverConfig::default());
+    let udefs = vec![NodeId(0), NodeId(1)];
+    let us0 = usolver.solve(&udefs).expect("base unowned");
+    assert_eq!(us0.total_weight, 10);
+    let (us1, _uws, uc1) = usolver
+        .reweight_and_repair_with_certificate(
+            &udefs,
+            &[
+                EdgeWeightUpdate {
+                    target: EdgeWeightTarget::Edge(1),
+                    new_weight: 2,
+                },
+                EdgeWeightUpdate {
+                    target: EdgeWeightTarget::Edge(2),
+                    new_weight: 25,
+                },
+            ],
+        )
+        .expect("unowned repair 1");
+    assert_eq!(us1.total_weight, 10);
+    verify_csr_primal_dual_certificate(usolver.graph(), &udefs, &us1, &uc1).expect("uc1");
+    let (us2, _uws2, uc2) = usolver
+        .reweight_and_repair_with_certificate(
+            &udefs,
+            &[EdgeWeightUpdate {
+                target: EdgeWeightTarget::Edge(1),
+                new_weight: 9,
+            }],
+        )
+        .expect("unowned increase repair");
+    assert_eq!(us2.total_weight, 10);
+    verify_csr_primal_dual_certificate(usolver.graph(), &udefs, &us2, &uc2).expect("uc2");
+}
+
+#[test]
+fn csr_bug4_extreme_weights_no_overflow() {
+    assert_eq!(
+        CsrGraph::build(
+            2,
+            &[CsrEdgeInput {
+                u: 0,
+                v: 1,
+                weight: MAX_CSR_WEIGHT + 1,
+                obs_mask: 0,
+            }],
+            &[],
+        )
+        .err(),
+        Some(WarpError::WeightOverflow)
+    );
+    assert_eq!(
+        CsrGraph::build(
+            2,
+            &[],
+            &[CsrBoundaryInput {
+                u: 0,
+                weight: u32::MAX,
+                obs_mask: 0,
+            }],
+        )
+        .err(),
+        Some(WarpError::WeightOverflow)
+    );
+
+    let mut chain_ok_edges = Vec::new();
+    for i in 0..10u32 {
+        chain_ok_edges.push(CsrEdgeInput {
+            u: i,
+            v: i + 1,
+            weight: 200_000_000,
+            obs_mask: 1u64 << (i % 4),
+        });
+    }
+    let chain_ok = CsrGraph::build(11, &chain_ok_edges, &[]).expect("valid large chain");
+    let mut solver_ok = CsrSolver::new(chain_ok.clone(), CsrSolverConfig::default());
+    let defs_ok = vec![NodeId(0), NodeId(10)];
+    let (sol_ok, cert_ok) = solver_ok
+        .solve_with_certificate(&defs_ok)
+        .expect("large chain solves without i32 time overflow");
+    assert_eq!(sol_ok.total_weight, 2_000_000_000);
+    verify_csr_primal_dual_certificate(&chain_ok, &defs_ok, &sol_ok, &cert_ok)
+        .expect("large chain cert valid");
+
+    assert_eq!(
+        solver_ok.apply_scoped_weight_updates(&[EdgeWeightUpdate {
+            target: EdgeWeightTarget::Edge(0),
+            new_weight: MAX_CSR_WEIGHT + 1,
+        }]),
+        Err(WarpError::WeightOverflow)
+    );
+    assert_eq!(
+        solver_ok.graph_mut().set_edge_weight(0, MAX_CSR_WEIGHT + 1),
+        Err(WarpError::WeightOverflow)
+    );
+    assert_eq!(
+        solver_ok
+            .graph_mut()
+            .set_boundary_weight(0, MAX_CSR_WEIGHT + 1),
+        Err(WarpError::WeightOverflow)
+    );
+
+    let mut chain_huge_edges = Vec::new();
+    for i in 0..14u32 {
+        chain_huge_edges.push(CsrEdgeInput {
+            u: i,
+            v: i + 1,
+            weight: 200_000_000,
+            obs_mask: 0,
+        });
+    }
+    let chain_huge = CsrGraph::build(15, &chain_huge_edges, &[]).expect("huge chain");
+    let mut solver_huge = CsrSolver::new(chain_huge, CsrSolverConfig::default());
+    assert_eq!(
+        solver_huge.solve(&[NodeId(0), NodeId(14)]),
+        Err(WarpError::WeightOverflow)
+    );
+}
+
+#[test]
+fn csr_bug5_equal_weight_diamond_obs_mask_exact() {
+    let edges = vec![
+        CsrEdgeInput {
+            u: 0,
+            v: 1,
+            weight: 5,
+            obs_mask: 0b0001,
+        },
+        CsrEdgeInput {
+            u: 1,
+            v: 3,
+            weight: 5,
+            obs_mask: 0b0010,
+        },
+        CsrEdgeInput {
+            u: 0,
+            v: 2,
+            weight: 5,
+            obs_mask: 0b0100,
+        },
+        CsrEdgeInput {
+            u: 2,
+            v: 3,
+            weight: 5,
+            obs_mask: 0b1000,
+        },
+    ];
+    let boundaries = vec![
+        CsrBoundaryInput {
+            u: 1,
+            weight: 5,
+            obs_mask: 0b10000,
+        },
+        CsrBoundaryInput {
+            u: 2,
+            weight: 5,
+            obs_mask: 0b100000,
+        },
+    ];
+    let graph = CsrGraph::build(4, &edges, &boundaries).expect("diamond");
+    let mut solver = CsrSolver::new(graph.clone(), CsrSolverConfig::default());
+
+    for defects in [vec![NodeId(0), NodeId(3)], vec![NodeId(0)], vec![NodeId(3)]] {
+        let (sol, matched_edges) = solver.decode_to_edges(&defects).expect("decode diamond");
+        verify_decoded_edges(&graph, &defects, sol.total_weight, &matched_edges);
+        let mut edge_obs_xor = 0u64;
+        for &me in &matched_edges {
+            match me {
+                CsrMatchedEdge::Edge(eid) => edge_obs_xor ^= graph.edge_obs_mask(eid),
+                CsrMatchedEdge::Boundary(u) => edge_obs_xor ^= graph.boundary_obs_mask(u),
+            }
+        }
+        assert_eq!(edge_obs_xor, sol.obs_mask);
+
+        let cur_edges = solver.extract_current_matched_edges().expect("cur edges");
+        let mut cur_xor = 0u64;
+        for &me in &cur_edges {
+            match me {
+                CsrMatchedEdge::Edge(eid) => cur_xor ^= graph.edge_obs_mask(eid),
+                CsrMatchedEdge::Boundary(u) => cur_xor ^= graph.boundary_obs_mask(u),
+            }
+        }
+        assert_eq!(cur_xor, sol.obs_mask);
+    }
+}
+
+#[test]
+fn csr_benchmark_entrypoints_dense_bitpacked_and_scoped_updates() {
+    let mut rng = ChaCha8Rng::seed_from_u64(0xBE4C_0006);
+    for &(nx, ny, nt) in &[(5, 5, 3), (3, 3, 7)] {
+        let (n, base_edges, base_boundaries) =
+            build_3d_spacetime_graph(&mut rng, nx, ny, nt, 500, 8000, true);
+        let base_graph = CsrGraph::build(n, &base_edges, &base_boundaries).expect("graph");
+        let mut solver = CsrSolver::new(base_graph.clone(), CsrSolverConfig::default());
+        let n_usize = n as usize;
+        let packed_len = n_usize.div_ceil(8);
+
+        for shot in 0..25 {
+            let defects = if shot == 0 {
+                Vec::new()
+            } else if shot == 1 {
+                vec![NodeId(0), NodeId(n - 1)]
+            } else {
+                sample_defects(&mut rng, n, 0.22, false)
+            };
+
+            let mut dense = vec![0u8; n_usize];
+            let mut packed = vec![0u8; packed_len];
+            for (k, &d) in defects.iter().enumerate() {
+                let idx = d.index();
+                dense[idx] = if k % 3 == 0 {
+                    1
+                } else if k % 3 == 1 {
+                    7
+                } else {
+                    255
+                };
+                packed[idx >> 3] |= 1u8 << (idx & 7);
+            }
+
+            let expected = solver.solve_weight_and_obs(&defects).expect("slice solve");
+            let from_dense = solver
+                .solve_weight_and_obs_dense_u8(&dense)
+                .expect("dense solve");
+            let from_packed = solver
+                .solve_weight_and_obs_bitpacked(&packed)
+                .expect("bitpacked solve");
+            assert_eq!(from_dense, expected);
+            assert_eq!(from_packed, expected);
+
+            let m = base_edges.len();
+            let mut cur_edges = base_edges.clone();
+            let mut updates = Vec::new();
+            for _ in 0..8 {
+                let eid = rng.random_range(0..m);
+                let new_w = rng.random_range(0..=10000);
+                cur_edges[eid].weight = new_w;
+                updates.push(EdgeWeightUpdate {
+                    target: EdgeWeightTarget::Edge(eid as u32),
+                    new_weight: new_w,
+                });
+            }
+
+            solver
+                .apply_scoped_weight_updates(&updates)
+                .expect("scoped apply");
+            let (scoped_w, scoped_obs) = solver
+                .solve_weight_and_obs_bitpacked(&packed)
+                .expect("scoped bitpacked solve");
+            let oracle_w = fusion_csr_oracle(n, &cur_edges, &base_boundaries, &defects);
+            assert_eq!(scoped_w, oracle_w);
+
+            let fresh_graph =
+                CsrGraph::build(n, &cur_edges, &base_boundaries).expect("fresh graph");
+            let mut fresh_solver = CsrSolver::new(fresh_graph, CsrSolverConfig::default());
+            let (fresh_w, _fresh_obs) = fresh_solver
+                .solve_weight_and_obs(&defects)
+                .expect("fresh solve");
+            assert_eq!(scoped_w, fresh_w);
+            let _ = scoped_obs;
+
+            solver.revert_weights();
+            for (eid, e) in base_edges.iter().enumerate() {
+                assert_eq!(solver.graph().edge_weight(eid as u32), e.weight);
+            }
+            let after_revert = solver
+                .solve_weight_and_obs_dense_u8(&dense)
+                .expect("after revert solve");
+            assert_eq!(after_revert, expected);
+        }
+
+        let bad_dense = vec![0u8; n_usize + 1];
+        assert_eq!(
+            solver.solve_weight_and_obs_dense_u8(&bad_dense),
+            Err(WarpError::OutOfBoundsNode)
+        );
+        let mut bad_packed = vec![0u8; packed_len + 1];
+        bad_packed[packed_len] = 1;
+        assert_eq!(
+            solver.solve_weight_and_obs_bitpacked(&bad_packed),
+            Err(WarpError::OutOfBoundsNode)
+        );
+    }
 }
