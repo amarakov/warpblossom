@@ -1,9 +1,11 @@
 pub mod arena;
 pub mod bucket_queue;
 pub mod certificate;
+pub mod csr;
 pub mod grid;
 pub mod parallel_blossom;
 pub mod prematch;
+pub mod radix_heap;
 pub mod serial_blossom;
 pub mod spin_pool;
 pub mod traits;
@@ -19,8 +21,15 @@ use crate::warm_start::{
     build_warm_state_from_snapshot, solve_incremental_warm, solve_window_warm, WarmArenaSnapshot,
 };
 
+pub use crate::csr::{
+    verify_csr_primal_dual_certificate, CsrBoundaryInput, CsrDualCertificate, CsrEdgeInput,
+    CsrGraph, CsrMatchedEdge, CsrMatchedPair, CsrMatchingSolution, CsrSolveStats, CsrSolver,
+    CsrSolverConfig, CsrWarmStats, EdgeWeightTarget, EdgeWeightUpdate, MAX_CSR_WEIGHT,
+    NO_BOUNDARY_W2X,
+};
 pub use crate::grid::ImplicitGrid as GridMetric2D;
 pub use crate::parallel_blossom::ParallelWarpBlossomBackend;
+pub use crate::radix_heap::{EventRadixHeap, RadixHeap};
 pub use crate::traits::{DualGridMetric, MwpmBackend};
 pub use crate::types::{
     BlossomDualEntry, BlossomId, BoundaryMode, DualCertificate, DualCoord, GridEdgeWeights,
