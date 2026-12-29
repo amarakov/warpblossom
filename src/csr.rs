@@ -2471,8 +2471,7 @@ fn run_blossom_loop(
             handle_edge_event(graph, arena, payload, time, &mut unmatched_trees, stats)?;
         }
     }
-    for r in 0..arena.regions_hot.len() {
-        let rh = arena.regions_hot[r];
+    for &rh in &arena.regions_hot {
         if rh.state() != STATE_DEAD
             && (rh.radius_offset < 0 || rh.radius_offset > i64::from(i32::MAX))
         {
