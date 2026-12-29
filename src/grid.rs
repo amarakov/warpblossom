@@ -9,12 +9,52 @@ pub const DIR_UP: u8 = 2;
 pub const DIR_DOWN: u8 = 3;
 pub const DIR_BOUNDARY: u8 = 4;
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MagicDiv {
+    mul: u64,
+    d: u32,
+}
+
+impl MagicDiv {
+    #[inline]
+    pub const fn new(d: u32) -> Self {
+        debug_assert!(d >= 1);
+        let mul = if d == 1 {
+            0
+        } else {
+            (u64::MAX / (d as u64)) + 1
+        };
+        Self { mul, d }
+    }
+
+    #[inline]
+    pub const fn divisor(self) -> u32 {
+        self.d
+    }
+
+    #[inline]
+    pub const fn div(self, u: u32) -> u32 {
+        if self.d == 1 {
+            u
+        } else {
+            (((u as u128) * (self.mul as u128)) >> 64) as u32
+        }
+    }
+
+    #[inline]
+    pub const fn divmod(self, u: u32) -> (u32, u32) {
+        let q = self.div(u);
+        (q, u - q * self.d)
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct ImplicitGrid {
     topology: Topology,
     width: u32,
     height: u32,
     num_nodes: u32,
+    width_div: MagicDiv,
 }
 
 impl ImplicitGrid {
@@ -36,7 +76,18 @@ impl ImplicitGrid {
             width,
             height,
             num_nodes: num_nodes_u64 as u32,
+            width_div: MagicDiv::new(width),
         })
+    }
+
+    #[inline]
+    pub const fn width_div(&self) -> MagicDiv {
+        self.width_div
+    }
+
+    #[inline]
+    pub const fn divmod_width(&self, u: u32) -> (u32, u32) {
+        self.width_div.divmod(u)
     }
 
     #[inline]
@@ -61,15 +112,13 @@ impl ImplicitGrid {
 
     #[inline]
     pub const fn is_perimeter(&self, u: u32) -> bool {
-        let x = u % self.width;
-        let y = u / self.width;
+        let (y, x) = self.width_div.divmod(u);
         x == 0 || x + 1 == self.width || y == 0 || y + 1 == self.height
     }
 
     #[inline]
     pub const fn boundary_distance(&self, u: u32) -> u32 {
-        let x = u % self.width;
-        let y = u / self.width;
+        let (y, x) = self.width_div.divmod(u);
         let dx = if x + 1 < self.width - x {
             x + 1
         } else {
@@ -91,8 +140,7 @@ impl ImplicitGrid {
     pub fn neighbor_unchecked_torus(&self, u: u32, dir: u8) -> u32 {
         let w = self.width;
         let h = self.height;
-        let x = u % w;
-        let y = u / w;
+        let (y, x) = self.width_div.divmod(u);
         match dir {
             DIR_LEFT => {
                 let nx = if x == 0 { w - 1 } else { x - 1 };
@@ -117,8 +165,7 @@ impl ImplicitGrid {
     pub fn neighbor_planar(&self, u: u32, dir: u8) -> Option<u32> {
         let w = self.width;
         let h = self.height;
-        let x = u % w;
-        let y = u / w;
+        let (y, x) = self.width_div.divmod(u);
         match dir {
             DIR_LEFT => {
                 if x > 0 {
@@ -196,9 +243,10 @@ impl ImplicitGrid {
     }
 
     #[inline]
-    pub fn dir_weight_2x<const IS_TORUS: bool, const UNIT_WEIGHT: bool>(
+    pub fn dir_weight_2x_xy<const IS_TORUS: bool, const UNIT_WEIGHT: bool>(
         &self,
-        u: u32,
+        gx: u32,
+        gy: u32,
         dir: u8,
         edge_weights: Option<&GridEdgeWeights>,
     ) -> i32 {
@@ -208,8 +256,8 @@ impl ImplicitGrid {
         let ew = edge_weights.expect("validated edge weights");
         let w = self.width as usize;
         let h = self.height as usize;
-        let x = (u % self.width) as usize;
-        let y = (u / self.width) as usize;
+        let x = gx as usize;
+        let y = gy as usize;
         let raw = if IS_TORUS {
             match dir {
                 DIR_LEFT => {
@@ -233,6 +281,20 @@ impl ImplicitGrid {
         };
         i32::from(raw) * 2
     }
+
+    #[inline]
+    pub fn dir_weight_2x<const IS_TORUS: bool, const UNIT_WEIGHT: bool>(
+        &self,
+        u: u32,
+        dir: u8,
+        edge_weights: Option<&GridEdgeWeights>,
+    ) -> i32 {
+        if UNIT_WEIGHT || dir == DIR_BOUNDARY {
+            return 2;
+        }
+        let (y, x) = self.width_div.divmod(u);
+        self.dir_weight_2x_xy::<IS_TORUS, false>(x, y, dir, edge_weights)
+    }
 }
 
 impl DualGridMetric for ImplicitGrid {
@@ -248,10 +310,8 @@ impl DualGridMetric for ImplicitGrid {
 
     #[inline]
     fn coord(&self, id: NodeId) -> DualCoord {
-        DualCoord {
-            x: id.0 % self.width,
-            y: id.0 / self.width,
-        }
+        let (y, x) = self.width_div.divmod(id.0);
+        DualCoord { x, y }
     }
 
     #[inline]
@@ -281,10 +341,8 @@ impl DualGridMetric for ImplicitGrid {
 
     #[inline]
     fn manhattan_distance(&self, a: NodeId, b: NodeId) -> (u32, [bool; 2]) {
-        let ax = a.0 % self.width;
-        let ay = a.0 / self.width;
-        let bx = b.0 % self.width;
-        let by = b.0 / self.width;
+        let (ay, ax) = self.width_div.divmod(a.0);
+        let (by, bx) = self.width_div.divmod(b.0);
         let dx = ax.abs_diff(bx);
         let dy = ay.abs_diff(by);
         match self.topology {

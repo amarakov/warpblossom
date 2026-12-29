@@ -5,6 +5,7 @@ pub mod grid;
 pub mod parallel_blossom;
 pub mod prematch;
 pub mod serial_blossom;
+pub mod spin_pool;
 pub mod traits;
 pub mod types;
 pub mod warm_start;
