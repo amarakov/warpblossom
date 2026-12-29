@@ -1138,3 +1138,280 @@ fn csr_benchmark_entrypoints_dense_bitpacked_and_scoped_updates() {
         );
     }
 }
+
+#[test]
+fn event_radix_heap_wheel_and_large_keys_fuzz() {
+    let mut rng = ChaCha8Rng::seed_from_u64(0xF00D_7711);
+    let mut heap = EventRadixHeap::new();
+    for round in 0..8u64 {
+        heap.clear();
+        let mut cur = if round % 2 == 0 { 0u64 } else { 1u64 << 42 };
+        let mut pushed = 0usize;
+        for step in 0..800u64 {
+            let delta = match step % 5 {
+                0 => 0,
+                1 => rng.random_range(1..=63u64),
+                2 => rng.random_range(64..=4096u64),
+                3 => rng.random_range(4097..=1_000_000u64),
+                _ => rng.random_range(0..=128u64),
+            };
+            let k = cur + delta;
+            let is_shrink = rng.random_bool(0.35);
+            if is_shrink {
+                heap.push_shrink(k, step);
+            } else {
+                heap.push_edge(k, step);
+            }
+            pushed += 1;
+            if step % 3 == 0 {
+                let (pk, _, _) = heap.pop_min().expect("non-empty");
+                assert!(pk >= cur);
+                cur = pk;
+                pushed -= 1;
+            }
+        }
+        let mut prev_k = 0u64;
+        let mut prev_was_edge_at_prev_k = false;
+        while let Some((pk, is_shrink, _)) = heap.pop_min() {
+            assert!(pk >= cur);
+            if pk == prev_k && prev_was_edge_at_prev_k {
+                assert!(!is_shrink);
+            }
+            if pk != prev_k {
+                prev_k = pk;
+                prev_was_edge_at_prev_k = !is_shrink;
+            } else if !is_shrink {
+                prev_was_edge_at_prev_k = true;
+            }
+            cur = pk;
+            pushed -= 1;
+        }
+        assert_eq!(pushed, 0);
+        assert!(heap.is_empty());
+    }
+}
+
+#[test]
+fn csr_neon_dense_u8_and_batch_bitpacked_parity() {
+    let mut rng = ChaCha8Rng::seed_from_u64(0x4E04_BA7C);
+    for &(nx, ny, nt, single_bit_obs) in &[
+        (3, 5, 1, true),
+        (4, 4, 1, true),
+        (5, 3, 2, false),
+        (4, 4, 2, true),
+        (5, 5, 3, true),
+    ] {
+        let (n, mut edges, mut boundaries) =
+            build_3d_spacetime_graph(&mut rng, nx, ny, nt, 100, 4000, true);
+        if single_bit_obs {
+            for e in &mut edges {
+                e.obs_mask &= 1;
+            }
+            for b in &mut boundaries {
+                b.obs_mask &= 1;
+            }
+        }
+        let graph = CsrGraph::build(n, &edges, &boundaries).expect("graph");
+        let mut solver = CsrSolver::new(graph.clone(), CsrSolverConfig::default());
+        let n_usize = n as usize;
+        let stride = n_usize.div_ceil(8);
+        let num_shots = 48usize;
+        let mut batch_buf = vec![0u8; num_shots * stride];
+        let mut expected = Vec::with_capacity(num_shots);
+
+        for shot in 0..num_shots {
+            let defects = match shot {
+                0 => Vec::new(),
+                1 => vec![NodeId(0)],
+                2 => vec![NodeId(n - 1)],
+                3 => {
+                    let mut v = Vec::new();
+                    for &cand in &[0u32, 7, 8, 15, 16, 17, n - 1] {
+                        if cand < n && !v.contains(&NodeId(cand)) {
+                            v.push(NodeId(cand));
+                        }
+                    }
+                    v
+                }
+                _ => sample_defects(&mut rng, n, 0.25, false),
+            };
+
+            let mut dense = vec![0u8; n_usize];
+            let shot_slice = &mut batch_buf[shot * stride..(shot + 1) * stride];
+            for (k, &d) in defects.iter().enumerate() {
+                let idx = d.index();
+                dense[idx] = match k % 4 {
+                    0 => 1,
+                    1 => 2,
+                    2 => 128,
+                    _ => 255,
+                };
+                shot_slice[idx >> 3] |= 1u8 << (idx & 7);
+            }
+
+            let exp = solver.solve_weight_and_obs(&defects).expect("slice solve");
+            let from_dense = solver
+                .solve_weight_and_obs_dense_u8(&dense)
+                .expect("dense solve");
+            let from_packed = solver
+                .solve_weight_and_obs_bitpacked(shot_slice)
+                .expect("packed solve");
+            assert_eq!(from_dense, exp);
+            assert_eq!(from_packed, exp);
+            expected.push(exp);
+        }
+
+        for threads in [0usize, 1, 2, 4] {
+            let batch_res = graph
+                .decode_batch_bitpacked(&batch_buf, stride, threads)
+                .expect("batch decode");
+            assert_eq!(batch_res, expected);
+        }
+
+        assert_eq!(
+            graph.decode_batch_bitpacked(&[], 0, 2).expect("empty"),
+            Vec::<(u64, u64)>::new()
+        );
+        assert_eq!(
+            graph.decode_batch_bitpacked(&[0u8], 0, 2),
+            Err(WarpError::InvalidDimensions)
+        );
+        if stride > 1 {
+            assert_eq!(
+                graph.decode_batch_bitpacked(&vec![0u8; stride + 1], stride, 2),
+                Err(WarpError::InvalidDimensions)
+            );
+        }
+    }
+}
+
+#[test]
+fn csr_fuzz_500_weighted_3d_graphs_oracle_and_warm_start() {
+    let mut rng = ChaCha8Rng::seed_from_u64(0xF022_0500);
+    let mut total_blossoms = 0u64;
+    let mut total_expanded = 0u64;
+
+    for graph_idx in 0..500usize {
+        let nx = rng.random_range(3..=4u32);
+        let ny = rng.random_range(3..=4u32);
+        let nt = rng.random_range(2..=3u32);
+        let with_bnd = graph_idx % 4 != 0;
+        let single_bit_obs = graph_idx % 2 == 0;
+        let (min_w, max_w) = match graph_idx % 4 {
+            0 => (0u32, 6u32),
+            1 => (1u32, 25u32),
+            2 => (500u32, 12_000u32),
+            _ => (0u32, 40_000u32),
+        };
+
+        let (n, mut edges, mut boundaries) =
+            build_3d_spacetime_graph(&mut rng, nx, ny, nt, min_w, max_w, with_bnd);
+        if single_bit_obs {
+            for e in &mut edges {
+                e.obs_mask &= 1;
+            }
+            for b in &mut boundaries {
+                b.obs_mask &= 1;
+            }
+        }
+        let graph = CsrGraph::build(n, &edges, &boundaries).expect("valid fuzz graph");
+        let p = match graph_idx % 3 {
+            0 => 0.12,
+            1 => 0.28,
+            _ => 0.42,
+        };
+        let defects = sample_defects(&mut rng, n, p, !with_bnd);
+        let oracle_w = fusion_csr_oracle(n, &edges, &boundaries, &defects);
+
+        let mut solver_pre = CsrSolver::new(
+            graph.clone(),
+            CsrSolverConfig {
+                enable_min_edge_prematch: true,
+                verify_certificate_debug: true,
+            },
+        );
+        let (sol_pre, cert_pre) = solver_pre
+            .solve_with_certificate(&defects)
+            .expect("prematch fuzz solve");
+        assert_eq!(
+            sol_pre.total_weight, oracle_w,
+            "prematch mismatch at graph {}",
+            graph_idx
+        );
+        verify_csr_primal_dual_certificate(&graph, &defects, &sol_pre, &cert_pre)
+            .expect("prematch fuzz cert");
+        total_blossoms += u64::from(sol_pre.stats.blossoms_created);
+        total_expanded += u64::from(sol_pre.stats.blossoms_expanded);
+
+        let mut solver_nopre = CsrSolver::new(
+            graph.clone(),
+            CsrSolverConfig {
+                enable_min_edge_prematch: false,
+                verify_certificate_debug: true,
+            },
+        );
+        let (sol_nopre, cert_nopre) = solver_nopre
+            .solve_with_certificate(&defects)
+            .expect("nopre fuzz solve");
+        assert_eq!(
+            sol_nopre.total_weight, oracle_w,
+            "nopre mismatch at graph {}",
+            graph_idx
+        );
+        verify_csr_primal_dual_certificate(&graph, &defects, &sol_nopre, &cert_nopre)
+            .expect("nopre fuzz cert");
+
+        let (fast_w, fast_obs) = solver_pre
+            .solve_weight_and_obs(&defects)
+            .expect("fast fuzz solve");
+        assert_eq!(fast_w, oracle_w);
+        assert_eq!(fast_obs, sol_pre.obs_mask);
+
+        let m = edges.len();
+        let nb = boundaries.len();
+        let mut cur_edges = edges.clone();
+        let mut cur_boundaries = boundaries.clone();
+        let mut updates = Vec::new();
+        let n_upd = rng.random_range(1..=10).min(m);
+        for _ in 0..n_upd {
+            let eid = rng.random_range(0..m);
+            let new_w = rng.random_range(0..=max_w.max(1));
+            cur_edges[eid].weight = new_w;
+            updates.push(EdgeWeightUpdate {
+                target: EdgeWeightTarget::Edge(eid as u32),
+                new_weight: new_w,
+            });
+        }
+        if with_bnd && nb > 0 && graph_idx % 2 == 0 {
+            let bi = rng.random_range(0..nb);
+            let new_bw = rng.random_range(0..=max_w.max(1));
+            cur_boundaries[bi].weight = new_bw;
+            updates.push(EdgeWeightUpdate {
+                target: EdgeWeightTarget::Boundary(cur_boundaries[bi].u),
+                new_weight: new_bw,
+            });
+        }
+
+        let (warm_sol, _wstats, warm_cert) = solver_pre
+            .reweight_and_repair_with_certificate(&defects, &updates)
+            .expect("warm fuzz repair");
+        let warm_oracle_w = fusion_csr_oracle(n, &cur_edges, &cur_boundaries, &defects);
+        assert_eq!(
+            warm_sol.total_weight, warm_oracle_w,
+            "warm mismatch at graph {}",
+            graph_idx
+        );
+        verify_csr_primal_dual_certificate(solver_pre.graph(), &defects, &warm_sol, &warm_cert)
+            .expect("warm fuzz cert");
+
+        solver_pre.revert_weights();
+        let (reverted_w, reverted_obs) = solver_pre
+            .solve_weight_and_obs(&defects)
+            .expect("reverted fuzz solve");
+        assert_eq!(reverted_w, oracle_w);
+        assert_eq!(reverted_obs, sol_pre.obs_mask);
+    }
+
+    assert!(total_blossoms > 0);
+    assert!(total_expanded > 0);
+}
