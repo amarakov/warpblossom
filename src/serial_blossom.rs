@@ -1,5 +1,6 @@
 use crate::arena::{
-    SolverArena, BOUNDARY_SENTINEL, NONE_U32, STATE_DEAD, STATE_FROZEN, STATE_MINUS, STATE_PLUS,
+    ensure_bounded_push_cap, SolverArena, BOUNDARY_SENTINEL, NONE_U32, STATE_DEAD, STATE_FROZEN,
+    STATE_MINUS, STATE_PLUS,
 };
 use crate::grid::{ImplicitGrid, DIR_BOUNDARY, DIR_DOWN, DIR_LEFT, DIR_RIGHT, DIR_UP};
 use crate::prematch::prematch_distance_1;
@@ -272,6 +273,9 @@ fn solve_serial_typed<const IS_TORUS: bool, const OPEN_BOUNDARY: bool, const UNI
                     time,
                     &mut stats,
                 );
+                if arena.should_gc_dead_blossoms() {
+                    arena.gc_dead_blossoms();
+                }
             } else if let Some(packed) = arena.edge_queue.pop_at(time) {
                 handle_edge_event::<IS_TORUS, OPEN_BOUNDARY, UNIT_WEIGHT>(
                     grid,
@@ -486,7 +490,8 @@ fn handle_shrink_event<
 ) {
     let (r, gen) = unpack_shrink_event(packed);
     let ri = r as usize;
-    if arena.shrink_gen[ri] != gen
+    if ri >= arena.state.len()
+        || arena.shrink_gen[ri] != gen
         || arena.state[ri] != STATE_MINUS
         || arena.parent_blossom[ri] != NONE_U32
     {
@@ -1027,10 +1032,12 @@ fn shrink_blossom<const IS_TORUS: bool, const OPEN_BOUNDARY: bool, const UNIT_WE
     let cycle_len = arena.new_children.len();
     debug_assert!(cycle_len >= 3 && (cycle_len & 1) == 1);
 
-    let b = arena.push_region(NONE_U32, STATE_PLUS, -time, NONE_U32, tid);
+    let b = arena.alloc_blossom_region(STATE_PLUS, -time, tid);
     let bi = b as usize;
 
     let pool_start = arena.blossom_children_pool.len() as u32;
+    ensure_bounded_push_cap(&mut arena.blossom_children_pool, cycle_len);
+    ensure_bounded_push_cap(&mut arena.blossom_edges_pool, cycle_len);
     for i in 0..cycle_len {
         arena.blossom_children_pool.push(arena.new_children[i]);
         arena.blossom_edges_pool.push(arena.new_edges[i]);
@@ -1096,9 +1103,13 @@ fn expand_blossom<const IS_TORUS: bool, const OPEN_BOUNDARY: bool, const UNIT_WE
     let mate_my_leaf = arena.match_my_leaf[bi];
     let mate_peer_leaf = arena.match_peer_leaf[bi];
 
+    debug_assert_eq!(arena.owned_head[bi], NONE_U32);
     arena.set_region_state(b, STATE_DEAD, time);
 
     let (start, len) = arena.blossom_span[bi];
+    arena.blossom_span[bi] = (0, 0);
+    arena.unreclaimed_dead_blossoms += 1;
+    arena.unreclaimed_dead_pool_entries += len as usize;
     let s = start as usize;
     let m = len as usize;
 

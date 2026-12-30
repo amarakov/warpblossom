@@ -1915,14 +1915,7 @@ fn solve_warm_leaf_tile<const IS_TORUS: bool, const OPEN_BOUNDARY: bool, const U
     arena.match_region.resize(kr, NONE_U32);
     arena.match_my_leaf.resize(kr, NONE_U32);
     arena.match_peer_leaf.resize(kr, NONE_U32);
-    arena.tree_id.resize(kr, NONE_U32);
-    arena.tree_parent.resize(kr, NONE_U32);
-    arena.parent_my_leaf.resize(kr, NONE_U32);
-    arena.parent_peer_leaf.resize(kr, NONE_U32);
-    arena.tree_next.resize(kr, NONE_U32);
-    arena.in_tree_list.resize(kr, NONE_U32);
-    arena.shrink_gen.resize(kr, 0);
-    arena.lca_stamp.resize(kr, 0);
+    arena.tree_slot.resize(kr, NONE_U32);
     arena.blossom_span.resize(kr, (0, 0));
 
     let mut kept_leaf_count = 0u32;
@@ -2075,7 +2068,6 @@ fn solve_warm_leaf_tile<const IS_TORUS: bool, const OPEN_BOUNDARY: bool, const U
             let tid = arena.tree_root_region.len() as u32;
             arena.tree_root_region.push(r);
             arena.tree_head.push(NONE_U32);
-            arena.tree_id[r as usize] = tid;
             arena.add_to_tree_list(tid, r);
             unmatched_trees += 1;
         }
@@ -2163,14 +2155,7 @@ fn solve_warm_single_tile<
     arena.match_region.resize(kr, NONE_U32);
     arena.match_my_leaf.resize(kr, NONE_U32);
     arena.match_peer_leaf.resize(kr, NONE_U32);
-    arena.tree_id.resize(kr, NONE_U32);
-    arena.tree_parent.resize(kr, NONE_U32);
-    arena.parent_my_leaf.resize(kr, NONE_U32);
-    arena.parent_peer_leaf.resize(kr, NONE_U32);
-    arena.tree_next.resize(kr, NONE_U32);
-    arena.in_tree_list.resize(kr, NONE_U32);
-    arena.shrink_gen.resize(kr, 0);
-    arena.lca_stamp.resize(kr, 0);
+    arena.tree_slot.resize(kr, NONE_U32);
     arena.blossom_span.resize(kr, (0, 0));
 
     for old_r in 0..old_n_reg {
@@ -2409,7 +2394,6 @@ fn solve_warm_single_tile<
                 let tid = arena.tree_root_region.len() as u32;
                 arena.tree_root_region.push(r);
                 arena.tree_head.push(NONE_U32);
-                arena.tree_id[r as usize] = tid;
                 arena.add_to_tree_list(tid, r);
                 unmatched_trees += 1;
             }
