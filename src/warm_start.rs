@@ -498,7 +498,7 @@ fn build_axis_1d(
         let dx = if tx >= old_origin_mod {
             tx - old_origin_mod
         } else {
-            tx + torus_len - old_origin_mod
+            tx + (torus_len - old_origin_mod)
         };
         if dx < old_len {
             new_to_old[gx as usize] = dx;
@@ -1993,6 +1993,7 @@ fn solve_warm_tiled<const IS_TORUS: bool, const OPEN_BOUNDARY: bool, const UNIT_
     let num_tiles = tx * ty;
 
     let mut tile_of_reg = vec![NONE_U32; old_n_reg];
+    let mut tile_counts = vec![0usize; num_tiles];
     for (r, &is_peeled) in peel.iter().enumerate().take(old_n_reg) {
         if snap.state[r] == STATE_DEAD || is_peeled != 0 {
             continue;
@@ -2019,6 +2020,7 @@ fn solve_warm_tiled<const IS_TORUS: bool, const OPEN_BOUNDARY: bool, const UNIT_
                     break;
                 }
                 tile_of_reg[cur] = tid;
+                tile_counts[tid as usize] += 1;
                 let p = snap.parent_blossom[cur];
                 if p == NONE_U32 || peel[p as usize] != 0 {
                     break;
@@ -2029,7 +2031,9 @@ fn solve_warm_tiled<const IS_TORUS: bool, const OPEN_BOUNDARY: bool, const UNIT_
     }
 
     let mut old_to_local_reg = vec![NONE_U32; old_n_reg];
-    let mut tile_kept_regs: Vec<Vec<u32>> = (0..num_tiles).map(|_| Vec::new()).collect();
+    let mut tile_kept_regs: Vec<Vec<u32>> = (0..num_tiles)
+        .map(|tid| Vec::with_capacity(tile_counts[tid]))
+        .collect();
     for (r, &is_peeled) in peel.iter().enumerate().take(old_n_reg) {
         if snap.state[r] == STATE_DEAD || is_peeled != 0 {
             continue;
@@ -2039,6 +2043,9 @@ fn solve_warm_tiled<const IS_TORUS: bool, const OPEN_BOUNDARY: bool, const UNIT_
         let local_id = tile_kept_regs[tid].len() as u32;
         tile_kept_regs[tid].push(r as u32);
         old_to_local_reg[r] = local_id;
+    }
+    for (tid, regs) in tile_kept_regs.iter().enumerate() {
+        debug_assert_eq!(regs.len(), tile_counts[tid]);
     }
 
     let mut tile_peeled_blossoms: Vec<Vec<(u32, u32, u32, u32)>> =
@@ -2575,66 +2582,63 @@ fn solve_warm_leaf_tile<const IS_TORUS: bool, const OPEN_BOUNDARY: bool, const U
     let released_end = arena.state.len() as u32;
     arena.num_defects = kept_leaf_count + (released_end - released_start);
 
-    if released_start == released_end {
-        return Ok(arena);
-    }
-
-    if UNIT_WEIGHT && config.enable_dist1_prematch {
-        arena.stats.dist1_prematched_pairs =
-            prematch_released_dist1_tile_local(&mut arena, released_start, released_end);
-    }
-
-    let mut unmatched_count = 0usize;
-    for r in released_start..released_end {
-        if arena.match_region[r as usize] == NONE_U32 {
-            unmatched_count += 1;
+    if released_start < released_end {
+        if UNIT_WEIGHT && config.enable_dist1_prematch {
+            arena.stats.dist1_prematched_pairs =
+                prematch_released_dist1_tile_local(&mut arena, released_start, released_end);
         }
-    }
-    arena.reserve_trees(unmatched_count);
 
-    let mut unmatched_trees = 0u32;
-    for r in released_start..released_end {
-        if arena.match_region[r as usize] == NONE_U32 {
-            let tid = arena.register_tree(r);
-            arena.add_to_tree_list(tid, r);
-            unmatched_trees += 1;
+        let mut unmatched_count = 0usize;
+        for r in released_start..released_end {
+            if arena.match_region[r as usize] == NONE_U32 {
+                unmatched_count += 1;
+            }
         }
-    }
+        arena.reserve_trees(unmatched_count);
 
-    if unmatched_trees == 0 {
-        return Ok(arena);
-    }
+        let mut unmatched_trees = 0u32;
+        for r in released_start..released_end {
+            if arena.match_region[r as usize] == NONE_U32 {
+                let tid = arena.register_tree(r);
+                arena.add_to_tree_list(tid, r);
+                unmatched_trees += 1;
+            }
+        }
 
-    let allow_wrap_x = IS_TORUS && rect.x0 == 0 && rect.x1 == grid.width();
-    let allow_wrap_y = IS_TORUS && rect.y0 == 0 && rect.y1 == grid.height();
-    let start_time = 0i32;
+        if unmatched_trees > 0 {
+            let allow_wrap_x = IS_TORUS && rect.x0 == 0 && rect.x1 == grid.width();
+            let allow_wrap_y = IS_TORUS && rect.y0 == 0 && rect.y1 == grid.height();
+            let start_time = 0i32;
 
-    for r in released_start..released_end {
-        if arena.state[r as usize] == STATE_PLUS {
-            let u = arena.leaf_node[r as usize];
-            schedule_outgoing_vertex_tiled::<IS_TORUS, OPEN_BOUNDARY, UNIT_WEIGHT>(
+            for r in released_start..released_end {
+                if arena.state[r as usize] == STATE_PLUS {
+                    let u = arena.leaf_node[r as usize];
+                    schedule_outgoing_vertex_tiled::<IS_TORUS, OPEN_BOUNDARY, UNIT_WEIGHT>(
+                        grid,
+                        new_edge_weights,
+                        &mut arena,
+                        allow_wrap_x,
+                        allow_wrap_y,
+                        u,
+                        start_time,
+                    );
+                }
+            }
+
+            run_blossom_loop::<IS_TORUS, OPEN_BOUNDARY, UNIT_WEIGHT>(
                 grid,
                 new_edge_weights,
                 &mut arena,
                 allow_wrap_x,
                 allow_wrap_y,
-                u,
                 start_time,
-            );
+                unmatched_trees,
+            )?;
         }
     }
 
-    run_blossom_loop::<IS_TORUS, OPEN_BOUNDARY, UNIT_WEIGHT>(
-        grid,
-        new_edge_weights,
-        &mut arena,
-        allow_wrap_x,
-        allow_wrap_y,
-        start_time,
-        unmatched_trees,
-    )?;
     arena.release_ephemeral_buffers();
-
+    arena.tree_slot = Vec::new();
     Ok(arena)
 }
 
@@ -3040,10 +3044,11 @@ fn solve_warm_single_tile<
                 start_time,
                 unmatched_trees,
             )?;
-            arena.release_ephemeral_buffers();
         }
     }
 
+    arena.release_ephemeral_buffers();
+    arena.tree_slot = Vec::new();
     Ok(arena)
 }
 
@@ -3272,16 +3277,19 @@ mod tests {
             width: 32,
             height: 32,
         };
-        let defects = vec![
-            NodeId(5 * 32 + 5),
-            NodeId(5 * 32 + 8),
-            NodeId(8 * 32 + 6),
-            NodeId(10 * 32 + 12),
-            NodeId(11 * 32 + 12),
-            NodeId(11 * 32 + 15),
-            NodeId(14 * 32 + 13),
-            NodeId(20 * 32 + 20),
-        ];
+        let mut defects = Vec::new();
+        let mut x = 0x5EED_1234_ABCD_0001u64;
+        let mut used = vec![false; 32 * 32];
+        while defects.len() < 220 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            let v = (x % (32 * 32)) as usize;
+            if !used[v] {
+                used[v] = true;
+                defects.push(NodeId(v as u32));
+            }
+        }
         let cfg = SolverConfig {
             parallel_threads: 1,
             enable_dist1_prematch: false,
@@ -3292,6 +3300,9 @@ mod tests {
         let (sol, warm) = solver
             .solve_with_warm_state(&defects, None)
             .expect("warm solve");
+        let (_sol_cert, cert) = solver
+            .solve_with_certificate(&defects, None)
+            .expect("cert solve");
 
         assert!(warm.node_duals_2x.get().is_none());
         assert!(warm.mate_node.get().is_none());
@@ -3303,7 +3314,7 @@ mod tests {
         assert!(warm.mate_node.get().is_none());
         assert!(warm.blossom_duals.get().is_none());
         assert!(warm.defect_flags.get().is_none());
-        assert_eq!(duals.len(), 32 * 32);
+        assert_eq!(duals, cert.node_duals_2x.as_slice());
 
         let mates = warm.mate_node();
         assert!(warm.mate_node.get().is_some());
@@ -3318,6 +3329,8 @@ mod tests {
         let blossoms = warm.blossom_duals();
         assert!(warm.blossom_duals.get().is_some());
         assert!(warm.defect_flags.get().is_none());
+        assert!(!blossoms.is_empty());
+        assert_eq!(blossoms, cert.blossom_duals.as_slice());
 
         let flags = warm.defect_flags();
         assert!(warm.defect_flags.get().is_some());
@@ -3337,15 +3350,135 @@ mod tests {
         assert_eq!(cloned.defect_flags(), flags);
 
         let mut next_defects = defects.clone();
-        next_defects.push(NodeId(22 * 32 + 22));
-        next_defects.push(NodeId(22 * 32 + 24));
-        let (_sol2, warm2) = solver
-            .re_solve_incremental(&warm, &next_defects, None)
+        next_defects.truncate(next_defects.len() - 4);
+        let (sol2, warm2, cert2) = solver
+            .re_solve_incremental_with_certificate(&warm, &next_defects, None)
             .expect("incremental");
         assert!(warm2.node_duals_2x.get().is_none());
         assert!(warm2.mate_node.get().is_none());
         assert!(warm2.blossom_duals.get().is_none());
         assert!(warm2.defect_flags.get().is_none());
+        assert_eq!(warm2.node_duals_2x(), cert2.node_duals_2x.as_slice());
+        assert_eq!(warm2.blossom_duals(), cert2.blossom_duals.as_slice());
+        for p in &sol2.pairs {
+            let v = p.v.expect("torus pair");
+            assert_eq!(warm2.mate_node()[p.u.index()], v);
+            assert_eq!(warm2.mate_node()[v.index()], p.u);
+        }
+    }
+
+    #[test]
+    fn warm_state_lazy_open_boundary_and_dead_blossoms() {
+        let topo = Topology::PlanarGrid2D {
+            width: 24,
+            height: 24,
+            boundary_mode: BoundaryMode::OpenBoundaryVirtualNodes,
+        };
+        let mut defects = Vec::new();
+        let mut x = 0xCAFE_BEEF_1234_5678u64;
+        let mut used = vec![false; 24 * 24];
+        while defects.len() < 151 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            let v = (x % (24 * 24)) as usize;
+            if !used[v] {
+                used[v] = true;
+                defects.push(NodeId(v as u32));
+            }
+        }
+        let cfg = SolverConfig {
+            parallel_threads: 1,
+            enable_dist1_prematch: false,
+            verify_certificate_debug: true,
+            ..SolverConfig::default()
+        };
+        let mut solver = WarpBlossomSolver::new(topo, WeightMode::UnitWeight, cfg).expect("solver");
+        let (sol, warm) = solver
+            .solve_with_warm_state(&defects, None)
+            .expect("open warm solve");
+        let (_sol_c, cert) = solver
+            .solve_with_certificate(&defects, None)
+            .expect("open cert");
+
+        assert!(sol.pairs.iter().any(|p| p.v.is_none()));
+        assert!(warm.node_duals_2x.get().is_none());
+        assert!(warm.mate_node.get().is_none());
+        assert!(warm.blossom_duals.get().is_none());
+        assert!(warm.defect_flags.get().is_none());
+        assert_eq!(warm.node_duals_2x(), cert.node_duals_2x.as_slice());
+        assert_eq!(warm.blossom_duals(), cert.blossom_duals.as_slice());
+        let mates = warm.mate_node();
+        for p in &sol.pairs {
+            match p.v {
+                Some(v) => {
+                    assert_eq!(mates[p.u.index()], v);
+                    assert_eq!(mates[v.index()], p.u);
+                }
+                None => {
+                    assert_eq!(mates[p.u.index()], NodeId::NONE);
+                }
+            }
+        }
+
+        let w = 8u32;
+        let h = 4u32;
+        let n = (w * h) as usize;
+        let snap = WarmArenaSnapshot {
+            width: w,
+            height: h,
+            num_defects: 3,
+            owner: vec![NONE_U32; n],
+            source_leaf: vec![NONE_U32; n],
+            vert_next: vec![NONE_U32; n],
+            frozen_excess: vec![0; n],
+            defect_region: vec![NONE_U32; n],
+            leaf_node: vec![1, 2, 3, NONE_U32, NONE_U32, NONE_U32],
+            parent_blossom: vec![3, 3, 3, 5, NONE_U32, NONE_U32],
+            state: vec![
+                STATE_FROZEN,
+                STATE_FROZEN,
+                STATE_FROZEN,
+                STATE_FROZEN,
+                STATE_DEAD,
+                STATE_FROZEN,
+            ],
+            radius_offset: vec![2, 4, 6, 8, 99, 0],
+            owned_head: vec![NONE_U32; 6],
+            match_region: vec![
+                NONE_U32,
+                NONE_U32,
+                NONE_U32,
+                NONE_U32,
+                BOUNDARY_SENTINEL,
+                BOUNDARY_SENTINEL,
+            ],
+            match_my_leaf: vec![NONE_U32, NONE_U32, NONE_U32, NONE_U32, 0, 0],
+            match_peer_leaf: vec![NONE_U32; 6],
+            blossom_span: vec![(0, 0), (0, 0), (0, 0), (0, 3), (0, 0), (3, 1)],
+            blossom_children_pool: vec![0, 1, 2, 3],
+            blossom_edges_pool: vec![(0, 1), (1, 2), (2, 0), (0, 0)],
+            edge_weights: None,
+        };
+        let duals = compute_node_duals_2x(&snap);
+        assert_eq!(duals[1], 2);
+        assert_eq!(duals[2], 4);
+        assert_eq!(duals[3], 6);
+
+        let synth_mates = compute_mate_node(&snap);
+        assert_eq!(synth_mates[1], NodeId::NONE);
+        assert_eq!(synth_mates[2], NodeId(3));
+        assert_eq!(synth_mates[3], NodeId(2));
+
+        let synth_blossoms = compute_blossom_duals(&snap);
+        assert_eq!(synth_blossoms.len(), 1);
+        assert_eq!(synth_blossoms[0].blossom_id, BlossomId(3));
+        assert_eq!(synth_blossoms[0].z_2x, 8);
+        assert_eq!(synth_blossoms[0].parent, BlossomId::NONE);
+        assert_eq!(synth_blossoms[0].member_nodes.len(), 3);
+
+        let synth_flags = compute_defect_flags(&snap);
+        assert_eq!(synth_flags, vec![0b1110u64]);
     }
 
     #[test]
@@ -3434,6 +3567,59 @@ mod tests {
             let expected_parent = if cur == r { NONE_U32 } else { cur as u32 };
             assert_eq!(uf_p[r], expected_parent);
             assert_eq!(uf_o[r], acc);
+        }
+
+        let n_big = 140usize;
+        let mut big_parent = vec![NONE_U32; n_big];
+        let mut big_state = vec![STATE_FROZEN; n_big];
+        let mut big_rad = vec![0i32; n_big];
+        for (i, slot) in big_rad.iter_mut().enumerate().take(n_big) {
+            *slot = ((i as i32) * 7) - 40;
+        }
+        for &dead_idx in &[0usize, 61, 66, 125, 130, 139] {
+            big_state[dead_idx] = STATE_DEAD;
+            big_rad[dead_idx] = 999;
+        }
+        big_parent[62] = 63;
+        big_parent[63] = 64;
+        big_parent[64] = 65;
+        big_parent[65] = 127;
+        big_parent[127] = 128;
+        big_parent[128] = 129;
+        big_parent[126] = 64;
+        big_parent[60] = 63;
+        big_parent[131] = 63;
+        big_parent[132] = 131;
+        big_parent[2] = 64;
+        big_parent[1] = 2;
+
+        let mut big_uf_p = vec![NONE_U32; n_big];
+        let mut big_uf_o = vec![0i32; n_big];
+        compress_uf_forest_into(
+            &big_parent,
+            &big_state,
+            &big_rad,
+            &mut big_uf_p,
+            &mut big_uf_o,
+        );
+        let big_offsets_only = compute_uf_offsets(&big_parent, &big_state, &big_rad);
+        assert_eq!(big_uf_o, big_offsets_only);
+
+        for r in 0..n_big {
+            if big_state[r] == STATE_DEAD {
+                assert_eq!(big_uf_p[r], NONE_U32);
+                assert_eq!(big_uf_o[r], 0);
+                continue;
+            }
+            let mut cur = r;
+            let mut acc = 0i32;
+            while big_parent[cur] != NONE_U32 {
+                acc += big_rad[cur];
+                cur = big_parent[cur] as usize;
+            }
+            let expected_parent = if cur == r { NONE_U32 } else { cur as u32 };
+            assert_eq!(big_uf_p[r], expected_parent);
+            assert_eq!(big_uf_o[r], acc);
         }
     }
 
