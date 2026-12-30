@@ -41,6 +41,7 @@ pub struct SolverArena {
     pub parent_my_leaf: Vec<u32>,
     pub parent_peer_leaf: Vec<u32>,
     pub tree_next: Vec<u32>,
+    pub(crate) tree_prev: Vec<u32>,
     pub in_tree_list: Vec<u32>,
     pub shrink_gen: Vec<u32>,
     pub lca_stamp: Vec<u32>,
@@ -90,6 +91,7 @@ impl SolverArena {
             parent_my_leaf: Vec::new(),
             parent_peer_leaf: Vec::new(),
             tree_next: Vec::new(),
+            tree_prev: Vec::new(),
             in_tree_list: Vec::new(),
             shrink_gen: Vec::new(),
             lca_stamp: Vec::new(),
@@ -138,6 +140,7 @@ impl SolverArena {
             self.parent_my_leaf.reserve_exact(extra);
             self.parent_peer_leaf.reserve_exact(extra);
             self.tree_next.reserve_exact(extra);
+            self.tree_prev.reserve_exact(extra);
             self.in_tree_list.reserve_exact(extra);
             self.shrink_gen.reserve_exact(extra);
             self.lca_stamp.reserve_exact(extra);
@@ -186,6 +189,7 @@ impl SolverArena {
         self.parent_my_leaf.clear();
         self.parent_peer_leaf.clear();
         self.tree_next.clear();
+        self.tree_prev.clear();
         self.in_tree_list.clear();
         self.shrink_gen.clear();
         self.lca_stamp.clear();
@@ -234,6 +238,7 @@ impl SolverArena {
         ensure_bounded_push_cap(&mut self.parent_my_leaf, 1);
         ensure_bounded_push_cap(&mut self.parent_peer_leaf, 1);
         ensure_bounded_push_cap(&mut self.tree_next, 1);
+        ensure_bounded_push_cap(&mut self.tree_prev, 1);
         ensure_bounded_push_cap(&mut self.in_tree_list, 1);
         ensure_bounded_push_cap(&mut self.shrink_gen, 1);
         ensure_bounded_push_cap(&mut self.lca_stamp, 1);
@@ -251,6 +256,7 @@ impl SolverArena {
         self.parent_my_leaf.push(NONE_U32);
         self.parent_peer_leaf.push(NONE_U32);
         self.tree_next.push(NONE_U32);
+        self.tree_prev.push(NONE_U32);
         self.in_tree_list.push(NONE_U32);
         self.shrink_gen.push(0);
         self.lca_stamp.push(0);
@@ -283,6 +289,7 @@ impl SolverArena {
             self.parent_my_leaf[i] = NONE_U32;
             self.parent_peer_leaf[i] = NONE_U32;
             self.tree_next[i] = NONE_U32;
+            self.tree_prev[i] = NONE_U32;
             self.in_tree_list[i] = NONE_U32;
             self.shrink_gen[i] = self.shrink_gen[i].wrapping_add(1);
             self.lca_stamp[i] = 0;
@@ -338,7 +345,11 @@ impl SolverArena {
                     } else {
                         self.tree_next[prev as usize] = next;
                     }
+                    if next != NONE_U32 && self.in_tree_list[next as usize] == tid {
+                        self.tree_prev[next as usize] = prev;
+                    }
                     self.tree_next[ci] = NONE_U32;
+                    self.tree_prev[ci] = NONE_U32;
                     self.in_tree_list[ci] = NONE_U32;
                     self.tree_id[ci] = NONE_U32;
                     self.tree_parent[ci] = NONE_U32;
@@ -374,6 +385,7 @@ impl SolverArena {
                 self.parent_my_leaf[r] = NONE_U32;
                 self.parent_peer_leaf[r] = NONE_U32;
                 self.tree_next[r] = NONE_U32;
+                self.tree_prev[r] = NONE_U32;
                 self.in_tree_list[r] = NONE_U32;
                 self.lca_stamp[r] = 0;
                 self.blossom_span[r] = (0, 0);
@@ -438,31 +450,20 @@ impl SolverArena {
         if old_tid == NONE_U32 {
             return;
         }
-        let ti = old_tid as usize;
-        let mut prev = NONE_U32;
-        let mut cur = self.tree_head[ti];
-        while cur != NONE_U32 {
-            let ci = cur as usize;
-            if self.in_tree_list[ci] != old_tid {
-                if prev == NONE_U32 {
-                    self.tree_head[ti] = NONE_U32;
-                } else {
-                    self.tree_next[prev as usize] = NONE_U32;
-                }
-                break;
+        let prev = self.tree_prev[ri];
+        let next = self.tree_next[ri];
+        if prev == NONE_U32 {
+            let ti = old_tid as usize;
+            if self.tree_head[ti] == r {
+                self.tree_head[ti] = next;
             }
-            let next = self.tree_next[ci];
-            if cur == r {
-                if prev == NONE_U32 {
-                    self.tree_head[ti] = next;
-                } else {
-                    self.tree_next[prev as usize] = next;
-                }
-                break;
-            }
-            prev = cur;
-            cur = next;
+        } else if self.in_tree_list[prev as usize] == old_tid {
+            self.tree_next[prev as usize] = next;
         }
+        if next != NONE_U32 && self.in_tree_list[next as usize] == old_tid {
+            self.tree_prev[next as usize] = prev;
+        }
+        self.tree_prev[ri] = NONE_U32;
         self.tree_next[ri] = NONE_U32;
         self.in_tree_list[ri] = NONE_U32;
     }
@@ -478,9 +479,14 @@ impl SolverArena {
             self.unlink_from_tree_list(r);
         }
         let ti = tid as usize;
-        self.tree_next[ri] = self.tree_head[ti];
-        self.tree_head[ti] = r;
+        let old_head = self.tree_head[ti];
+        self.tree_prev[ri] = NONE_U32;
+        self.tree_next[ri] = old_head;
         self.in_tree_list[ri] = tid;
+        if old_head != NONE_U32 && self.in_tree_list[old_head as usize] == tid {
+            self.tree_prev[old_head as usize] = r;
+        }
+        self.tree_head[ti] = r;
     }
 
     #[inline]
@@ -652,6 +658,13 @@ mod tests {
             cur = arena.tree_next[cur as usize];
         }
         assert_eq!(list1, vec![a, c]);
+        assert_eq!(arena.tree_prev[a as usize], NONE_U32);
+        assert_eq!(arena.tree_next[a as usize], c);
+        assert_eq!(arena.tree_prev[c as usize], a);
+        assert_eq!(arena.tree_next[c as usize], NONE_U32);
+        assert_eq!(arena.tree_prev[b as usize], NONE_U32);
+        assert_eq!(arena.tree_next[b as usize], d);
+        assert_eq!(arena.tree_prev[d as usize], b);
 
         arena.state[b as usize] = STATE_DEAD;
         arena.unreclaimed_dead_blossoms = 1;
@@ -670,6 +683,42 @@ mod tests {
         }
         assert_eq!(list2, vec![d, e]);
         assert!(arena.free_blossom_ids.contains(&b));
+        assert_eq!(arena.tree_prev[d as usize], NONE_U32);
+        assert_eq!(arena.tree_next[d as usize], e);
+        assert_eq!(arena.tree_prev[e as usize], d);
+        assert_eq!(arena.tree_next[e as usize], NONE_U32);
+
+        let tid3 = arena.register_tree(d);
+        let n0 = arena.push_region(4, STATE_PLUS, 0, 4, NONE_U32);
+        let n1 = arena.push_region(5, STATE_PLUS, 0, 5, NONE_U32);
+        let n2 = arena.push_region(6, STATE_PLUS, 0, 6, NONE_U32);
+        let n3 = arena.push_region(7, STATE_PLUS, 0, 7, NONE_U32);
+        arena.add_to_tree_list(tid3, n3);
+        arena.add_to_tree_list(tid3, n2);
+        arena.add_to_tree_list(tid3, n1);
+        arena.add_to_tree_list(tid3, n0);
+
+        arena.unlink_from_tree_list(n1);
+        assert_eq!(arena.tree_head[tid3 as usize], n0);
+        assert_eq!(arena.tree_next[n0 as usize], n2);
+        assert_eq!(arena.tree_prev[n2 as usize], n0);
+        assert_eq!(arena.tree_prev[n1 as usize], NONE_U32);
+        assert_eq!(arena.tree_next[n1 as usize], NONE_U32);
+        assert_eq!(arena.in_tree_list[n1 as usize], NONE_U32);
+
+        arena.unlink_from_tree_list(n0);
+        assert_eq!(arena.tree_head[tid3 as usize], n2);
+        assert_eq!(arena.tree_prev[n2 as usize], NONE_U32);
+        assert_eq!(arena.tree_next[n2 as usize], n3);
+        assert_eq!(arena.tree_prev[n3 as usize], n2);
+
+        arena.unlink_from_tree_list(n3);
+        assert_eq!(arena.tree_head[tid3 as usize], n2);
+        assert_eq!(arena.tree_prev[n2 as usize], NONE_U32);
+        assert_eq!(arena.tree_next[n2 as usize], NONE_U32);
+
+        arena.unlink_from_tree_list(n2);
+        assert_eq!(arena.tree_head[tid3 as usize], NONE_U32);
     }
 
     #[test]

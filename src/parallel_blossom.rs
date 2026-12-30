@@ -412,6 +412,7 @@ pub(crate) struct TreeNodeSlot {
     parent_my_leaf: u32,
     parent_peer_leaf: u32,
     tree_next: u32,
+    tree_prev: u32,
     in_tree_list: u32,
     shrink_gen: u32,
     lca_stamp: u32,
@@ -426,6 +427,7 @@ impl TreeNodeSlot {
             parent_my_leaf: NONE_U32,
             parent_peer_leaf: NONE_U32,
             tree_next: NONE_U32,
+            tree_prev: NONE_U32,
             in_tree_list: NONE_U32,
             shrink_gen: 0,
             lca_stamp: 0,
@@ -1132,6 +1134,7 @@ impl TileArena {
             if self.tree_head[ti] == NONE_U32 {
                 continue;
             }
+            let mut prev_reg = NONE_U32;
             let mut prev_slot = NONE_U32;
             let mut cur = self.tree_head[ti];
             while cur != NONE_U32 {
@@ -1152,8 +1155,17 @@ impl TileArena {
                     } else {
                         self.tree_slots[prev_slot as usize].tree_next = next;
                     }
+                    if next != NONE_U32 {
+                        let n_slot = self.tree_slot[next as usize];
+                        if n_slot < PAUSED_TAG
+                            && self.tree_slots[n_slot as usize].in_tree_list == tid
+                        {
+                            self.tree_slots[n_slot as usize].tree_prev = prev_reg;
+                        }
+                    }
                     self.release_tree_slot(cur, NONE_U32);
                 } else {
+                    prev_reg = cur;
                     prev_slot = slot;
                 }
                 cur = next;
@@ -1224,6 +1236,7 @@ impl TileArena {
             if self.state[r] == STATE_DEAD {
                 debug_assert_eq!(self.owned_head[r], NONE_U32);
                 if self.tree_slot[r] < PAUSED_TAG {
+                    self.unlink_from_tree_list(r as u32);
                     self.release_tree_slot(r as u32, NONE_U32);
                 } else {
                     self.tree_slot[r] = NONE_U32;
@@ -1508,38 +1521,33 @@ impl TileArena {
         if slot >= PAUSED_TAG {
             return;
         }
-        let old_tid = self.tree_slots[slot as usize].in_tree_list;
+        let si = slot as usize;
+        let old_tid = self.tree_slots[si].in_tree_list;
         if old_tid == NONE_U32 {
             return;
         }
-        let ti = old_tid as usize;
-        let mut prev_slot = NONE_U32;
-        let mut cur = self.tree_head[ti];
-        while cur != NONE_U32 {
-            let ci = cur as usize;
-            let cslot = self.tree_slot[ci];
-            if cslot >= PAUSED_TAG || self.tree_slots[cslot as usize].in_tree_list != old_tid {
-                if prev_slot == NONE_U32 {
-                    self.tree_head[ti] = NONE_U32;
-                } else {
-                    self.tree_slots[prev_slot as usize].tree_next = NONE_U32;
-                }
-                break;
+        let prev = self.tree_slots[si].tree_prev;
+        let next = self.tree_slots[si].tree_next;
+        if prev == NONE_U32 {
+            let ti = old_tid as usize;
+            if self.tree_head[ti] == r {
+                self.tree_head[ti] = next;
             }
-            let next = self.tree_slots[cslot as usize].tree_next;
-            if cur == r {
-                if prev_slot == NONE_U32 {
-                    self.tree_head[ti] = next;
-                } else {
-                    self.tree_slots[prev_slot as usize].tree_next = next;
-                }
-                break;
+        } else {
+            let p_slot = self.tree_slot[prev as usize];
+            if p_slot < PAUSED_TAG && self.tree_slots[p_slot as usize].in_tree_list == old_tid {
+                self.tree_slots[p_slot as usize].tree_next = next;
             }
-            prev_slot = cslot;
-            cur = next;
         }
-        self.tree_slots[slot as usize].tree_next = NONE_U32;
-        self.tree_slots[slot as usize].in_tree_list = NONE_U32;
+        if next != NONE_U32 {
+            let n_slot = self.tree_slot[next as usize];
+            if n_slot < PAUSED_TAG && self.tree_slots[n_slot as usize].in_tree_list == old_tid {
+                self.tree_slots[n_slot as usize].tree_prev = prev;
+            }
+        }
+        self.tree_slots[si].tree_prev = NONE_U32;
+        self.tree_slots[si].tree_next = NONE_U32;
+        self.tree_slots[si].in_tree_list = NONE_U32;
     }
 
     #[inline]
@@ -1555,9 +1563,17 @@ impl TileArena {
             self.unlink_from_tree_list(r);
         }
         let ti = tid as usize;
-        self.tree_slots[slot].tree_next = self.tree_head[ti];
-        self.tree_head[ti] = r;
+        let old_head = self.tree_head[ti];
+        self.tree_slots[slot].tree_prev = NONE_U32;
+        self.tree_slots[slot].tree_next = old_head;
         self.tree_slots[slot].in_tree_list = tid;
+        if old_head != NONE_U32 {
+            let oh_slot = self.tree_slot[old_head as usize];
+            if oh_slot < PAUSED_TAG && self.tree_slots[oh_slot as usize].in_tree_list == tid {
+                self.tree_slots[oh_slot as usize].tree_prev = r;
+            }
+        }
+        self.tree_head[ti] = r;
     }
 
     #[inline]
@@ -5755,6 +5771,8 @@ fn expand_blossom_with_backing<
 
     debug_assert_eq!(arena.owned_head[bi], NONE_U32);
     arena.set_region_state(b, STATE_DEAD, time);
+    arena.unlink_from_tree_list(b);
+    arena.release_tree_slot(b, NONE_U32);
 
     let (start, len) = arena.blossom_span_of(b);
     arena.leaf_node[bi] = NONE_U32;
@@ -6949,6 +6967,190 @@ mod tests {
         }
         assert_eq!(list2, vec![d, e]);
         assert!(arena.free_blossom_ids.contains(&b));
+        let slot_d = arena.tree_slot[d as usize] as usize;
+        let slot_e = arena.tree_slot[e as usize] as usize;
+        assert_eq!(arena.tree_slots[slot_d].tree_prev, NONE_U32);
+        assert_eq!(arena.tree_slots[slot_d].tree_next, e);
+        assert_eq!(arena.tree_slots[slot_e].tree_prev, d);
+        assert_eq!(arena.tree_slots[slot_e].tree_next, NONE_U32);
+
+        let tid3 = arena.register_tree(d);
+        let n0 = arena.push_region(4, STATE_PLUS, 0, 4, NONE_U32);
+        let n1 = arena.push_region(5, STATE_PLUS, 0, 5, NONE_U32);
+        let n2 = arena.push_region(6, STATE_PLUS, 0, 6, NONE_U32);
+        let n3 = arena.push_region(7, STATE_PLUS, 0, 7, NONE_U32);
+        arena.add_to_tree_list(tid3, n3);
+        arena.add_to_tree_list(tid3, n2);
+        arena.add_to_tree_list(tid3, n1);
+        arena.add_to_tree_list(tid3, n0);
+
+        arena.unlink_from_tree_list(n1);
+        assert_eq!(arena.tree_head[tid3 as usize], n0);
+        let s0 = arena.tree_slot[n0 as usize] as usize;
+        let s1 = arena.tree_slot[n1 as usize] as usize;
+        let s2 = arena.tree_slot[n2 as usize] as usize;
+        let s3 = arena.tree_slot[n3 as usize] as usize;
+        assert_eq!(arena.tree_slots[s0].tree_prev, NONE_U32);
+        assert_eq!(arena.tree_slots[s0].tree_next, n2);
+        assert_eq!(arena.tree_slots[s2].tree_prev, n0);
+        assert_eq!(arena.tree_slots[s1].tree_prev, NONE_U32);
+        assert_eq!(arena.tree_slots[s1].tree_next, NONE_U32);
+        assert_eq!(arena.tree_slots[s1].in_tree_list, NONE_U32);
+
+        arena.unlink_from_tree_list(n0);
+        assert_eq!(arena.tree_head[tid3 as usize], n2);
+        assert_eq!(arena.tree_slots[s2].tree_prev, NONE_U32);
+        assert_eq!(arena.tree_slots[s2].tree_next, n3);
+        assert_eq!(arena.tree_slots[s3].tree_prev, n2);
+
+        arena.unlink_from_tree_list(n3);
+        assert_eq!(arena.tree_head[tid3 as usize], n2);
+        assert_eq!(arena.tree_slots[s2].tree_prev, NONE_U32);
+        assert_eq!(arena.tree_slots[s2].tree_next, NONE_U32);
+
+        arena.unlink_from_tree_list(n2);
+        assert_eq!(arena.tree_head[tid3 as usize], NONE_U32);
+
+        let tid4 = arena.register_tree(n0);
+        arena.add_to_tree_list(tid3, n2);
+        arena.add_to_tree_list(tid3, n1);
+        arena.add_to_tree_list(tid3, n0);
+        arena.add_to_tree_list(tid4, n3);
+        arena.add_to_tree_list(tid4, n1);
+        assert_eq!(arena.tree_head[tid3 as usize], n0);
+        assert_eq!(arena.tree_slots[s0].tree_prev, NONE_U32);
+        assert_eq!(arena.tree_slots[s0].tree_next, n2);
+        assert_eq!(arena.tree_slots[s2].tree_prev, n0);
+        assert_eq!(arena.tree_slots[s2].tree_next, NONE_U32);
+        assert_eq!(arena.tree_head[tid4 as usize], n1);
+        assert_eq!(arena.tree_slots[s1].tree_prev, NONE_U32);
+        assert_eq!(arena.tree_slots[s1].tree_next, n3);
+        assert_eq!(arena.tree_slots[s3].tree_prev, n1);
+        assert_eq!(arena.tree_slots[s3].tree_next, NONE_U32);
+    }
+
+    #[test]
+    fn expand_blossom_unlinks_and_releases_tree_slot_with_valid_doubly_linked_list() {
+        let grid = ImplicitGrid::new(Topology::TorusGrid2D {
+            width: 16,
+            height: 16,
+        })
+        .expect("grid");
+        let rect = TileRect {
+            x0: 0,
+            x1: 16,
+            y0: 0,
+            y1: 16,
+        };
+        let mut arena = TileArena::new(rect, 64, 16);
+        let time = 10i32;
+
+        let v_p = 0u32;
+        let v_c0 = 2 * 16 + 2;
+        let v_c1 = 2 * 16 + 4;
+        let v_c2 = 2 * 16 + 6;
+        let v_m = 8 * 16 + 8;
+
+        let p = arena.push_region(v_p, STATE_PLUS, -time, v_p, NONE_U32);
+        let c0 = arena.push_region(v_c0, STATE_FROZEN, 0, v_c0, NONE_U32);
+        let c1 = arena.push_region(v_c1, STATE_FROZEN, 0, v_c1, NONE_U32);
+        let c2 = arena.push_region(v_c2, STATE_FROZEN, 0, v_c2, NONE_U32);
+        let m = arena.push_region(v_m, STATE_PLUS, -time, v_m, NONE_U32);
+        arena.owner[v_p as usize] = p;
+        arena.owner[v_c0 as usize] = c0;
+        arena.owner[v_c1 as usize] = c1;
+        arena.owner[v_c2 as usize] = c2;
+        arena.owner[v_m as usize] = m;
+        arena.num_defects = 5;
+
+        let tid = arena.register_tree(p);
+        arena.add_to_tree_list(tid, p);
+        arena.add_to_tree_list(tid, c1);
+        arena.add_to_tree_list(tid, c2);
+
+        let pool_start = arena.blossom_children_pool.len() as u32;
+        arena.blossom_children_pool.extend_from_slice(&[c0, c1, c2]);
+        arena
+            .blossom_edges_pool
+            .extend_from_slice(&[(c0, c1), (c1, c2), (c2, c0)]);
+        let b = arena.alloc_blossom_region(NONE_U32, STATE_MINUS, time, tid);
+        arena.blossom_span[b as usize] = (pool_start, 3);
+        arena.live_blossoms = 1;
+        arena.live_pool_entries = 3;
+
+        for c in [c0, c1, c2] {
+            arena.parent_blossom[c as usize] = b;
+            arena.uf_parent[c as usize] = b;
+            arena.uf_offset[c as usize] = 0;
+        }
+
+        let bs = arena.ensure_tree_slot(b);
+        arena.tree_slots[bs].tree_id = tid;
+        arena.tree_slots[bs].tree_parent = p;
+        arena.tree_slots[bs].parent_my_leaf = c0;
+        arena.tree_slots[bs].parent_peer_leaf = p;
+        arena.match_region[b as usize] = m;
+        arena.match_my_leaf[b as usize] = c0;
+        arena.match_peer_leaf[b as usize] = m;
+        arena.add_to_tree_list(tid, b);
+
+        let ms = arena.ensure_tree_slot(m);
+        arena.tree_slots[ms].tree_id = tid;
+        arena.tree_slots[ms].tree_parent = b;
+        arena.tree_slots[ms].parent_my_leaf = m;
+        arena.tree_slots[ms].parent_peer_leaf = c0;
+        arena.match_region[m as usize] = b;
+        arena.match_my_leaf[m as usize] = m;
+        arena.match_peer_leaf[m as usize] = c0;
+        arena.add_to_tree_list(tid, m);
+
+        expand_blossom_with_backing::<true, false, true, LocalNodeBacking>(
+            &grid,
+            None,
+            &mut arena,
+            &LocalNodeBacking,
+            true,
+            true,
+            b,
+            time,
+        );
+
+        assert_eq!(arena.state[b as usize], STATE_DEAD);
+        assert_eq!(arena.tree_slot[b as usize], NONE_U32);
+        assert_eq!(arena.state[c1 as usize], STATE_FROZEN);
+        assert_eq!(arena.state[c2 as usize], STATE_FROZEN);
+        assert_eq!(arena.tree_slot[c1 as usize], NONE_U32);
+        assert_eq!(arena.tree_slot[c2 as usize], NONE_U32);
+
+        let mut forward = Vec::new();
+        let mut cur = arena.tree_head[tid as usize];
+        let mut prev = NONE_U32;
+        while cur != NONE_U32 {
+            let slot = arena.tree_slot[cur as usize];
+            assert!(slot < PAUSED_TAG);
+            let s = &arena.tree_slots[slot as usize];
+            assert_eq!(s.in_tree_list, tid);
+            assert_eq!(s.tree_prev, prev);
+            forward.push(cur);
+            prev = cur;
+            cur = s.tree_next;
+        }
+        assert!(!forward.contains(&b));
+        assert!(!forward.contains(&c1));
+        assert!(!forward.contains(&c2));
+        assert!(forward.contains(&p));
+        assert!(forward.contains(&m));
+        assert!(forward.contains(&c0));
+
+        let mut backward = Vec::new();
+        let mut cur_back = prev;
+        while cur_back != NONE_U32 {
+            backward.push(cur_back);
+            let slot = arena.tree_slot[cur_back as usize];
+            cur_back = arena.tree_slots[slot as usize].tree_prev;
+        }
+        backward.reverse();
+        assert_eq!(backward, forward);
     }
 
     #[test]

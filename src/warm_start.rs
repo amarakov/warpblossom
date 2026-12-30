@@ -2445,6 +2445,7 @@ fn solve_warm_single_tile<
                 start_time,
                 unmatched_trees,
             )?;
+            arena.release_ephemeral_buffers();
         }
     }
 
