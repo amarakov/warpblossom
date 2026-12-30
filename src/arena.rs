@@ -57,7 +57,8 @@ pub struct SolverArena {
     pub new_children: Vec<u32>,
     pub new_edges: Vec<(u32, u32)>,
     pub requeue_regions: Vec<u32>,
-    pub edge_queue: CircularBucketQueue<u64>,
+    pub rebase_stack: Vec<(u32, u32)>,
+    pub edge_queue: CircularBucketQueue<u32>,
     pub shrink_queue: CircularBucketQueue<u64>,
     pub(crate) free_blossom_ids: Vec<u32>,
     pub(crate) active_tree_ids: Vec<u32>,
@@ -72,10 +73,10 @@ impl SolverArena {
         Self {
             num_nodes,
             num_defects: 0,
-            top_owner: vec![NONE_U32; num_nodes],
+            top_owner: vec![0u32; num_nodes],
             owner: vec![NONE_U32; num_nodes],
-            source_leaf: vec![NONE_U32; num_nodes],
-            vert_next: vec![NONE_U32; num_nodes],
+            source_leaf: vec![0u32; num_nodes],
+            vert_next: vec![0u32; num_nodes],
             frozen_excess: vec![0; num_nodes],
             defect_region: vec![NONE_U32; num_nodes],
             leaf_node: Vec::new(),
@@ -107,6 +108,7 @@ impl SolverArena {
             new_children: Vec::new(),
             new_edges: Vec::new(),
             requeue_regions: Vec::new(),
+            rebase_stack: Vec::new(),
             edge_queue: CircularBucketQueue::new(bucket_radix),
             shrink_queue: CircularBucketQueue::new(bucket_radix),
             free_blossom_ids: Vec::new(),
@@ -163,10 +165,10 @@ impl SolverArena {
             while v != NONE_U32 {
                 let vi = v as usize;
                 let next = self.vert_next[vi];
-                self.top_owner[vi] = NONE_U32;
+                self.top_owner[vi] = 0;
                 self.owner[vi] = NONE_U32;
-                self.source_leaf[vi] = NONE_U32;
-                self.vert_next[vi] = NONE_U32;
+                self.source_leaf[vi] = 0;
+                self.vert_next[vi] = 0;
                 self.frozen_excess[vi] = 0;
                 v = next;
             }
@@ -205,6 +207,7 @@ impl SolverArena {
         self.new_children.clear();
         self.new_edges.clear();
         self.requeue_regions.clear();
+        self.rebase_stack.clear();
         self.edge_queue.clear();
         self.shrink_queue.clear();
         self.free_blossom_ids.clear();
@@ -421,9 +424,20 @@ impl SolverArena {
     }
 
     #[inline]
+    pub fn top_owner_of(&self, v: u32) -> u32 {
+        self.top_owner[v as usize].wrapping_sub(1)
+    }
+
+    #[inline]
+    pub fn set_top_owner(&mut self, v: u32, r: u32) {
+        debug_assert!(r == NONE_U32 || r < u32::MAX - 1);
+        self.top_owner[v as usize] = r.wrapping_add(1);
+    }
+
+    #[inline]
     pub fn vertex_excess(&self, v: u32, time: i32) -> i32 {
         let vi = v as usize;
-        let top = self.top_owner[vi];
+        let top = self.top_owner[vi].wrapping_sub(1);
         if top == NONE_U32 {
             return 0;
         }
@@ -510,7 +524,7 @@ impl SolverArena {
         }
         let peer_leaf = self.parent_peer_leaf[r as usize];
         let peer_node = self.leaf_node[peer_leaf as usize];
-        self.top_owner[peer_node as usize]
+        self.top_owner[peer_node as usize].wrapping_sub(1)
     }
 
     #[inline]
