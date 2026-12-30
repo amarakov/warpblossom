@@ -40,31 +40,31 @@ pub(crate) struct WarmArenaSnapshot {
     pub(crate) edge_weights: Option<GridEdgeWeights>,
 }
 
-fn compress_uf_forest(
+fn compress_uf_forest_into(
     parent_blossom: &[u32],
     state: &[u8],
     radius_offset: &[i32],
-) -> (Vec<u32>, Vec<i32>) {
+    uf_parent: &mut [u32],
+    uf_offset: &mut [i32],
+) {
     let n = state.len();
-    let mut uf_parent = vec![NONE_U32; n];
-    let mut uf_offset = vec![0i32; n];
-    let mut done = vec![0u8; n];
+    let mut done = vec![0u64; n.div_ceil(64)];
     let mut chain: Vec<u32> = Vec::new();
 
     for r in 0..n {
-        if done[r] != 0 || state[r] == STATE_DEAD {
+        if (done[r >> 6] & (1u64 << (r & 63))) != 0 || state[r] == STATE_DEAD {
             continue;
         }
         chain.clear();
         let mut cur = r;
-        while done[cur] == 0 && parent_blossom[cur] != NONE_U32 {
+        while (done[cur >> 6] & (1u64 << (cur & 63))) == 0 && parent_blossom[cur] != NONE_U32 {
             chain.push(cur as u32);
             cur = parent_blossom[cur] as usize;
         }
         let (top, mut acc) = if parent_blossom[cur] == NONE_U32 {
             uf_parent[cur] = NONE_U32;
             uf_offset[cur] = 0;
-            done[cur] = 1;
+            done[cur >> 6] |= 1u64 << (cur & 63);
             (cur as u32, 0i32)
         } else {
             let t = if uf_parent[cur] == NONE_U32 {
@@ -79,57 +79,66 @@ fn compress_uf_forest(
             acc += radius_offset[ni];
             uf_parent[ni] = top;
             uf_offset[ni] = acc;
-            done[ni] = 1;
+            done[ni >> 6] |= 1u64 << (ni & 63);
         }
     }
-
-    (uf_parent, uf_offset)
 }
 
-fn compress_kept_uf_forest(
+fn compute_uf_offsets(
     parent_blossom: &[u32],
     state: &[u8],
-    peel: &[u8],
     radius_offset: &[i32],
-) -> (Vec<u32>, Vec<i32>) {
+) -> Vec<i32> {
     let n = state.len();
-    let mut top_of = vec![NONE_U32; n];
     let mut uf_offset = vec![0i32; n];
-    let mut done = vec![0u8; n];
+    let mut done = vec![0u64; n.div_ceil(64)];
     let mut chain: Vec<u32> = Vec::new();
 
     for r in 0..n {
-        if done[r] != 0 || state[r] == STATE_DEAD || peel[r] != 0 {
+        if (done[r >> 6] & (1u64 << (r & 63))) != 0 || state[r] == STATE_DEAD {
             continue;
         }
         chain.clear();
         let mut cur = r;
-        while done[cur] == 0 {
-            let p = parent_blossom[cur];
-            if p == NONE_U32 || peel[p as usize] != 0 {
-                break;
-            }
+        while (done[cur >> 6] & (1u64 << (cur & 63))) == 0 && parent_blossom[cur] != NONE_U32 {
             chain.push(cur as u32);
-            cur = p as usize;
+            cur = parent_blossom[cur] as usize;
         }
-        let (top, mut acc) = if done[cur] != 0 {
-            (top_of[cur], uf_offset[cur])
-        } else {
-            top_of[cur] = cur as u32;
+        let mut acc = if parent_blossom[cur] == NONE_U32 {
             uf_offset[cur] = 0;
-            done[cur] = 1;
-            (cur as u32, 0i32)
+            done[cur >> 6] |= 1u64 << (cur & 63);
+            0i32
+        } else {
+            uf_offset[cur]
         };
         while let Some(node) = chain.pop() {
             let ni = node as usize;
             acc += radius_offset[ni];
-            top_of[ni] = top;
             uf_offset[ni] = acc;
-            done[ni] = 1;
+            done[ni >> 6] |= 1u64 << (ni & 63);
         }
     }
 
-    (top_of, uf_offset)
+    uf_offset
+}
+
+#[inline]
+fn find_kept_top_and_total_radius(
+    parent_blossom: &[u32],
+    peel: &[u8],
+    radius_offset: &[i32],
+    r: u32,
+) -> (u32, i32) {
+    let mut cur = r;
+    let mut total_radius = radius_offset[cur as usize];
+    loop {
+        let p = parent_blossom[cur as usize];
+        if p == NONE_U32 || peel[p as usize] != 0 {
+            return (cur, total_radius);
+        }
+        cur = p;
+        total_radius += radius_offset[cur as usize];
+    }
 }
 
 impl WarmArenaSnapshot {
@@ -167,26 +176,70 @@ impl WarmArenaSnapshot {
         arena: TileArena,
         edge_weights: Option<&GridEdgeWeights>,
     ) -> Self {
+        let (
+            width,
+            height,
+            num_defects,
+            owner,
+            source_leaf,
+            vert_next,
+            frozen_excess,
+            defect_region,
+            leaf_node,
+            parent_blossom,
+            state,
+            radius_offset,
+            owned_head,
+            match_region,
+            match_my_leaf,
+            match_peer_leaf,
+            blossom_span,
+            blossom_children_pool,
+            blossom_edges_pool,
+        ) = {
+            let a = arena;
+            (
+                a.rect.x1 - a.rect.x0,
+                a.rect.y1 - a.rect.y0,
+                a.num_defects,
+                a.owner,
+                a.source_leaf,
+                a.vert_next,
+                a.frozen_excess,
+                a.defect_region,
+                a.leaf_node,
+                a.parent_blossom,
+                a.state,
+                a.radius_offset,
+                a.owned_head,
+                a.match_region,
+                a.match_my_leaf,
+                a.match_peer_leaf,
+                a.blossom_span,
+                a.blossom_children_pool,
+                a.blossom_edges_pool,
+            )
+        };
         Self {
-            width: arena.rect.x1 - arena.rect.x0,
-            height: arena.rect.y1 - arena.rect.y0,
-            num_defects: arena.num_defects,
-            owner: arena.owner,
-            source_leaf: arena.source_leaf,
-            vert_next: arena.vert_next,
-            frozen_excess: arena.frozen_excess,
-            defect_region: arena.defect_region,
-            leaf_node: arena.leaf_node,
-            parent_blossom: arena.parent_blossom,
-            state: arena.state,
-            radius_offset: arena.radius_offset,
-            owned_head: arena.owned_head,
-            match_region: arena.match_region,
-            match_my_leaf: arena.match_my_leaf,
-            match_peer_leaf: arena.match_peer_leaf,
-            blossom_span: arena.blossom_span,
-            blossom_children_pool: arena.blossom_children_pool,
-            blossom_edges_pool: arena.blossom_edges_pool,
+            width,
+            height,
+            num_defects,
+            owner,
+            source_leaf,
+            vert_next,
+            frozen_excess,
+            defect_region,
+            leaf_node,
+            parent_blossom,
+            state,
+            radius_offset,
+            owned_head,
+            match_region,
+            match_my_leaf,
+            match_peer_leaf,
+            blossom_span,
+            blossom_children_pool,
+            blossom_edges_pool,
             edge_weights: edge_weights.cloned(),
         }
     }
@@ -197,16 +250,30 @@ impl WarmArenaSnapshot {
         height: u32,
         edge_weights: Option<&GridEdgeWeights>,
     ) -> Self {
-        let (_uf_parent, uf_offset) =
-            compress_uf_forest(&arena.parent_blossom, &arena.state, &arena.radius_offset);
         let n_nodes = arena.num_nodes;
-        let mut frozen_excess = vec![0i32; n_nodes];
-        for (v, slot) in frozen_excess.iter_mut().enumerate().take(n_nodes) {
-            let own = arena.owner[v];
-            if own != NONE_U32 {
-                *slot = arena.frozen_excess[v] - uf_offset[own as usize];
+        let has_blossoms = arena.state.len() > (arena.num_defects as usize);
+        let frozen_excess = if !has_blossoms {
+            debug_assert!(arena.parent_blossom.iter().all(|&p| p == NONE_U32));
+            let mut fe = vec![0i32; n_nodes];
+            for (v, slot) in fe.iter_mut().enumerate().take(n_nodes) {
+                if arena.owner[v] != NONE_U32 {
+                    *slot = arena.frozen_excess[v];
+                }
             }
-        }
+            fe
+        } else {
+            let uf_offset =
+                compute_uf_offsets(&arena.parent_blossom, &arena.state, &arena.radius_offset);
+            let mut fe = vec![0i32; n_nodes];
+            for (v, slot) in fe.iter_mut().enumerate().take(n_nodes) {
+                let own = arena.owner[v];
+                if own != NONE_U32 {
+                    *slot = arena.frozen_excess[v] - uf_offset[own as usize];
+                }
+            }
+            drop(uf_offset);
+            fe
+        };
         Self {
             width,
             height,
@@ -251,47 +318,76 @@ fn collect_blossom_member_defects_snap(snap: &WarmArenaSnapshot, blossom: u32) -
     members
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn build_warm_state_from_snapshot(
-    topology: Topology,
-    weight_mode: WeightMode,
-    defects: &[NodeId],
-    sol: &MatchingSolution,
-    snap: WarmArenaSnapshot,
-    placement: Option<WindowPlacement>,
-    last_retained_pairs: u32,
-    last_dissolved_pairs: u32,
-    last_retained_defects: u32,
-    last_released_defects: u32,
-) -> WarmState {
-    let (w, h) = topology.dimensions();
-    let n_nodes = (w as usize) * (h as usize);
-
+pub(crate) fn compute_node_duals_2x(snap: &WarmArenaSnapshot) -> Vec<i32> {
+    let n_nodes = (snap.width as usize) * (snap.height as usize);
     let mut node_duals_2x = vec![0i32; n_nodes];
-    let n_regions = snap.state.len();
-    for r in 0..n_regions {
-        let leaf = snap.leaf_node[r];
-        if leaf != NONE_U32 {
+    for (r, &leaf) in snap.leaf_node.iter().enumerate() {
+        if leaf != NONE_U32 && snap.state[r] != STATE_DEAD {
             node_duals_2x[leaf as usize] = snap.radius_offset[r];
         }
     }
+    node_duals_2x
+}
 
+pub(crate) fn compute_mate_node(snap: &WarmArenaSnapshot) -> Vec<NodeId> {
+    let n_nodes = (snap.width as usize) * (snap.height as usize);
     let mut mate_node = vec![NodeId::NONE; n_nodes];
-    for p in &sol.pairs {
-        if let Some(v) = p.v {
-            mate_node[p.u.index()] = v;
-            mate_node[v.index()] = p.u;
+    let n_regions = snap.state.len();
+    let mut unpack_stack: Vec<u32> = Vec::new();
+
+    for r in 0..n_regions {
+        if snap.parent_blossom[r] != NONE_U32 || snap.state[r] == STATE_DEAD {
+            continue;
+        }
+        let m = snap.match_region[r];
+        if m == BOUNDARY_SENTINEL {
+            unpack_stack.push(r as u32);
+        } else if m != NONE_U32 && (r as u32) < m {
+            let lu = snap.match_my_leaf[r];
+            let lv = snap.match_peer_leaf[r];
+            let u = NodeId(snap.leaf_node[lu as usize]);
+            let v = NodeId(snap.leaf_node[lv as usize]);
+            mate_node[u.index()] = v;
+            mate_node[v.index()] = u;
+            unpack_stack.push(r as u32);
+            unpack_stack.push(m);
         }
     }
 
-    let mut defect_flags = vec![0u64; n_nodes.div_ceil(64)];
-    for &d in defects {
-        let idx = d.index();
-        defect_flags[idx >> 6] |= 1u64 << (idx & 63);
+    while let Some(b) = unpack_stack.pop() {
+        let bi = b as usize;
+        if snap.leaf_node[bi] != NONE_U32 {
+            continue;
+        }
+        let (start, len) = snap.blossom_span[bi];
+        let s = start as usize;
+        let l = len as usize;
+        if l == 0 {
+            continue;
+        }
+        unpack_stack.push(snap.blossom_children_pool[s]);
+        let mut i = 1usize;
+        while i + 1 < l {
+            let c1 = snap.blossom_children_pool[s + i];
+            let c2 = snap.blossom_children_pool[s + i + 1];
+            let (lu, lv) = snap.blossom_edges_pool[s + i];
+            let u = NodeId(snap.leaf_node[lu as usize]);
+            let v = NodeId(snap.leaf_node[lv as usize]);
+            mate_node[u.index()] = v;
+            mate_node[v.index()] = u;
+            unpack_stack.push(c1);
+            unpack_stack.push(c2);
+            i += 2;
+        }
     }
 
-    let mut active_parent = vec![NONE_U32; n_regions];
-    for (r, slot) in active_parent.iter_mut().enumerate() {
+    mate_node
+}
+
+pub(crate) fn compute_blossom_duals(snap: &WarmArenaSnapshot) -> Vec<BlossomDualEntry> {
+    let n_regions = snap.state.len();
+    let mut blossom_duals = Vec::new();
+    for r in 0..n_regions {
         if snap.leaf_node[r] != NONE_U32 || snap.state[r] == STATE_DEAD || snap.radius_offset[r] <= 0
         {
             continue;
@@ -302,21 +398,12 @@ pub(crate) fn build_warm_state_from_snapshot(
         {
             p = snap.parent_blossom[p as usize];
         }
-        *slot = p;
-    }
-
-    let mut blossom_duals = Vec::new();
-    for (r, &p) in active_parent.iter().enumerate() {
-        if snap.leaf_node[r] != NONE_U32 || snap.state[r] == STATE_DEAD || snap.radius_offset[r] <= 0
-        {
-            continue;
-        }
         let parent_id = if p == NONE_U32 {
             BlossomId::NONE
         } else {
             BlossomId(p)
         };
-        let member_nodes = collect_blossom_member_defects_snap(&snap, r as u32);
+        let member_nodes = collect_blossom_member_defects_snap(snap, r as u32);
         blossom_duals.push(BlossomDualEntry {
             blossom_id: BlossomId(r as u32),
             z_2x: snap.radius_offset[r] as u32,
@@ -324,7 +411,34 @@ pub(crate) fn build_warm_state_from_snapshot(
             member_nodes,
         });
     }
+    blossom_duals
+}
 
+pub(crate) fn compute_defect_flags(snap: &WarmArenaSnapshot) -> Vec<u64> {
+    let n_nodes = (snap.width as usize) * (snap.height as usize);
+    let mut defect_flags = vec![0u64; n_nodes.div_ceil(64)];
+    for (r, &leaf) in snap.leaf_node.iter().enumerate() {
+        if leaf != NONE_U32 && snap.state[r] != STATE_DEAD {
+            let idx = leaf as usize;
+            defect_flags[idx >> 6] |= 1u64 << (idx & 63);
+        }
+    }
+    defect_flags
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_warm_state_from_snapshot(
+    topology: Topology,
+    weight_mode: WeightMode,
+    _defects: &[NodeId],
+    _sol: &MatchingSolution,
+    snap: WarmArenaSnapshot,
+    placement: Option<WindowPlacement>,
+    last_retained_pairs: u32,
+    last_dissolved_pairs: u32,
+    last_retained_defects: u32,
+    last_released_defects: u32,
+) -> WarmState {
     let effective_placement = match (placement, topology) {
         (Some(p), _) => Some(p),
         (None, Topology::TorusGrid2D { width, height }) => {
@@ -336,10 +450,10 @@ pub(crate) fn build_warm_state_from_snapshot(
     WarmState {
         topology,
         weight_mode,
-        node_duals_2x,
-        mate_node,
-        blossom_duals,
-        defect_flags,
+        node_duals_2x: std::sync::OnceLock::new(),
+        mate_node: std::sync::OnceLock::new(),
+        blossom_duals: std::sync::OnceLock::new(),
+        defect_flags: std::sync::OnceLock::new(),
         placement: effective_placement,
         snapshot: snap,
         last_retained_pairs,
@@ -356,6 +470,9 @@ struct AxisTables {
     new_y_to_old_y: Vec<u32>,
     old_x_seam_dirty: Vec<bool>,
     old_y_seam_dirty: Vec<bool>,
+    identity_coords: bool,
+    no_seam_dirty: bool,
+    old_w_div: crate::grid::MagicDiv,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -375,16 +492,21 @@ fn build_axis_1d(
     let mut old_to_new = vec![NONE_U32; old_l];
     let mut new_to_old = vec![NONE_U32; new_l];
 
+    let old_origin_mod = old_origin % torus_len;
+    let mut tx = new_origin % torus_len;
     for gx in 0..new_len {
-        let tx = (new_origin + gx) % torus_len;
-        let dx = if tx >= old_origin {
-            tx - old_origin
+        let dx = if tx >= old_origin_mod {
+            tx - old_origin_mod
         } else {
-            tx + torus_len - old_origin
+            tx + torus_len - old_origin_mod
         };
         if dx < old_len {
             new_to_old[gx as usize] = dx;
             old_to_new[dx as usize] = gx;
+        }
+        tx += 1;
+        if tx == torus_len {
+            tx = 0;
         }
     }
 
@@ -516,6 +638,19 @@ fn build_axis_tables(
         }
     }
 
+    let identity_coords = old_w == new_w
+        && old_h == new_h
+        && old_x_to_new_x
+            .iter()
+            .enumerate()
+            .all(|(i, &v)| v == i as u32)
+        && old_y_to_new_y
+            .iter()
+            .enumerate()
+            .all(|(i, &v)| v == i as u32);
+    let no_seam_dirty =
+        old_x_seam_dirty.iter().all(|&d| !d) && old_y_seam_dirty.iter().all(|&d| !d);
+
     AxisTables {
         old_x_to_new_x,
         old_y_to_new_y,
@@ -523,44 +658,10 @@ fn build_axis_tables(
         new_y_to_old_y,
         old_x_seam_dirty,
         old_y_seam_dirty,
+        identity_coords,
+        no_seam_dirty,
+        old_w_div: crate::grid::MagicDiv::new(old_w),
     }
-}
-
-#[inline]
-fn old_dir_weight_2x(
-    old_is_torus: bool,
-    old_w: u32,
-    old_h: u32,
-    u: u32,
-    dir: u8,
-    ew: &GridEdgeWeights,
-) -> i32 {
-    let w = old_w as usize;
-    let h = old_h as usize;
-    let x = (u % old_w) as usize;
-    let y = (u / old_w) as usize;
-    let raw = if old_is_torus {
-        match dir {
-            DIR_LEFT => {
-                let lx = if x == 0 { w - 1 } else { x - 1 };
-                ew.horizontal[y * w + lx]
-            }
-            DIR_RIGHT => ew.horizontal[y * w + x],
-            DIR_UP => {
-                let uy = if y == 0 { h - 1 } else { y - 1 };
-                ew.vertical[uy * w + x]
-            }
-            _ => ew.vertical[y * w + x],
-        }
-    } else {
-        match dir {
-            DIR_LEFT => ew.horizontal[y * (w - 1) + (x - 1)],
-            DIR_RIGHT => ew.horizontal[y * (w - 1) + x],
-            DIR_UP => ew.vertical[(y - 1) * w + x],
-            _ => ew.vertical[y * w + x],
-        }
-    };
-    i32::from(raw) * 2
 }
 
 #[inline]
@@ -584,15 +685,14 @@ const fn remap_match_opt(v: u32, map: &[u32]) -> u32 {
 #[inline]
 fn map_old_node_to_new(
     u_old: u32,
-    old_w: u32,
+    old_w_div: crate::grid::MagicDiv,
     new_w: u32,
     old_x_to_new_x: &[u32],
     old_y_to_new_y: &[u32],
 ) -> u32 {
-    let ox = (u_old % old_w) as usize;
-    let oy = (u_old / old_w) as usize;
-    let gx = old_x_to_new_x[ox];
-    let gy = old_y_to_new_y[oy];
+    let (oy, ox) = old_w_div.divmod(u_old);
+    let gx = old_x_to_new_x[ox as usize];
+    let gy = old_y_to_new_y[oy as usize];
     debug_assert!(gx != NONE_U32 && gy != NONE_U32);
     gy * new_w + gx
 }
@@ -600,15 +700,26 @@ fn map_old_node_to_new(
 #[inline]
 fn map_old_node_to_tile_local(
     u_old: u32,
-    old_w: u32,
+    old_w_div: crate::grid::MagicDiv,
     rect: TileRect,
     old_x_to_new_x: &[u32],
     old_y_to_new_y: &[u32],
 ) -> u32 {
-    let ox = (u_old % old_w) as usize;
-    let oy = (u_old / old_w) as usize;
-    let gx = old_x_to_new_x[ox];
-    let gy = old_y_to_new_y[oy];
+    let (oy, ox) = old_w_div.divmod(u_old);
+    let gx = old_x_to_new_x[ox as usize];
+    let gy = old_y_to_new_y[oy as usize];
+    let tw = rect.x1 - rect.x0;
+    debug_assert!(gx >= rect.x0 && gx < rect.x1 && gy >= rect.y0 && gy < rect.y1);
+    (gy - rect.y0) * tw + (gx - rect.x0)
+}
+
+#[inline]
+fn map_old_node_to_tile_local_identity(
+    u_old: u32,
+    old_w_div: crate::grid::MagicDiv,
+    rect: TileRect,
+) -> u32 {
+    let (gy, gx) = old_w_div.divmod(u_old);
     let tw = rect.x1 - rect.x0;
     debug_assert!(gx >= rect.x0 && gx < rect.x1 && gy >= rect.y0 && gy < rect.y1);
     (gy - rect.y0) * tw + (gx - rect.x0)
@@ -974,18 +1085,6 @@ fn solve_mapped_warm_typed<
         return Err(WarpError::OddDefectCount);
     }
 
-    let mut new_defect_mask = vec![0u8; n_new_usize];
-    for &d in new_defects {
-        if d.0 >= n_new {
-            return Err(WarpError::OutOfBoundsNode);
-        }
-        let di = d.0 as usize;
-        if new_defect_mask[di] != 0 {
-            return Err(WarpError::DuplicateDefect);
-        }
-        new_defect_mask[di] = 1;
-    }
-
     if new_defects.is_empty() {
         let snap = &warm_state.snapshot;
         let old_pairs = count_total_pairs_in_snapshot(snap);
@@ -1033,6 +1132,20 @@ fn solve_mapped_warm_typed<
         return Ok((sol, next_warm, cert));
     }
 
+    let mut new_defect_mask = vec![0u64; n_new_usize.div_ceil(64)];
+    for &d in new_defects {
+        if d.0 >= n_new {
+            return Err(WarpError::OutOfBoundsNode);
+        }
+        let di = d.0 as usize;
+        let word = di >> 6;
+        let bit = 1u64 << (di & 63);
+        if (new_defect_mask[word] & bit) != 0 {
+            return Err(WarpError::DuplicateDefect);
+        }
+        new_defect_mask[word] |= bit;
+    }
+
     let snap = &warm_state.snapshot;
     let old_w = snap.width;
     let old_h = snap.height;
@@ -1041,6 +1154,7 @@ fn solve_mapped_warm_typed<
     let old_n_reg = snap.state.len();
 
     if snap.num_defects == 0 || old_n_reg == 0 {
+        drop(new_defect_mask);
         let (sol, cert, snap_opt) = solve_parallel_inner(
             grid,
             weight_mode,
@@ -1112,15 +1226,51 @@ fn solve_mapped_warm_typed<
         }
     }
 
-    for &d_new in extra_dirty_new_nodes {
-        if d_new.0 < n_new {
-            let gx = (d_new.0 % new_w) as usize;
-            let gy = (d_new.0 / new_w) as usize;
-            let ox = tables.new_x_to_old_x[gx];
-            let oy = tables.new_y_to_old_y[gy];
-            if ox != NONE_U32 && oy != NONE_U32 {
-                let u_old = (oy as usize) * old_w_usize + (ox as usize);
-                let own = snap.owner[u_old];
+    if tables.identity_coords {
+        for &d_new in extra_dirty_new_nodes {
+            if d_new.0 < n_new {
+                let own = snap.owner[d_new.0 as usize];
+                if own != NONE_U32 {
+                    mark_peel(own, &mut peel, &mut worklist);
+                }
+            }
+        }
+    } else {
+        for &d_new in extra_dirty_new_nodes {
+            if d_new.0 < n_new {
+                let (gy, gx) = grid.divmod_width(d_new.0);
+                let ox = tables.new_x_to_old_x[gx as usize];
+                let oy = tables.new_y_to_old_y[gy as usize];
+                if ox != NONE_U32 && oy != NONE_U32 {
+                    let u_old = (oy as usize) * old_w_usize + (ox as usize);
+                    let own = snap.owner[u_old];
+                    if own != NONE_U32 {
+                        mark_peel(own, &mut peel, &mut worklist);
+                    }
+                }
+            }
+        }
+    }
+
+    if !tables.no_seam_dirty {
+        for (oy, &is_dirty_y) in tables.old_y_seam_dirty.iter().enumerate() {
+            if !is_dirty_y {
+                continue;
+            }
+            let row_base = oy * old_w_usize;
+            for ox in 0..old_w_usize {
+                let own = snap.owner[row_base + ox];
+                if own != NONE_U32 {
+                    mark_peel(own, &mut peel, &mut worklist);
+                }
+            }
+        }
+        for (ox, &is_dirty_x) in tables.old_x_seam_dirty.iter().enumerate() {
+            if !is_dirty_x {
+                continue;
+            }
+            for oy in 0..old_h_usize {
+                let own = snap.owner[oy * old_w_usize + ox];
                 if own != NONE_U32 {
                     mark_peel(own, &mut peel, &mut worklist);
                 }
@@ -1128,59 +1278,76 @@ fn solve_mapped_warm_typed<
         }
     }
 
-    for (oy, &is_dirty_y) in tables.old_y_seam_dirty.iter().enumerate() {
-        if !is_dirty_y {
-            continue;
+    if tables.identity_coords && tables.no_seam_dirty {
+        for r in 0..old_n_reg {
+            let leaf = snap.leaf_node[r];
+            if leaf == NONE_U32 || snap.state[r] == STATE_DEAD || peel[r] != 0 {
+                continue;
+            }
+            let li = leaf as usize;
+            if (new_defect_mask[li >> 6] & (1u64 << (li & 63))) == 0 {
+                mark_peel(r as u32, &mut peel, &mut worklist);
+            }
         }
-        let row_base = oy * old_w_usize;
-        for ox in 0..old_w_usize {
-            let own = snap.owner[row_base + ox];
-            if own != NONE_U32 {
-                mark_peel(own, &mut peel, &mut worklist);
+    } else if tables.identity_coords {
+        for r in 0..old_n_reg {
+            let leaf = snap.leaf_node[r];
+            if leaf == NONE_U32 || snap.state[r] == STATE_DEAD || peel[r] != 0 {
+                continue;
+            }
+            let (oy, ox) = tables.old_w_div.divmod(leaf);
+            if tables.old_x_seam_dirty[ox as usize] || tables.old_y_seam_dirty[oy as usize] {
+                mark_peel(r as u32, &mut peel, &mut worklist);
+                continue;
+            }
+            let li = leaf as usize;
+            if (new_defect_mask[li >> 6] & (1u64 << (li & 63))) == 0 {
+                mark_peel(r as u32, &mut peel, &mut worklist);
+            }
+        }
+    } else {
+        for r in 0..old_n_reg {
+            let leaf = snap.leaf_node[r];
+            if leaf == NONE_U32 || snap.state[r] == STATE_DEAD || peel[r] != 0 {
+                continue;
+            }
+            let (oy, ox) = tables.old_w_div.divmod(leaf);
+            if tables.old_x_seam_dirty[ox as usize] || tables.old_y_seam_dirty[oy as usize] {
+                mark_peel(r as u32, &mut peel, &mut worklist);
+                continue;
+            }
+            let gx = tables.old_x_to_new_x[ox as usize] as usize;
+            let gy = tables.old_y_to_new_y[oy as usize] as usize;
+            let vi = gy * new_w_usize + gx;
+            if (new_defect_mask[vi >> 6] & (1u64 << (vi & 63))) == 0 {
+                mark_peel(r as u32, &mut peel, &mut worklist);
             }
         }
     }
-    for (ox, &is_dirty_x) in tables.old_x_seam_dirty.iter().enumerate() {
-        if !is_dirty_x {
-            continue;
-        }
-        for oy in 0..old_h_usize {
-            let own = snap.owner[oy * old_w_usize + ox];
-            if own != NONE_U32 {
-                mark_peel(own, &mut peel, &mut worklist);
-            }
-        }
-    }
+    drop(new_defect_mask);
 
-    for r in 0..old_n_reg {
-        let leaf = snap.leaf_node[r];
-        if leaf == NONE_U32 || snap.state[r] == STATE_DEAD || peel[r] != 0 {
-            continue;
-        }
-        let ox = (leaf % old_w) as usize;
-        let oy = (leaf / old_w) as usize;
-        if tables.old_x_seam_dirty[ox] || tables.old_y_seam_dirty[oy] {
-            mark_peel(r as u32, &mut peel, &mut worklist);
-            continue;
-        }
-        let gx = tables.old_x_to_new_x[ox] as usize;
-        let gy = tables.old_y_to_new_y[oy] as usize;
-        if new_defect_mask[gy * new_w_usize + gx] == 0 {
-            mark_peel(r as u32, &mut peel, &mut worklist);
-        }
-    }
-
-    for &d_new in new_defects {
-        let gx = (d_new.0 % new_w) as usize;
-        let gy = (d_new.0 / new_w) as usize;
-        let ox = tables.new_x_to_old_x[gx];
-        let oy = tables.new_y_to_old_y[gy];
-        if ox != NONE_U32 && oy != NONE_U32 {
-            let u_old = (oy as usize) * old_w_usize + (ox as usize);
+    if tables.identity_coords {
+        for &d_new in new_defects {
+            let u_old = d_new.0 as usize;
             if snap.defect_region[u_old] == NONE_U32 {
                 let own = snap.owner[u_old];
                 if own != NONE_U32 {
                     mark_peel(own, &mut peel, &mut worklist);
+                }
+            }
+        }
+    } else {
+        for &d_new in new_defects {
+            let (gy, gx) = grid.divmod_width(d_new.0);
+            let ox = tables.new_x_to_old_x[gx as usize];
+            let oy = tables.new_y_to_old_y[gy as usize];
+            if ox != NONE_U32 && oy != NONE_U32 {
+                let u_old = (oy as usize) * old_w_usize + (ox as usize);
+                if snap.defect_region[u_old] == NONE_U32 {
+                    let own = snap.owner[u_old];
+                    if own != NONE_U32 {
+                        mark_peel(own, &mut peel, &mut worklist);
+                    }
                 }
             }
         }
@@ -1189,35 +1356,146 @@ fn solve_mapped_warm_typed<
     if !UNIT_WEIGHT {
         let old_is_torus = warm_state.topology.is_torus();
         if let Some(old_ew) = snap.edge_weights.as_ref() {
-            for gy in 0..new_h_usize {
-                let oy = tables.new_y_to_old_y[gy];
-                if oy == NONE_U32 || tables.old_y_seam_dirty[oy as usize] {
-                    continue;
-                }
-                let old_row = (oy as usize) * old_w_usize;
-                let new_row = gy * new_w_usize;
-                for gx in 0..new_w_usize {
-                    let ox = tables.new_x_to_old_x[gx];
-                    if ox == NONE_U32 || tables.old_x_seam_dirty[ox as usize] {
-                        continue;
-                    }
-                    let u_old = old_row + (ox as usize);
-                    let own = snap.owner[u_old];
-                    if own == NONE_U32 || peel[own as usize] != 0 {
-                        continue;
-                    }
-                    let v_new = (new_row + gx) as u32;
-                    let u_old_u32 = u_old as u32;
-                    for dir in 0..4u8 {
-                        if grid.neighbor_dir::<IS_TORUS>(v_new, dir).is_some() {
-                            let w_new =
-                                grid.dir_weight_2x::<IS_TORUS, false>(v_new, dir, new_edge_weights);
-                            let w_old =
-                                old_dir_weight_2x(old_is_torus, old_w, old_h, u_old_u32, dir, old_ew);
-                            if w_new != w_old {
-                                mark_peel(own, &mut peel, &mut worklist);
-                                break;
+            let new_ew = new_edge_weights.expect("validated edge weights");
+            if tables.identity_coords && old_is_torus == IS_TORUS {
+                let h_stride = if IS_TORUS {
+                    new_w_usize
+                } else {
+                    new_w_usize.saturating_sub(1)
+                };
+                if h_stride > 0 {
+                    for y in 0..new_h_usize {
+                        let h_base = y * h_stride;
+                        let new_row_w = &new_ew.horizontal[h_base..h_base + h_stride];
+                        let old_row_w = &old_ew.horizontal[h_base..h_base + h_stride];
+                        if new_row_w == old_row_w {
+                            continue;
+                        }
+                        let v_base = y * new_w_usize;
+                        for x in 0..h_stride {
+                            if new_row_w[x] != old_row_w[x] {
+                                let u = v_base + x;
+                                let own_u = snap.owner[u];
+                                if own_u != NONE_U32 && peel[own_u as usize] == 0 {
+                                    mark_peel(own_u, &mut peel, &mut worklist);
+                                }
+                                let nx = if x + 1 < new_w_usize { x + 1 } else { 0 };
+                                let v = v_base + nx;
+                                let own_v = snap.owner[v];
+                                if own_v != NONE_U32 && peel[own_v as usize] == 0 {
+                                    mark_peel(own_v, &mut peel, &mut worklist);
+                                }
                             }
+                        }
+                    }
+                }
+                let v_rows = if IS_TORUS {
+                    new_h_usize
+                } else {
+                    new_h_usize.saturating_sub(1)
+                };
+                for y in 0..v_rows {
+                    let base = y * new_w_usize;
+                    let new_row_w = &new_ew.vertical[base..base + new_w_usize];
+                    let old_row_w = &old_ew.vertical[base..base + new_w_usize];
+                    if new_row_w == old_row_w {
+                        continue;
+                    }
+                    let ny_base = (if y + 1 < new_h_usize { y + 1 } else { 0 }) * new_w_usize;
+                    for x in 0..new_w_usize {
+                        if new_row_w[x] != old_row_w[x] {
+                            let u = base + x;
+                            let own_u = snap.owner[u];
+                            if own_u != NONE_U32 && peel[own_u as usize] == 0 {
+                                mark_peel(own_u, &mut peel, &mut worklist);
+                            }
+                            let v = ny_base + x;
+                            let own_v = snap.owner[v];
+                            if own_v != NONE_U32 && peel[own_v as usize] == 0 {
+                                mark_peel(own_v, &mut peel, &mut worklist);
+                            }
+                        }
+                    }
+                }
+            } else {
+                let new_h_stride = if IS_TORUS {
+                    new_w_usize
+                } else {
+                    new_w_usize.saturating_sub(1)
+                };
+                let old_h_stride = if old_is_torus {
+                    old_w_usize
+                } else {
+                    old_w_usize.saturating_sub(1)
+                };
+                for gy in 0..new_h_usize {
+                    let oy = tables.new_y_to_old_y[gy];
+                    if oy == NONE_U32 || tables.old_y_seam_dirty[oy as usize] {
+                        continue;
+                    }
+                    let oy_u = oy as usize;
+                    let old_row = oy_u * old_w_usize;
+                    let new_h_row = gy * new_h_stride;
+                    let old_h_row = oy_u * old_h_stride;
+                    let has_up = IS_TORUS || gy > 0;
+                    let new_up_row = if gy == 0 {
+                        (new_h_usize - 1) * new_w_usize
+                    } else {
+                        (gy - 1) * new_w_usize
+                    };
+                    let old_up_row = if oy_u == 0 {
+                        (old_h_usize - 1) * old_w_usize
+                    } else {
+                        (oy_u - 1) * old_w_usize
+                    };
+                    let has_down = IS_TORUS || gy + 1 < new_h_usize;
+                    let new_down_row = gy * new_w_usize;
+                    let old_down_row = oy_u * old_w_usize;
+
+                    for gx in 0..new_w_usize {
+                        let ox = tables.new_x_to_old_x[gx];
+                        if ox == NONE_U32 || tables.old_x_seam_dirty[ox as usize] {
+                            continue;
+                        }
+                        let ox_u = ox as usize;
+                        let u_old = old_row + ox_u;
+                        let own = snap.owner[u_old];
+                        if own == NONE_U32 || peel[own as usize] != 0 {
+                            continue;
+                        }
+                        let mut changed = false;
+                        if IS_TORUS || gx > 0 {
+                            let nlx = if gx == 0 { new_w_usize - 1 } else { gx - 1 };
+                            let olx = if ox_u == 0 { old_w_usize - 1 } else { ox_u - 1 };
+                            if new_ew.horizontal[new_h_row + nlx]
+                                != old_ew.horizontal[old_h_row + olx]
+                            {
+                                changed = true;
+                            }
+                        }
+                        if !changed
+                            && (IS_TORUS || gx + 1 < new_w_usize)
+                            && new_ew.horizontal[new_h_row + gx]
+                                != old_ew.horizontal[old_h_row + ox_u]
+                        {
+                            changed = true;
+                        }
+                        if !changed
+                            && has_up
+                            && new_ew.vertical[new_up_row + gx]
+                                != old_ew.vertical[old_up_row + ox_u]
+                        {
+                            changed = true;
+                        }
+                        if !changed
+                            && has_down
+                            && new_ew.vertical[new_down_row + gx]
+                                != old_ew.vertical[old_down_row + ox_u]
+                        {
+                            changed = true;
+                        }
+                        if changed {
+                            mark_peel(own, &mut peel, &mut worklist);
                         }
                     }
                 }
@@ -1256,6 +1534,8 @@ fn solve_mapped_warm_typed<
             &mut peel,
             &mut worklist,
         );
+        drop(partner);
+        drop(worklist);
 
         let (retained_pairs, dissolved_pairs, retained_defects) =
             count_peel_stats(snap, &peel);
@@ -1268,6 +1548,10 @@ fn solve_mapped_warm_typed<
             .any(|(&st, &pl)| st != STATE_DEAD && pl == 0);
 
         if !kept_any {
+            drop(peel);
+            drop(tables);
+            drop(x_cuts);
+            drop(y_cuts);
             let (mut sol, cert, snap_opt) = solve_parallel_inner(
                 grid,
                 weight_mode,
@@ -1301,8 +1585,8 @@ fn solve_mapped_warm_typed<
             config,
             new_edge_weights,
             snap,
-            &tables,
-            &peel,
+            tables,
+            peel,
             new_defects,
             &x_cuts,
             &y_cuts,
@@ -1317,6 +1601,9 @@ fn solve_mapped_warm_typed<
             released_defects,
         )
     } else {
+        drop(partner);
+        drop(worklist);
+
         let (retained_pairs, dissolved_pairs, retained_defects) =
             count_peel_stats(snap, &peel);
         let released_defects = (new_defects.len() as u32) - retained_defects;
@@ -1331,6 +1618,9 @@ fn solve_mapped_warm_typed<
         }
 
         if kept_reg_count == 0 {
+            drop(old_to_new_reg);
+            drop(peel);
+            drop(tables);
             let (mut sol, cert, snap_opt) = solve_parallel_inner(
                 grid,
                 weight_mode,
@@ -1364,9 +1654,9 @@ fn solve_mapped_warm_typed<
             config,
             new_edge_weights,
             snap,
-            &tables,
-            &peel,
-            &old_to_new_reg,
+            tables,
+            peel,
+            old_to_new_reg,
             kept_reg_count,
             new_defects,
             released_defects,
@@ -1472,6 +1762,15 @@ fn count_peel_stats(snap: &WarmArenaSnapshot, peel: &[u8]) -> (u32, u32, u32) {
     (retained_pairs, dissolved_pairs, retained_defects)
 }
 
+struct CutEdgeCheck {
+    ua: u32,
+    oa: u32,
+    cap_a: i32,
+    ub: u32,
+    ob: u32,
+    cap_b: i32,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn enforce_warm_tile_cuts<const IS_TORUS: bool, const UNIT_WEIGHT: bool>(
     grid: &ImplicitGrid,
@@ -1486,7 +1785,7 @@ fn enforce_warm_tile_cuts<const IS_TORUS: bool, const UNIT_WEIGHT: bool>(
 ) {
     let new_w = grid.width();
     let new_h = grid.height();
-    let old_w_usize = snap.width as usize;
+    let old_w = snap.width;
     let tx = x_cuts.len() - 1;
     let ty = y_cuts.len() - 1;
     let full_rect = TileRect {
@@ -1496,103 +1795,170 @@ fn enforce_warm_tile_cuts<const IS_TORUS: bool, const UNIT_WEIGHT: bool>(
         y1: new_h,
     };
 
-    let mut cut_edges: Vec<(u32, u8, u32, u8)> = Vec::new();
+    let mut cut_edges: Vec<CutEdgeCheck> = Vec::new();
+    let mut push_cut_edge = |gxa: u32, gya: u32, dira: u8, gxb: u32, gyb: u32, dirb: u8| {
+        let (ua, oa) = if tables.identity_coords {
+            let u = gya * old_w + gxa;
+            let o = snap.owner[u as usize];
+            if o != NONE_U32 && peel[o as usize] == 0 {
+                (u, o)
+            } else {
+                (NONE_U32, NONE_U32)
+            }
+        } else {
+            let oxa = tables.new_x_to_old_x[gxa as usize];
+            let oya = tables.new_y_to_old_y[gya as usize];
+            if oxa != NONE_U32 && oya != NONE_U32 {
+                let u = oya * old_w + oxa;
+                let o = snap.owner[u as usize];
+                if o != NONE_U32 && peel[o as usize] == 0 {
+                    (u, o)
+                } else {
+                    (NONE_U32, NONE_U32)
+                }
+            } else {
+                (NONE_U32, NONE_U32)
+            }
+        };
+
+        let (ub, ob) = if tables.identity_coords {
+            let u = gyb * old_w + gxb;
+            let o = snap.owner[u as usize];
+            if o != NONE_U32 && peel[o as usize] == 0 {
+                (u, o)
+            } else {
+                (NONE_U32, NONE_U32)
+            }
+        } else {
+            let oxb = tables.new_x_to_old_x[gxb as usize];
+            let oyb = tables.new_y_to_old_y[gyb as usize];
+            if oxb != NONE_U32 && oyb != NONE_U32 {
+                let u = oyb * old_w + oxb;
+                let o = snap.owner[u as usize];
+                if o != NONE_U32 && peel[o as usize] == 0 {
+                    (u, o)
+                } else {
+                    (NONE_U32, NONE_U32)
+                }
+            } else {
+                (NONE_U32, NONE_U32)
+            }
+        };
+
+        if oa == NONE_U32 && ob == NONE_U32 {
+            return;
+        }
+
+        let cap_a = if oa != NONE_U32 {
+            seam_cap_2x::<IS_TORUS, UNIT_WEIGHT>(
+                grid,
+                full_rect,
+                gya * new_w + gxa,
+                dira,
+                new_edge_weights,
+            )
+        } else {
+            0
+        };
+        let cap_b = if ob != NONE_U32 {
+            seam_cap_2x::<IS_TORUS, UNIT_WEIGHT>(
+                grid,
+                full_rect,
+                gyb * new_w + gxb,
+                dirb,
+                new_edge_weights,
+            )
+        } else {
+            0
+        };
+
+        cut_edges.push(CutEdgeCheck {
+            ua,
+            oa,
+            cap_a,
+            ub,
+            ob,
+            cap_b,
+        });
+    };
+
     for &xc in &x_cuts[1..tx] {
         for gy in 0..new_h {
-            let va = gy * new_w + (xc - 1);
-            let vb = gy * new_w + xc;
-            cut_edges.push((va, DIR_RIGHT, vb, DIR_LEFT));
+            push_cut_edge(xc - 1, gy, DIR_RIGHT, xc, gy, DIR_LEFT);
         }
     }
     if IS_TORUS && tx > 1 {
         for gy in 0..new_h {
-            let va = gy * new_w + (new_w - 1);
-            let vb = gy * new_w;
-            cut_edges.push((va, DIR_RIGHT, vb, DIR_LEFT));
+            push_cut_edge(new_w - 1, gy, DIR_RIGHT, 0, gy, DIR_LEFT);
         }
     }
     for &yc in &y_cuts[1..ty] {
         for gx in 0..new_w {
-            let va = (yc - 1) * new_w + gx;
-            let vb = yc * new_w + gx;
-            cut_edges.push((va, DIR_DOWN, vb, DIR_UP));
+            push_cut_edge(gx, yc - 1, DIR_DOWN, gx, yc, DIR_UP);
         }
     }
     if IS_TORUS && ty > 1 {
         for gx in 0..new_w {
-            let va = (new_h - 1) * new_w + gx;
-            let vb = gx;
-            cut_edges.push((va, DIR_DOWN, vb, DIR_UP));
+            push_cut_edge(gx, new_h - 1, DIR_DOWN, gx, 0, DIR_UP);
         }
     }
 
     loop {
-        let (kept_top, kept_uf_offset) =
-            compress_kept_uf_forest(&snap.parent_blossom, &snap.state, peel, &snap.radius_offset);
-
         let mut added = false;
-        for &(va, dira, vb, dirb) in &cut_edges {
-            let gxa = (va % new_w) as usize;
-            let gya = (va / new_w) as usize;
-            let oxa = tables.new_x_to_old_x[gxa];
-            let oya = tables.new_y_to_old_y[gya];
-            let ua_opt = if oxa != NONE_U32 && oya != NONE_U32 {
-                Some((oya as usize) * old_w_usize + (oxa as usize))
+        for edge in &cut_edges {
+            let active_a = edge.oa != NONE_U32 && peel[edge.oa as usize] == 0;
+            let active_b = edge.ob != NONE_U32 && peel[edge.ob as usize] == 0;
+            if !active_a && !active_b {
+                continue;
+            }
+
+            let top_a = if active_a {
+                let (ta, rad_a) = find_kept_top_and_total_radius(
+                    &snap.parent_blossom,
+                    peel,
+                    &snap.radius_offset,
+                    edge.oa,
+                );
+                let ex_a = snap.frozen_excess[edge.ua as usize] + rad_a;
+                if ex_a > edge.cap_a {
+                    mark_peel(edge.oa, peel, worklist);
+                    added = true;
+                    NONE_U32
+                } else {
+                    ta
+                }
             } else {
-                None
+                NONE_U32
             };
 
-            let gxb = (vb % new_w) as usize;
-            let gyb = (vb / new_w) as usize;
-            let oxb = tables.new_x_to_old_x[gxb];
-            let oyb = tables.new_y_to_old_y[gyb];
-            let ub_opt = if oxb != NONE_U32 && oyb != NONE_U32 {
-                Some((oyb as usize) * old_w_usize + (oxb as usize))
+            let top_b = if active_b && peel[edge.ob as usize] == 0 {
+                let (tb, rad_b) = find_kept_top_and_total_radius(
+                    &snap.parent_blossom,
+                    peel,
+                    &snap.radius_offset,
+                    edge.ob,
+                );
+                let ex_b = snap.frozen_excess[edge.ub as usize] + rad_b;
+                if ex_b > edge.cap_b {
+                    mark_peel(edge.ob, peel, worklist);
+                    added = true;
+                    NONE_U32
+                } else {
+                    tb
+                }
             } else {
-                None
+                NONE_U32
             };
 
-            let own_a = ua_opt
-                .map(|u| snap.owner[u])
-                .filter(|&o| o != NONE_U32 && peel[o as usize] == 0);
-            let own_b = ub_opt
-                .map(|u| snap.owner[u])
-                .filter(|&o| o != NONE_U32 && peel[o as usize] == 0);
-
-            if let (Some(ua), Some(oa)) = (ua_opt, own_a) {
-                let ta = kept_top[oa as usize];
-                let ex_a = snap.frozen_excess[ua]
-                    + kept_uf_offset[oa as usize]
-                    + snap.radius_offset[ta as usize];
-                let cap_a =
-                    seam_cap_2x::<IS_TORUS, UNIT_WEIGHT>(grid, full_rect, va, dira, new_edge_weights);
-                if ex_a > cap_a {
-                    mark_peel(oa, peel, worklist);
-                    added = true;
-                }
-            }
-            if let (Some(ub), Some(ob)) = (ub_opt, own_b) {
-                let tb = kept_top[ob as usize];
-                let ex_b = snap.frozen_excess[ub]
-                    + kept_uf_offset[ob as usize]
-                    + snap.radius_offset[tb as usize];
-                let cap_b =
-                    seam_cap_2x::<IS_TORUS, UNIT_WEIGHT>(grid, full_rect, vb, dirb, new_edge_weights);
-                if ex_b > cap_b {
-                    mark_peel(ob, peel, worklist);
-                    added = true;
-                }
-            }
-            if let (Some(oa), Some(ob)) = (own_a, own_b) {
-                if peel[oa as usize] == 0 && peel[ob as usize] == 0 {
-                    let ta = kept_top[oa as usize];
-                    let tb = kept_top[ob as usize];
-                    if ta == tb || partner[ta as usize] == tb {
-                        mark_peel(oa, peel, worklist);
-                        mark_peel(ob, peel, worklist);
-                        added = true;
-                    }
-                }
+            if top_a != NONE_U32
+                && top_b != NONE_U32
+                && peel[edge.oa as usize] == 0
+                && peel[edge.ob as usize] == 0
+                && (top_a == top_b || partner[top_a as usize] == top_b)
+            {
+                mark_peel(edge.oa, peel, worklist);
+                mark_peel(edge.ob, peel, worklist);
+                added = true;
             }
         }
 
@@ -1603,14 +1969,20 @@ fn enforce_warm_tile_cuts<const IS_TORUS: bool, const UNIT_WEIGHT: bool>(
     }
 }
 
+enum WarmTileTree {
+    Leaf(Box<TileArena>),
+    SplitY(Box<WarmTileTree>, Box<WarmTileTree>),
+    SplitX(Box<WarmTileTree>, Box<WarmTileTree>),
+}
+
 #[allow(clippy::too_many_arguments)]
 fn solve_warm_tiled<const IS_TORUS: bool, const OPEN_BOUNDARY: bool, const UNIT_WEIGHT: bool>(
     grid: &ImplicitGrid,
     config: &SolverConfig,
     new_edge_weights: Option<&GridEdgeWeights>,
     snap: &WarmArenaSnapshot,
-    tables: &AxisTables,
-    peel: &[u8],
+    tables: AxisTables,
+    peel: Vec<u8>,
     new_defects: &[NodeId],
     x_cuts: &[u32],
     y_cuts: &[u32],
@@ -1618,28 +1990,41 @@ fn solve_warm_tiled<const IS_TORUS: bool, const OPEN_BOUNDARY: bool, const UNIT_
     ty: usize,
 ) -> Result<TileArena, WarpError> {
     let old_n_reg = snap.state.len();
-    let old_w = snap.width;
-    let new_w = grid.width();
     let num_tiles = tx * ty;
 
-    let (kept_top, _) =
-        compress_kept_uf_forest(&snap.parent_blossom, &snap.state, peel, &snap.radius_offset);
-
-    let mut tile_of_top = vec![NONE_U32; old_n_reg];
+    let mut tile_of_reg = vec![NONE_U32; old_n_reg];
     for (r, &is_peeled) in peel.iter().enumerate().take(old_n_reg) {
         if snap.state[r] == STATE_DEAD || is_peeled != 0 {
             continue;
         }
         let leaf = snap.leaf_node[r];
         if leaf != NONE_U32 {
-            let ox = (leaf % old_w) as usize;
-            let oy = (leaf / old_w) as usize;
-            let gx = tables.old_x_to_new_x[ox];
-            let gy = tables.old_y_to_new_y[oy];
+            let (oy, ox) = tables.old_w_div.divmod(leaf);
+            let (gx, gy) = if tables.identity_coords {
+                (ox, oy)
+            } else {
+                (
+                    tables.old_x_to_new_x[ox as usize],
+                    tables.old_y_to_new_y[oy as usize],
+                )
+            };
             let ix = find_cut_bucket(gx, x_cuts);
             let iy = find_cut_bucket(gy, y_cuts);
             let tid = (iy * tx + ix) as u32;
-            tile_of_top[kept_top[r] as usize] = tid;
+            let mut cur = r;
+            loop {
+                let existing = tile_of_reg[cur];
+                if existing != NONE_U32 {
+                    debug_assert_eq!(existing, tid);
+                    break;
+                }
+                tile_of_reg[cur] = tid;
+                let p = snap.parent_blossom[cur];
+                if p == NONE_U32 || peel[p as usize] != 0 {
+                    break;
+                }
+                cur = p as usize;
+            }
         }
     }
 
@@ -1649,8 +2034,8 @@ fn solve_warm_tiled<const IS_TORUS: bool, const OPEN_BOUNDARY: bool, const UNIT_
         if snap.state[r] == STATE_DEAD || is_peeled != 0 {
             continue;
         }
-        let top = kept_top[r] as usize;
-        let tid = tile_of_top[top] as usize;
+        let tid = tile_of_reg[r] as usize;
+        debug_assert!(tid < num_tiles);
         let local_id = tile_kept_regs[tid].len() as u32;
         tile_kept_regs[tid].push(r as u32);
         old_to_local_reg[r] = local_id;
@@ -1675,43 +2060,58 @@ fn solve_warm_tiled<const IS_TORUS: bool, const OPEN_BOUNDARY: bool, const UNIT_
                 let (u_leaf, v_leaf) = snap.blossom_edges_pool[so + i];
                 let lu = old_to_local_reg[u_leaf as usize];
                 let lv = old_to_local_reg[v_leaf as usize];
-                let tid = tile_of_top[kept_top[c1 as usize] as usize] as usize;
-                debug_assert_eq!(tid, tile_of_top[kept_top[c2 as usize] as usize] as usize);
+                let tid = tile_of_reg[c1 as usize] as usize;
+                debug_assert_eq!(tid, tile_of_reg[c2 as usize] as usize);
                 tile_peeled_blossoms[tid].push((lc1, lc2, lu, lv));
             }
             i += 2;
         }
     }
+    drop(tile_of_reg);
 
     let old_w_usize = snap.width as usize;
     let mut tile_released_defects: Vec<Vec<u32>> = (0..num_tiles).map(|_| Vec::new()).collect();
-    for &d_new in new_defects {
-        let gx = d_new.0 % new_w;
-        let gy = d_new.0 / new_w;
-        let ox = tables.new_x_to_old_x[gx as usize];
-        let oy = tables.new_y_to_old_y[gy as usize];
-        let kept = if ox != NONE_U32 && oy != NONE_U32 {
-            let dr = snap.defect_region[(oy as usize) * old_w_usize + (ox as usize)];
-            dr != NONE_U32 && old_to_local_reg[dr as usize] != NONE_U32
-        } else {
-            false
-        };
-        if !kept {
-            let ix = find_cut_bucket(gx, x_cuts);
-            let iy = find_cut_bucket(gy, y_cuts);
-            let tw = x_cuts[ix + 1] - x_cuts[ix];
-            let local_node = (gy - y_cuts[iy]) * tw + (gx - x_cuts[ix]);
-            tile_released_defects[iy * tx + ix].push(local_node);
+    if tables.identity_coords {
+        for &d_new in new_defects {
+            let dr = snap.defect_region[d_new.0 as usize];
+            let kept = dr != NONE_U32 && old_to_local_reg[dr as usize] != NONE_U32;
+            if !kept {
+                let (gy, gx) = grid.divmod_width(d_new.0);
+                let ix = find_cut_bucket(gx, x_cuts);
+                let iy = find_cut_bucket(gy, y_cuts);
+                let tw = x_cuts[ix + 1] - x_cuts[ix];
+                let local_node = (gy - y_cuts[iy]) * tw + (gx - x_cuts[ix]);
+                tile_released_defects[iy * tx + ix].push(local_node);
+            }
+        }
+    } else {
+        for &d_new in new_defects {
+            let (gy, gx) = grid.divmod_width(d_new.0);
+            let ox = tables.new_x_to_old_x[gx as usize];
+            let oy = tables.new_y_to_old_y[gy as usize];
+            let kept = if ox != NONE_U32 && oy != NONE_U32 {
+                let dr = snap.defect_region[(oy as usize) * old_w_usize + (ox as usize)];
+                dr != NONE_U32 && old_to_local_reg[dr as usize] != NONE_U32
+            } else {
+                false
+            };
+            if !kept {
+                let ix = find_cut_bucket(gx, x_cuts);
+                let iy = find_cut_bucket(gy, y_cuts);
+                let tw = x_cuts[ix + 1] - x_cuts[ix];
+                let local_node = (gy - y_cuts[iy]) * tw + (gx - x_cuts[ix]);
+                tile_released_defects[iy * tx + ix].push(local_node);
+            }
         }
     }
 
-    solve_warm_subtree::<IS_TORUS, OPEN_BOUNDARY, UNIT_WEIGHT>(
+    let leaf_tree = build_warm_leaf_tree::<IS_TORUS, OPEN_BOUNDARY, UNIT_WEIGHT>(
         grid,
         config,
         new_edge_weights,
         snap,
-        tables,
-        peel,
+        &tables,
+        &peel,
         &old_to_local_reg,
         &tile_kept_regs,
         &tile_peeled_blossoms,
@@ -1723,11 +2123,24 @@ fn solve_warm_tiled<const IS_TORUS: bool, const OPEN_BOUNDARY: bool, const UNIT_
         tx,
         0,
         ty,
-    )
+    )?;
+
+    drop(tile_released_defects);
+    drop(tile_peeled_blossoms);
+    drop(tile_kept_regs);
+    drop(old_to_local_reg);
+    drop(peel);
+    drop(tables);
+
+    merge_warm_tile_tree::<IS_TORUS, OPEN_BOUNDARY, UNIT_WEIGHT>(grid, new_edge_weights, leaf_tree)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn solve_warm_subtree<const IS_TORUS: bool, const OPEN_BOUNDARY: bool, const UNIT_WEIGHT: bool>(
+fn build_warm_leaf_tree<
+    const IS_TORUS: bool,
+    const OPEN_BOUNDARY: bool,
+    const UNIT_WEIGHT: bool,
+>(
     grid: &ImplicitGrid,
     config: &SolverConfig,
     new_edge_weights: Option<&GridEdgeWeights>,
@@ -1745,7 +2158,7 @@ fn solve_warm_subtree<const IS_TORUS: bool, const OPEN_BOUNDARY: bool, const UNI
     ix1: usize,
     iy0: usize,
     iy1: usize,
-) -> Result<TileArena, WarpError> {
+) -> Result<WarmTileTree, WarpError> {
     let nx = ix1 - ix0;
     let ny = iy1 - iy0;
 
@@ -1757,7 +2170,7 @@ fn solve_warm_subtree<const IS_TORUS: bool, const OPEN_BOUNDARY: bool, const UNI
             y1: y_cuts[iy1],
         };
         let tid = iy0 * tx_total + ix0;
-        return solve_warm_leaf_tile::<IS_TORUS, OPEN_BOUNDARY, UNIT_WEIGHT>(
+        let leaf = solve_warm_leaf_tile::<IS_TORUS, OPEN_BOUNDARY, UNIT_WEIGHT>(
             grid,
             config,
             new_edge_weights,
@@ -1769,18 +2182,19 @@ fn solve_warm_subtree<const IS_TORUS: bool, const OPEN_BOUNDARY: bool, const UNI
             &tile_promoted_pairs[tid],
             &tile_released_defects[tid],
             rect,
-        );
+        )?;
+        return Ok(WarmTileTree::Leaf(Box::new(leaf)));
     }
 
     let rect_w = x_cuts[ix1] - x_cuts[ix0];
     let rect_h = y_cuts[iy1] - y_cuts[iy0];
     let split_y = ny > 1 && (nx == 1 || rect_h >= rect_w);
 
-    let mut merged = if split_y {
+    if split_y {
         let im = iy0 + ny / 2;
         let (top_res, bot_res) = rayon::join(
             || {
-                solve_warm_subtree::<IS_TORUS, OPEN_BOUNDARY, UNIT_WEIGHT>(
+                build_warm_leaf_tree::<IS_TORUS, OPEN_BOUNDARY, UNIT_WEIGHT>(
                     grid,
                     config,
                     new_edge_weights,
@@ -1801,7 +2215,7 @@ fn solve_warm_subtree<const IS_TORUS: bool, const OPEN_BOUNDARY: bool, const UNI
                 )
             },
             || {
-                solve_warm_subtree::<IS_TORUS, OPEN_BOUNDARY, UNIT_WEIGHT>(
+                build_warm_leaf_tree::<IS_TORUS, OPEN_BOUNDARY, UNIT_WEIGHT>(
                     grid,
                     config,
                     new_edge_weights,
@@ -1822,12 +2236,12 @@ fn solve_warm_subtree<const IS_TORUS: bool, const OPEN_BOUNDARY: bool, const UNI
                 )
             },
         );
-        merge_tiles_y(top_res?, bot_res?)
+        Ok(WarmTileTree::SplitY(Box::new(top_res?), Box::new(bot_res?)))
     } else {
         let im = ix0 + nx / 2;
         let (left_res, right_res) = rayon::join(
             || {
-                solve_warm_subtree::<IS_TORUS, OPEN_BOUNDARY, UNIT_WEIGHT>(
+                build_warm_leaf_tree::<IS_TORUS, OPEN_BOUNDARY, UNIT_WEIGHT>(
                     grid,
                     config,
                     new_edge_weights,
@@ -1848,7 +2262,7 @@ fn solve_warm_subtree<const IS_TORUS: bool, const OPEN_BOUNDARY: bool, const UNI
                 )
             },
             || {
-                solve_warm_subtree::<IS_TORUS, OPEN_BOUNDARY, UNIT_WEIGHT>(
+                build_warm_leaf_tree::<IS_TORUS, OPEN_BOUNDARY, UNIT_WEIGHT>(
                     grid,
                     config,
                     new_edge_weights,
@@ -1869,16 +2283,75 @@ fn solve_warm_subtree<const IS_TORUS: bool, const OPEN_BOUNDARY: bool, const UNI
                 )
             },
         );
-        merge_tiles_x(left_res?, right_res?)
-    };
+        Ok(WarmTileTree::SplitX(
+            Box::new(left_res?),
+            Box::new(right_res?),
+        ))
+    }
+}
 
-    resume_merged_arena::<IS_TORUS, OPEN_BOUNDARY, UNIT_WEIGHT>(
-        grid,
-        new_edge_weights,
-        &mut merged,
-    )?;
-
-    Ok(merged)
+fn merge_warm_tile_tree<
+    const IS_TORUS: bool,
+    const OPEN_BOUNDARY: bool,
+    const UNIT_WEIGHT: bool,
+>(
+    grid: &ImplicitGrid,
+    new_edge_weights: Option<&GridEdgeWeights>,
+    tree: WarmTileTree,
+) -> Result<TileArena, WarpError> {
+    match tree {
+        WarmTileTree::Leaf(arena) => Ok(*arena),
+        WarmTileTree::SplitY(top, bot) => {
+            let (top_res, bot_res) = rayon::join(
+                || {
+                    merge_warm_tile_tree::<IS_TORUS, OPEN_BOUNDARY, UNIT_WEIGHT>(
+                        grid,
+                        new_edge_weights,
+                        *top,
+                    )
+                },
+                || {
+                    merge_warm_tile_tree::<IS_TORUS, OPEN_BOUNDARY, UNIT_WEIGHT>(
+                        grid,
+                        new_edge_weights,
+                        *bot,
+                    )
+                },
+            );
+            let mut merged = merge_tiles_y(top_res?, bot_res?);
+            resume_merged_arena::<IS_TORUS, OPEN_BOUNDARY, UNIT_WEIGHT>(
+                grid,
+                new_edge_weights,
+                &mut merged,
+            )?;
+            Ok(merged)
+        }
+        WarmTileTree::SplitX(left, right) => {
+            let (left_res, right_res) = rayon::join(
+                || {
+                    merge_warm_tile_tree::<IS_TORUS, OPEN_BOUNDARY, UNIT_WEIGHT>(
+                        grid,
+                        new_edge_weights,
+                        *left,
+                    )
+                },
+                || {
+                    merge_warm_tile_tree::<IS_TORUS, OPEN_BOUNDARY, UNIT_WEIGHT>(
+                        grid,
+                        new_edge_weights,
+                        *right,
+                    )
+                },
+            );
+            let mut merged = merge_tiles_x(left_res?, right_res?);
+            resume_merged_arena::<IS_TORUS, OPEN_BOUNDARY, UNIT_WEIGHT>(
+                grid,
+                new_edge_weights,
+                &mut merged,
+            )?;
+            Ok(merged)
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1897,6 +2370,8 @@ fn solve_warm_leaf_tile<const IS_TORUS: bool, const OPEN_BOUNDARY: bool, const U
 ) -> Result<TileArena, WarpError> {
     let old_w = snap.width;
     let old_w_usize = old_w as usize;
+    let old_w_div = tables.old_w_div;
+    let identity_coords = tables.identity_coords;
     let tw = rect.x1 - rect.x0;
     let th = rect.y1 - rect.y0;
     let tw_usize = tw as usize;
@@ -1924,13 +2399,17 @@ fn solve_warm_leaf_tile<const IS_TORUS: bool, const OPEN_BOUNDARY: bool, const U
         let old_leaf = snap.leaf_node[old_r];
         if old_leaf != NONE_U32 {
             kept_leaf_count += 1;
-            arena.leaf_node[local_i] = map_old_node_to_tile_local(
-                old_leaf,
-                old_w,
-                rect,
-                &tables.old_x_to_new_x,
-                &tables.old_y_to_new_y,
-            );
+            arena.leaf_node[local_i] = if identity_coords {
+                map_old_node_to_tile_local_identity(old_leaf, old_w_div, rect)
+            } else {
+                map_old_node_to_tile_local(
+                    old_leaf,
+                    old_w_div,
+                    rect,
+                    &tables.old_x_to_new_x,
+                    &tables.old_y_to_new_y,
+                )
+            };
         }
         let old_p = snap.parent_blossom[old_r];
         arena.parent_blossom[local_i] = if old_p == NONE_U32 || peel[old_p as usize] != 0 {
@@ -1941,13 +2420,17 @@ fn solve_warm_leaf_tile<const IS_TORUS: bool, const OPEN_BOUNDARY: bool, const U
         arena.radius_offset[local_i] = snap.radius_offset[old_r];
         let old_head = snap.owned_head[old_r];
         if old_head != NONE_U32 {
-            arena.owned_head[local_i] = map_old_node_to_tile_local(
-                old_head,
-                old_w,
-                rect,
-                &tables.old_x_to_new_x,
-                &tables.old_y_to_new_y,
-            );
+            arena.owned_head[local_i] = if identity_coords {
+                map_old_node_to_tile_local_identity(old_head, old_w_div, rect)
+            } else {
+                map_old_node_to_tile_local(
+                    old_head,
+                    old_w_div,
+                    rect,
+                    &tables.old_x_to_new_x,
+                    &tables.old_y_to_new_y,
+                )
+            };
         }
         if old_p == NONE_U32 {
             arena.match_region[local_i] =
@@ -1988,54 +2471,91 @@ fn solve_warm_leaf_tile<const IS_TORUS: bool, const OPEN_BOUNDARY: bool, const U
         arena.match_peer_leaf[i2] = lu;
     }
 
-    let (uf_p, uf_o) = compress_uf_forest(
+    compress_uf_forest_into(
         &arena.parent_blossom[..kr],
         &arena.state[..kr],
         &arena.radius_offset[..kr],
+        &mut arena.uf_parent[..kr],
+        &mut arena.uf_offset[..kr],
     );
-    arena.uf_parent[..kr].copy_from_slice(&uf_p);
-    arena.uf_offset[..kr].copy_from_slice(&uf_o);
 
-    for ly in 0..th_usize {
-        let gy = (rect.y0 as usize) + ly;
-        let oy = tables.new_y_to_old_y[gy];
-        if oy == NONE_U32 || tables.old_y_seam_dirty[oy as usize] {
-            continue;
+    if identity_coords {
+        let x0_usize = rect.x0 as usize;
+        let y0_usize = rect.y0 as usize;
+        for ly in 0..th_usize {
+            let gy = y0_usize + ly;
+            if tables.old_y_seam_dirty[gy] {
+                continue;
+            }
+            let old_row = gy * old_w_usize + x0_usize;
+            let local_row = ly * tw_usize;
+            for lx in 0..tw_usize {
+                let u_old = old_row + lx;
+                let old_own = snap.owner[u_old];
+                if old_own == NONE_U32 {
+                    continue;
+                }
+                let local_own = old_to_local_reg[old_own as usize];
+                if local_own == NONE_U32 {
+                    continue;
+                }
+                let v_local = local_row + lx;
+                arena.owner[v_local] = local_own;
+                arena.source_leaf[v_local] = old_to_local_reg[snap.source_leaf[u_old] as usize];
+                arena.frozen_excess[v_local] = snap.frozen_excess[u_old];
+                let old_vn = snap.vert_next[u_old];
+                if old_vn != NONE_U32 {
+                    arena.vert_next[v_local] =
+                        map_old_node_to_tile_local_identity(old_vn, old_w_div, rect);
+                }
+                let old_dr = snap.defect_region[u_old];
+                if old_dr != NONE_U32 {
+                    arena.defect_region[v_local] = old_to_local_reg[old_dr as usize];
+                }
+            }
         }
-        let old_row = (oy as usize) * old_w_usize;
-        let local_row = ly * tw_usize;
-        for lx in 0..tw_usize {
-            let gx = (rect.x0 as usize) + lx;
-            let ox = tables.new_x_to_old_x[gx];
-            if ox == NONE_U32 {
+    } else {
+        for ly in 0..th_usize {
+            let gy = (rect.y0 as usize) + ly;
+            let oy = tables.new_y_to_old_y[gy];
+            if oy == NONE_U32 || tables.old_y_seam_dirty[oy as usize] {
                 continue;
             }
-            let u_old = old_row + (ox as usize);
-            let old_own = snap.owner[u_old];
-            if old_own == NONE_U32 {
-                continue;
-            }
-            let local_own = old_to_local_reg[old_own as usize];
-            if local_own == NONE_U32 {
-                continue;
-            }
-            let v_local = local_row + lx;
-            arena.owner[v_local] = local_own;
-            arena.source_leaf[v_local] = old_to_local_reg[snap.source_leaf[u_old] as usize];
-            arena.frozen_excess[v_local] = snap.frozen_excess[u_old];
-            let old_vn = snap.vert_next[u_old];
-            if old_vn != NONE_U32 {
-                arena.vert_next[v_local] = map_old_node_to_tile_local(
-                    old_vn,
-                    old_w,
-                    rect,
-                    &tables.old_x_to_new_x,
-                    &tables.old_y_to_new_y,
-                );
-            }
-            let old_dr = snap.defect_region[u_old];
-            if old_dr != NONE_U32 {
-                arena.defect_region[v_local] = old_to_local_reg[old_dr as usize];
+            let old_row = (oy as usize) * old_w_usize;
+            let local_row = ly * tw_usize;
+            for lx in 0..tw_usize {
+                let gx = (rect.x0 as usize) + lx;
+                let ox = tables.new_x_to_old_x[gx];
+                if ox == NONE_U32 {
+                    continue;
+                }
+                let u_old = old_row + (ox as usize);
+                let old_own = snap.owner[u_old];
+                if old_own == NONE_U32 {
+                    continue;
+                }
+                let local_own = old_to_local_reg[old_own as usize];
+                if local_own == NONE_U32 {
+                    continue;
+                }
+                let v_local = local_row + lx;
+                arena.owner[v_local] = local_own;
+                arena.source_leaf[v_local] = old_to_local_reg[snap.source_leaf[u_old] as usize];
+                arena.frozen_excess[v_local] = snap.frozen_excess[u_old];
+                let old_vn = snap.vert_next[u_old];
+                if old_vn != NONE_U32 {
+                    arena.vert_next[v_local] = map_old_node_to_tile_local(
+                        old_vn,
+                        old_w_div,
+                        rect,
+                        &tables.old_x_to_new_x,
+                        &tables.old_y_to_new_y,
+                    );
+                }
+                let old_dr = snap.defect_region[u_old];
+                if old_dr != NONE_U32 {
+                    arena.defect_region[v_local] = old_to_local_reg[old_dr as usize];
+                }
             }
         }
     }
@@ -2128,15 +2648,17 @@ fn solve_warm_single_tile<
     config: &SolverConfig,
     new_edge_weights: Option<&GridEdgeWeights>,
     snap: &WarmArenaSnapshot,
-    tables: &AxisTables,
-    peel: &[u8],
-    old_to_new_reg: &[u32],
+    tables: AxisTables,
+    peel: Vec<u8>,
+    old_to_new_reg: Vec<u32>,
     kept_reg_count: u32,
     new_defects: &[NodeId],
     released_defects: u32,
 ) -> Result<TileArena, WarpError> {
     let old_w = snap.width;
     let old_w_usize = old_w as usize;
+    let old_w_div = tables.old_w_div;
+    let identity_coords = tables.identity_coords;
     let old_n_reg = snap.state.len();
     let new_w = grid.width();
     let new_h = grid.height();
@@ -2176,10 +2698,12 @@ fn solve_warm_single_tile<
         let old_leaf = snap.leaf_node[old_r];
         arena.leaf_node[nri] = if old_leaf == NONE_U32 {
             NONE_U32
+        } else if identity_coords {
+            old_leaf
         } else {
             map_old_node_to_new(
                 old_leaf,
-                old_w,
+                old_w_div,
                 new_w,
                 &tables.old_x_to_new_x,
                 &tables.old_y_to_new_y,
@@ -2196,20 +2720,22 @@ fn solve_warm_single_tile<
         let old_head = snap.owned_head[old_r];
         arena.owned_head[nri] = if old_head == NONE_U32 {
             NONE_U32
+        } else if identity_coords {
+            old_head
         } else {
             map_old_node_to_new(
                 old_head,
-                old_w,
+                old_w_div,
                 new_w,
                 &tables.old_x_to_new_x,
                 &tables.old_y_to_new_y,
             )
         };
         if old_p == NONE_U32 {
-            arena.match_region[nri] = remap_match_opt(snap.match_region[old_r], old_to_new_reg);
-            arena.match_my_leaf[nri] = remap_opt_reg(snap.match_my_leaf[old_r], old_to_new_reg);
+            arena.match_region[nri] = remap_match_opt(snap.match_region[old_r], &old_to_new_reg);
+            arena.match_my_leaf[nri] = remap_opt_reg(snap.match_my_leaf[old_r], &old_to_new_reg);
             arena.match_peer_leaf[nri] =
-                remap_opt_reg(snap.match_peer_leaf[old_r], old_to_new_reg);
+                remap_opt_reg(snap.match_peer_leaf[old_r], &old_to_new_reg);
         }
         if old_leaf == NONE_U32 {
             let (s_old, l_old) = snap.blossom_span[old_r];
@@ -2261,17 +2787,84 @@ fn solve_warm_single_tile<
             i += 2;
         }
     }
+    drop(peel);
 
-    let (new_uf_parent, new_uf_offset) = compress_uf_forest(
+    compress_uf_forest_into(
         &arena.parent_blossom[..kr],
         &arena.state[..kr],
         &arena.radius_offset[..kr],
+        &mut arena.uf_parent[..kr],
+        &mut arena.uf_offset[..kr],
     );
-    arena.uf_parent[..kr].copy_from_slice(&new_uf_parent);
-    arena.uf_offset[..kr].copy_from_slice(&new_uf_offset);
 
     let use_par_copy = n_new_usize >= 65_536 && config.parallel_threads > 1;
-    if use_par_copy {
+    let reg_map = old_to_new_reg.as_slice();
+    if identity_coords {
+        let old_y_seam_dirty = &tables.old_y_seam_dirty;
+        if use_par_copy {
+            arena
+                .owner
+                .par_chunks_mut(new_w_usize)
+                .zip(arena.source_leaf.par_chunks_mut(new_w_usize))
+                .zip(arena.vert_next.par_chunks_mut(new_w_usize))
+                .zip(arena.frozen_excess.par_chunks_mut(new_w_usize))
+                .zip(arena.defect_region.par_chunks_mut(new_w_usize))
+                .enumerate()
+                .for_each(
+                    |(gy, ((((own_row, src_row), next_row), ex_row), def_row))| {
+                        if old_y_seam_dirty[gy] {
+                            return;
+                        }
+                        let row_base = gy * new_w_usize;
+                        for gx in 0..new_w_usize {
+                            let u = row_base + gx;
+                            let old_own = snap.owner[u];
+                            if old_own == NONE_U32 {
+                                continue;
+                            }
+                            let new_own = reg_map[old_own as usize];
+                            if new_own == NONE_U32 {
+                                continue;
+                            }
+                            own_row[gx] = new_own;
+                            src_row[gx] = reg_map[snap.source_leaf[u] as usize];
+                            ex_row[gx] = snap.frozen_excess[u];
+                            next_row[gx] = snap.vert_next[u];
+                            let old_dr = snap.defect_region[u];
+                            if old_dr != NONE_U32 {
+                                def_row[gx] = reg_map[old_dr as usize];
+                            }
+                        }
+                    },
+                );
+        } else {
+            for (gy, &is_dirty_y) in old_y_seam_dirty.iter().enumerate().take(new_h_usize) {
+                if is_dirty_y {
+                    continue;
+                }
+                let row_base = gy * new_w_usize;
+                for gx in 0..new_w_usize {
+                    let u = row_base + gx;
+                    let old_own = snap.owner[u];
+                    if old_own == NONE_U32 {
+                        continue;
+                    }
+                    let new_own = reg_map[old_own as usize];
+                    if new_own == NONE_U32 {
+                        continue;
+                    }
+                    arena.owner[u] = new_own;
+                    arena.source_leaf[u] = reg_map[snap.source_leaf[u] as usize];
+                    arena.frozen_excess[u] = snap.frozen_excess[u];
+                    arena.vert_next[u] = snap.vert_next[u];
+                    let old_dr = snap.defect_region[u];
+                    if old_dr != NONE_U32 {
+                        arena.defect_region[u] = reg_map[old_dr as usize];
+                    }
+                }
+            }
+        }
+    } else if use_par_copy {
         let old_x_to_new_x = &tables.old_x_to_new_x;
         let old_y_to_new_y = &tables.old_y_to_new_y;
         let new_x_to_old_x = &tables.new_x_to_old_x;
@@ -2303,18 +2896,18 @@ fn solve_warm_single_tile<
                         if old_own == NONE_U32 {
                             continue;
                         }
-                        let new_own = old_to_new_reg[old_own as usize];
+                        let new_own = reg_map[old_own as usize];
                         if new_own == NONE_U32 {
                             continue;
                         }
                         own_row[gx] = new_own;
-                        src_row[gx] = old_to_new_reg[snap.source_leaf[u_old] as usize];
+                        src_row[gx] = reg_map[snap.source_leaf[u_old] as usize];
                         ex_row[gx] = snap.frozen_excess[u_old];
                         let old_vn = snap.vert_next[u_old];
                         if old_vn != NONE_U32 {
                             next_row[gx] = map_old_node_to_new(
                                 old_vn,
-                                old_w,
+                                old_w_div,
                                 new_w,
                                 old_x_to_new_x,
                                 old_y_to_new_y,
@@ -2322,7 +2915,7 @@ fn solve_warm_single_tile<
                         }
                         let old_dr = snap.defect_region[u_old];
                         if old_dr != NONE_U32 {
-                            def_row[gx] = old_to_new_reg[old_dr as usize];
+                            def_row[gx] = reg_map[old_dr as usize];
                         }
                     }
                 },
@@ -2345,19 +2938,19 @@ fn solve_warm_single_tile<
                 if old_own == NONE_U32 {
                     continue;
                 }
-                let new_own = old_to_new_reg[old_own as usize];
+                let new_own = reg_map[old_own as usize];
                 if new_own == NONE_U32 {
                     continue;
                 }
                 let v_new = new_row + gx;
                 arena.owner[v_new] = new_own;
-                arena.source_leaf[v_new] = old_to_new_reg[snap.source_leaf[u_old] as usize];
+                arena.source_leaf[v_new] = reg_map[snap.source_leaf[u_old] as usize];
                 arena.frozen_excess[v_new] = snap.frozen_excess[u_old];
                 let old_vn = snap.vert_next[u_old];
                 if old_vn != NONE_U32 {
                     arena.vert_next[v_new] = map_old_node_to_new(
                         old_vn,
-                        old_w,
+                        old_w_div,
                         new_w,
                         &tables.old_x_to_new_x,
                         &tables.old_y_to_new_y,
@@ -2365,11 +2958,13 @@ fn solve_warm_single_tile<
                 }
                 let old_dr = snap.defect_region[u_old];
                 if old_dr != NONE_U32 {
-                    arena.defect_region[v_new] = old_to_new_reg[old_dr as usize];
+                    arena.defect_region[v_new] = reg_map[old_dr as usize];
                 }
             }
         }
     }
+    drop(old_to_new_reg);
+    drop(tables);
 
     let released_start = arena.state.len() as u32;
     for &d_new in new_defects {
@@ -2460,13 +3055,13 @@ fn prematch_released_dist1_tile_local(
     let n_rel = (released_end - released_start) as usize;
     let tw = arena.rect.x1 - arena.rect.x0;
     let th = arena.rect.y1 - arena.rect.y0;
+    let tw_div = arena.tw_div;
     let mut eligible = vec![true; n_rel];
 
     for (idx, is_elig) in eligible.iter_mut().enumerate().take(n_rel) {
         let r = released_start + (idx as u32);
         let u = arena.leaf_node[r as usize];
-        let lx = u % tw;
-        let ly = u / tw;
+        let (ly, lx) = tw_div.divmod(u);
         let nbrs = [
             if lx > 0 { Some(u - 1) } else { None },
             if lx + 1 < tw { Some(u + 1) } else { None },
@@ -2496,8 +3091,7 @@ fn prematch_released_dist1_tile_local(
             continue;
         }
         let u = arena.leaf_node[r as usize];
-        let lx = u % tw;
-        let ly = u / tw;
+        let (ly, lx) = tw_div.divmod(u);
         let nbrs = [
             if lx > 0 { Some(u - 1) } else { None },
             if lx + 1 < tw { Some(u + 1) } else { None },
@@ -2533,8 +3127,7 @@ fn prematch_released_dist1_tile_local(
             continue;
         }
         let u = arena.leaf_node[r as usize];
-        let lx = u % tw;
-        let ly = u / tw;
+        let (ly, lx) = tw_div.divmod(u);
         let nbrs = [
             if lx > 0 { Some(u - 1) } else { None },
             if lx + 1 < tw { Some(u + 1) } else { None },
@@ -2665,4 +3258,352 @@ fn count_total_pairs_in_snapshot(snap: &WarmArenaSnapshot) -> u32 {
         }
     }
     total
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::BoundaryMode;
+    use crate::WarpBlossomSolver;
+
+    #[test]
+    fn warm_state_once_lock_lazy_init_and_clone() {
+        let topo = Topology::TorusGrid2D {
+            width: 32,
+            height: 32,
+        };
+        let defects = vec![
+            NodeId(5 * 32 + 5),
+            NodeId(5 * 32 + 8),
+            NodeId(8 * 32 + 6),
+            NodeId(10 * 32 + 12),
+            NodeId(11 * 32 + 12),
+            NodeId(11 * 32 + 15),
+            NodeId(14 * 32 + 13),
+            NodeId(20 * 32 + 20),
+        ];
+        let cfg = SolverConfig {
+            parallel_threads: 1,
+            enable_dist1_prematch: false,
+            verify_certificate_debug: true,
+            ..SolverConfig::default()
+        };
+        let mut solver = WarpBlossomSolver::new(topo, WeightMode::UnitWeight, cfg).expect("solver");
+        let (sol, warm) = solver
+            .solve_with_warm_state(&defects, None)
+            .expect("warm solve");
+
+        assert!(warm.node_duals_2x.get().is_none());
+        assert!(warm.mate_node.get().is_none());
+        assert!(warm.blossom_duals.get().is_none());
+        assert!(warm.defect_flags.get().is_none());
+
+        let duals = warm.node_duals_2x();
+        assert!(warm.node_duals_2x.get().is_some());
+        assert!(warm.mate_node.get().is_none());
+        assert!(warm.blossom_duals.get().is_none());
+        assert!(warm.defect_flags.get().is_none());
+        assert_eq!(duals.len(), 32 * 32);
+
+        let mates = warm.mate_node();
+        assert!(warm.mate_node.get().is_some());
+        assert!(warm.blossom_duals.get().is_none());
+        assert!(warm.defect_flags.get().is_none());
+        for p in &sol.pairs {
+            let v = p.v.expect("torus pair");
+            assert_eq!(mates[p.u.index()], v);
+            assert_eq!(mates[v.index()], p.u);
+        }
+
+        let blossoms = warm.blossom_duals();
+        assert!(warm.blossom_duals.get().is_some());
+        assert!(warm.defect_flags.get().is_none());
+
+        let flags = warm.defect_flags();
+        assert!(warm.defect_flags.get().is_some());
+        for &d in &defects {
+            assert_ne!(flags[d.index() >> 6] & (1u64 << (d.index() & 63)), 0);
+        }
+
+        let cloned = warm.clone();
+        assert!(cloned.node_duals_2x.get().is_none());
+        assert!(cloned.mate_node.get().is_none());
+        assert!(cloned.blossom_duals.get().is_none());
+        assert!(cloned.defect_flags.get().is_none());
+
+        assert_eq!(cloned.node_duals_2x(), duals);
+        assert_eq!(cloned.mate_node(), mates);
+        assert_eq!(cloned.blossom_duals(), blossoms);
+        assert_eq!(cloned.defect_flags(), flags);
+
+        let mut next_defects = defects.clone();
+        next_defects.push(NodeId(22 * 32 + 22));
+        next_defects.push(NodeId(22 * 32 + 24));
+        let (_sol2, warm2) = solver
+            .re_solve_incremental(&warm, &next_defects, None)
+            .expect("incremental");
+        assert!(warm2.node_duals_2x.get().is_none());
+        assert!(warm2.mate_node.get().is_none());
+        assert!(warm2.blossom_duals.get().is_none());
+        assert!(warm2.defect_flags.get().is_none());
+    }
+
+    #[test]
+    fn find_kept_top_and_total_radius_matches_reference() {
+        let parent_blossom = [5, 5, 5, 6, 6, 7, 7, 8, NONE_U32, NONE_U32, NONE_U32];
+        let state = [
+            STATE_FROZEN,
+            STATE_FROZEN,
+            STATE_FROZEN,
+            STATE_FROZEN,
+            STATE_FROZEN,
+            STATE_FROZEN,
+            STATE_FROZEN,
+            STATE_FROZEN,
+            STATE_FROZEN,
+            STATE_DEAD,
+            STATE_FROZEN,
+        ];
+        let radius_offset = [4, -2, 6, 8, 2, 10, 12, 14, 16, 99, 20];
+
+        let peel_cases: [[u8; 11]; 5] = [
+            [0; 11],
+            [0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0],
+            [0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0],
+            [0, 0, 0, 0, 0, 1, 0, 1, 1, 0, 0],
+            [0, 0, 0, 0, 0, 1, 1, 1, 1, 0, 0],
+        ];
+
+        for peel in &peel_cases {
+            for r in 0..state.len() {
+                if state[r] == STATE_DEAD || peel[r] != 0 {
+                    continue;
+                }
+                let (top, total_r) =
+                    find_kept_top_and_total_radius(&parent_blossom, peel, &radius_offset, r as u32);
+                let mut ref_cur = r as u32;
+                let mut ref_sum = radius_offset[r];
+                while parent_blossom[ref_cur as usize] != NONE_U32
+                    && peel[parent_blossom[ref_cur as usize] as usize] == 0
+                {
+                    ref_cur = parent_blossom[ref_cur as usize];
+                    ref_sum += radius_offset[ref_cur as usize];
+                }
+                assert_eq!(top, ref_cur);
+                assert_eq!(total_r, ref_sum);
+            }
+        }
+    }
+
+    #[test]
+    fn compress_uf_forest_into_and_compute_uf_offsets_exact() {
+        let parent_blossom = [4, 4, 5, 5, 6, 6, 7, NONE_U32, NONE_U32, 7];
+        let state = [
+            STATE_FROZEN,
+            STATE_FROZEN,
+            STATE_FROZEN,
+            STATE_FROZEN,
+            STATE_FROZEN,
+            STATE_FROZEN,
+            STATE_FROZEN,
+            STATE_FROZEN,
+            STATE_DEAD,
+            STATE_FROZEN,
+        ];
+        let radius_offset = [3, -1, 5, 7, 11, 13, 17, 19, 100, 23];
+
+        let mut uf_p = vec![NONE_U32; state.len()];
+        let mut uf_o = vec![0i32; state.len()];
+        compress_uf_forest_into(&parent_blossom, &state, &radius_offset, &mut uf_p, &mut uf_o);
+        let offsets_only = compute_uf_offsets(&parent_blossom, &state, &radius_offset);
+
+        assert_eq!(uf_o, offsets_only);
+        assert_eq!(uf_p[8], NONE_U32);
+        assert_eq!(uf_o[8], 0);
+
+        for r in 0..state.len() {
+            if state[r] == STATE_DEAD {
+                continue;
+            }
+            let mut cur = r;
+            let mut acc = 0i32;
+            while parent_blossom[cur] != NONE_U32 {
+                acc += radius_offset[cur];
+                cur = parent_blossom[cur] as usize;
+            }
+            let expected_parent = if cur == r { NONE_U32 } else { cur as u32 };
+            assert_eq!(uf_p[r], expected_parent);
+            assert_eq!(uf_o[r], acc);
+        }
+    }
+
+    #[test]
+    fn axis_tables_identity_coords_and_seam_dirty() {
+        let torus = Topology::TorusGrid2D {
+            width: 32,
+            height: 24,
+        };
+        let p0 = WindowPlacement::from_origin(32, 24, 0, 0);
+        let t_same = build_axis_tables(torus, torus, p0, p0, None);
+        assert!(t_same.identity_coords);
+        assert!(t_same.no_seam_dirty);
+
+        let p_wrapped = WindowPlacement {
+            torus_width: 32,
+            torus_height: 24,
+            origin_x: 32,
+            origin_y: 24,
+        };
+        let t_wrapped = build_axis_tables(torus, torus, p_wrapped, p0, None);
+        assert!(t_wrapped.identity_coords);
+        assert!(t_wrapped.no_seam_dirty);
+
+        let shift = SeamShift {
+            axis: SeamAxis::VerticalX,
+            old_seam_index: 10,
+            new_seam_index: 14,
+            dirty_margin: 2,
+            dirty_nodes: Vec::new(),
+        };
+        let t_shift = build_axis_tables(torus, torus, p0, p0, Some(&shift));
+        assert!(t_shift.identity_coords);
+        assert!(!t_shift.no_seam_dirty);
+
+        let planar_free = Topology::PlanarGrid2D {
+            width: 32,
+            height: 24,
+            boundary_mode: BoundaryMode::Free,
+        };
+        let planar_open = Topology::PlanarGrid2D {
+            width: 32,
+            height: 24,
+            boundary_mode: BoundaryMode::OpenBoundaryVirtualNodes,
+        };
+        let t_t2p = build_axis_tables(torus, planar_free, p0, p0, None);
+        assert!(t_t2p.identity_coords);
+        assert!(!t_t2p.no_seam_dirty);
+
+        let t_f2o = build_axis_tables(planar_free, planar_open, p0, p0, None);
+        assert!(t_f2o.identity_coords);
+        assert!(!t_f2o.no_seam_dirty);
+
+        let p_shifted = WindowPlacement::from_origin(32, 24, 5, 3);
+        let t_shifted = build_axis_tables(torus, torus, p0, p_shifted, None);
+        assert!(!t_shifted.identity_coords);
+
+        let cropped = Topology::PlanarGrid2D {
+            width: 24,
+            height: 20,
+            boundary_mode: BoundaryMode::Free,
+        };
+        let t_cropped = build_axis_tables(torus, cropped, p0, p0, None);
+        assert!(!t_cropped.identity_coords);
+    }
+
+    #[test]
+    fn enforce_warm_tile_cuts_cascading_nested_blossom_matches_reference() {
+        let w = 16u32;
+        let h = 8u32;
+        let n = (w * h) as usize;
+        let topo = Topology::PlanarGrid2D {
+            width: w,
+            height: h,
+            boundary_mode: BoundaryMode::Free,
+        };
+        let grid = ImplicitGrid::new(topo).expect("grid");
+        let p0 = WindowPlacement::from_origin(w, h, 0, 0);
+        let tables = build_axis_tables(topo, topo, p0, p0, None);
+
+        let mut owner = vec![NONE_U32; n];
+        let mut frozen_excess = vec![0i32; n];
+        owner[(2 * w + 7) as usize] = 8;
+        owner[(2 * w + 8) as usize] = 8;
+        owner[(4 * w + 7) as usize] = 5;
+        owner[(4 * w + 8) as usize] = 6;
+        owner[(6 * w + 2) as usize] = 4;
+        frozen_excess[(4 * w + 7) as usize] = 0;
+        frozen_excess[(4 * w + 8) as usize] = 0;
+
+        let snap = WarmArenaSnapshot {
+            width: w,
+            height: h,
+            num_defects: 5,
+            owner,
+            source_leaf: vec![NONE_U32; n],
+            vert_next: vec![NONE_U32; n],
+            frozen_excess,
+            defect_region: vec![NONE_U32; n],
+            leaf_node: vec![
+                2 * w + 6,
+                4 * w + 6,
+                4 * w + 9,
+                6 * w + 1,
+                6 * w + 2,
+                NONE_U32,
+                NONE_U32,
+                NONE_U32,
+                NONE_U32,
+            ],
+            parent_blossom: vec![8, 5, 6, 7, 7, 8, 8, 8, NONE_U32],
+            state: vec![STATE_FROZEN; 9],
+            radius_offset: vec![1, 1, 1, 1, 1, 1, 1, 1, 2],
+            owned_head: vec![NONE_U32; 9],
+            match_region: vec![NONE_U32; 9],
+            match_my_leaf: vec![NONE_U32; 9],
+            match_peer_leaf: vec![NONE_U32; 9],
+            blossom_span: vec![
+                (0, 0),
+                (0, 0),
+                (0, 0),
+                (0, 0),
+                (0, 0),
+                (0, 1),
+                (1, 1),
+                (2, 2),
+                (4, 3),
+            ],
+            blossom_children_pool: vec![1, 2, 3, 4, 0, 5, 6],
+            blossom_edges_pool: vec![
+                (1, 1),
+                (2, 2),
+                (3, 4),
+                (4, 3),
+                (0, 1),
+                (1, 2),
+                (2, 0),
+            ],
+            edge_weights: None,
+        };
+
+        let mut partner = vec![NONE_U32; 9];
+        partner[5] = 6;
+        partner[6] = 5;
+
+        let x_cuts = [0u32, 8, 16];
+        let y_cuts = [0u32, 8];
+
+        let mut peel = vec![0u8; 9];
+        let mut worklist = Vec::new();
+        enforce_warm_tile_cuts::<false, true>(
+            &grid,
+            None,
+            &snap,
+            &tables,
+            &partner,
+            &x_cuts,
+            &y_cuts,
+            &mut peel,
+            &mut worklist,
+        );
+
+        assert_eq!(peel[8], 1);
+        assert_eq!(peel[0], 1);
+        assert_eq!(peel[1], 1);
+        assert_eq!(peel[2], 1);
+        assert_eq!(peel[5], 1);
+        assert_eq!(peel[6], 1);
+        assert_eq!(peel[7], 0);
+        assert_eq!(peel[3], 0);
+        assert_eq!(peel[4], 0);
+    }
 }

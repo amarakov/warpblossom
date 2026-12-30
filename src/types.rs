@@ -1,5 +1,9 @@
-use crate::warm_start::WarmArenaSnapshot;
+use crate::warm_start::{
+    compute_blossom_duals, compute_defect_flags, compute_mate_node, compute_node_duals_2x,
+    WarmArenaSnapshot,
+};
 use std::fmt;
+use std::sync::OnceLock;
 
 #[repr(transparent)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
@@ -242,20 +246,39 @@ impl WindowPlacement {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct WarmState {
     pub(crate) topology: Topology,
     pub(crate) weight_mode: WeightMode,
-    pub(crate) node_duals_2x: Vec<i32>,
-    pub(crate) mate_node: Vec<NodeId>,
-    pub(crate) blossom_duals: Vec<BlossomDualEntry>,
-    pub(crate) defect_flags: Vec<u64>,
+    pub(crate) node_duals_2x: OnceLock<Vec<i32>>,
+    pub(crate) mate_node: OnceLock<Vec<NodeId>>,
+    pub(crate) blossom_duals: OnceLock<Vec<BlossomDualEntry>>,
+    pub(crate) defect_flags: OnceLock<Vec<u64>>,
     pub(crate) placement: Option<WindowPlacement>,
     pub(crate) snapshot: WarmArenaSnapshot,
     pub(crate) last_retained_pairs: u32,
     pub(crate) last_dissolved_pairs: u32,
     pub(crate) last_retained_defects: u32,
     pub(crate) last_released_defects: u32,
+}
+
+impl Clone for WarmState {
+    fn clone(&self) -> Self {
+        Self {
+            topology: self.topology,
+            weight_mode: self.weight_mode,
+            node_duals_2x: OnceLock::new(),
+            mate_node: OnceLock::new(),
+            blossom_duals: OnceLock::new(),
+            defect_flags: OnceLock::new(),
+            placement: self.placement,
+            snapshot: self.snapshot.clone(),
+            last_retained_pairs: self.last_retained_pairs,
+            last_dissolved_pairs: self.last_dissolved_pairs,
+            last_retained_defects: self.last_retained_defects,
+            last_released_defects: self.last_released_defects,
+        }
+    }
 }
 
 impl WarmState {
@@ -271,22 +294,30 @@ impl WarmState {
 
     #[inline]
     pub fn node_duals_2x(&self) -> &[i32] {
-        &self.node_duals_2x
+        self.node_duals_2x
+            .get_or_init(|| compute_node_duals_2x(&self.snapshot))
+            .as_slice()
     }
 
     #[inline]
     pub fn mate_node(&self) -> &[NodeId] {
-        &self.mate_node
+        self.mate_node
+            .get_or_init(|| compute_mate_node(&self.snapshot))
+            .as_slice()
     }
 
     #[inline]
     pub fn blossom_duals(&self) -> &[BlossomDualEntry] {
-        &self.blossom_duals
+        self.blossom_duals
+            .get_or_init(|| compute_blossom_duals(&self.snapshot))
+            .as_slice()
     }
 
     #[inline]
     pub fn defect_flags(&self) -> &[u64] {
-        &self.defect_flags
+        self.defect_flags
+            .get_or_init(|| compute_defect_flags(&self.snapshot))
+            .as_slice()
     }
 
     #[inline]
