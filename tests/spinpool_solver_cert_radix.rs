@@ -218,9 +218,17 @@ fn warp_solver_zero_defect_fast_path_all_modes_and_validation() {
     assert!(dbg_after_zero.contains("arena: None"));
     assert!(dbg_after_zero.contains("thread_pool: None"));
 
+    let (z2z_sol, warm_z2z, z2z_cert) = torus_solver
+        .re_solve_incremental_with_certificate(&warm0, &[], None)
+        .unwrap();
+    assert_eq!(z2z_sol.total_weight, 0);
+    torus_solver
+        .verify_certificate(&[], None, &z2z_sol, &z2z_cert)
+        .unwrap();
+
     let next_defects = [NodeId(0), NodeId(3), NodeId(64), NodeId(67)];
     let (inc_sol, inc_warm, inc_cert) = torus_solver
-        .re_solve_incremental_with_certificate(&warm0, &next_defects, None)
+        .re_solve_incremental_with_certificate(&warm_z2z, &next_defects, None)
         .unwrap();
     assert_eq!(inc_sol.total_weight, 4);
     torus_solver
@@ -545,6 +553,36 @@ fn certificate_high_weight_binary_heap_valid_and_tampered() {
         solver_open.verify_certificate(&d_open, Some(&ew_open), &bad_open_sol, &bad_open_cert),
         Err(WarpError::CertificateInvalid)
     );
+
+    let mid_planar = Topology::PlanarGrid2D {
+        width: 12,
+        height: 10,
+        boundary_mode: BoundaryMode::Free,
+    };
+    let mid_mode = WeightMode::SmallIntegerWeight {
+        max_edge_weight: 2000,
+    };
+    let mid_ew = GridEdgeWeights {
+        horizontal: vec![1500u16; 10 * 11],
+        vertical: vec![1500u16; 9 * 12],
+    };
+    let mut mid_solver =
+        WarpBlossomSolver::new(mid_planar, mid_mode, SolverConfig::default()).unwrap();
+    let mid_defects = [NodeId(0), NodeId(1), NodeId(12 * 5 + 3), NodeId(12 * 5 + 4)];
+    let (mid_sol, mid_cert) = mid_solver
+        .solve_with_certificate(&mid_defects, Some(&mid_ew))
+        .unwrap();
+    let mid_max_dual = mid_cert.node_duals_2x.iter().copied().max().unwrap_or(0);
+    assert!(mid_max_dual > 256 && mid_max_dual <= 4096);
+    mid_solver
+        .verify_certificate(&mid_defects, Some(&mid_ew), &mid_sol, &mid_cert)
+        .unwrap();
+    let mut bad_mid_ew = mid_ew.clone();
+    bad_mid_ew.horizontal[0] = 1499;
+    assert_eq!(
+        mid_solver.verify_certificate(&mid_defects, Some(&bad_mid_ew), &mid_sol, &mid_cert),
+        Err(WarpError::CertificateInvalid)
+    );
 }
 
 #[test]
@@ -785,6 +823,154 @@ fn certificate_deeply_nested_blossom_lca_checks() {
             Some(&ew2),
             &sol2,
             &bad_branch_vs_root
+        ),
+        Err(WarpError::CertificateInvalid)
+    );
+
+    let m3: usize = 200;
+    let n3 = 4 * m3 + 6;
+    let topo3 = Topology::PlanarGrid2D {
+        width: n3 as u32,
+        height: 1,
+        boundary_mode: BoundaryMode::Free,
+    };
+    let grid3 = ImplicitGrid::new(topo3).unwrap();
+    let mut horiz3 = vec![1000u16; n3 - 1];
+    for j in 0..m3 {
+        horiz3[2 * m3 - 2 - 2 * j] = 2;
+        horiz3[2 * m3 + 2 + 2 * j] = 2;
+    }
+    horiz3[2 * m3] = 8;
+    horiz3[4 * m3 + 2] = 14;
+    horiz3[4 * m3 + 4] = 2;
+    let ew3 = GridEdgeWeights {
+        horizontal: horiz3,
+        vertical: Vec::new(),
+    };
+    let mode3 = WeightMode::SmallIntegerWeight {
+        max_edge_weight: 1000,
+    };
+    let defects3: Vec<NodeId> = (0..n3 as u32).map(NodeId).collect();
+    let mut pairs3 = Vec::with_capacity(2 * m3 + 3);
+    for j in 0..m3 {
+        let lu = (2 * m3 - 2 - 2 * j) as u32;
+        pairs3.push(MatchedPair {
+            u: NodeId(lu),
+            v: Some(NodeId(lu + 1)),
+            weight: 2,
+            torus_crossing: [false, false],
+        });
+        let ru = (2 * m3 + 2 + 2 * j) as u32;
+        pairs3.push(MatchedPair {
+            u: NodeId(ru),
+            v: Some(NodeId(ru + 1)),
+            weight: 2,
+            torus_crossing: [false, false],
+        });
+    }
+    pairs3.push(MatchedPair {
+        u: NodeId((2 * m3) as u32),
+        v: Some(NodeId((2 * m3 + 1) as u32)),
+        weight: 8,
+        torus_crossing: [false, false],
+    });
+    pairs3.push(MatchedPair {
+        u: NodeId((4 * m3 + 2) as u32),
+        v: Some(NodeId((4 * m3 + 3) as u32)),
+        weight: 14,
+        torus_crossing: [false, false],
+    });
+    pairs3.push(MatchedPair {
+        u: NodeId((4 * m3 + 4) as u32),
+        v: Some(NodeId((4 * m3 + 5) as u32)),
+        weight: 2,
+        torus_crossing: [false, false],
+    });
+    let total3: u64 = pairs3.iter().map(|p| u64::from(p.weight)).sum();
+    let dual3 = (total3 as i64) * 2;
+    let sol3 = MatchingSolution {
+        total_weight: total3,
+        dual_objective_2x: dual3,
+        pairs: pairs3,
+        homology_winding: None,
+        stats: SolveStats::default(),
+    };
+
+    let root1_id = BlossomId((2 * m3) as u32);
+    let root2_id = BlossomId((2 * m3 + 1) as u32);
+    let mut blossoms3 = Vec::with_capacity(2 * m3 + 2);
+    for j in 0..m3 {
+        let parent = if j + 1 < m3 {
+            BlossomId((j + 1) as u32)
+        } else {
+            root1_id
+        };
+        let lo = (2 * m3 - 2 - 2 * j) as u32;
+        let hi = (2 * m3) as u32;
+        blossoms3.push(BlossomDualEntry {
+            blossom_id: BlossomId(j as u32),
+            z_2x: if j == 0 { 6 } else { 0 },
+            parent,
+            member_nodes: (lo..=hi).map(NodeId).collect(),
+        });
+    }
+    for j in 0..m3 {
+        let parent = if j + 1 < m3 {
+            BlossomId((m3 + j + 1) as u32)
+        } else {
+            root1_id
+        };
+        let lo = (2 * m3 + 1) as u32;
+        let hi = (2 * m3 + 3 + 2 * j) as u32;
+        blossoms3.push(BlossomDualEntry {
+            blossom_id: BlossomId((m3 + j) as u32),
+            z_2x: if j == 0 { 6 } else { 0 },
+            parent,
+            member_nodes: (lo..=hi).map(NodeId).collect(),
+        });
+    }
+    blossoms3.push(BlossomDualEntry {
+        blossom_id: root1_id,
+        z_2x: 20,
+        parent: BlossomId::NONE,
+        member_nodes: (0..=(4 * m3 + 2) as u32).map(NodeId).collect(),
+    });
+    blossoms3.push(BlossomDualEntry {
+        blossom_id: root2_id,
+        z_2x: 4,
+        parent: BlossomId::NONE,
+        member_nodes: ((4 * m3 + 3) as u32..=(4 * m3 + 5) as u32)
+            .map(NodeId)
+            .collect(),
+    });
+    let cert3 = DualCertificate {
+        node_duals_2x: vec![2; n3],
+        blossom_duals: blossoms3,
+        primal_weight: total3,
+        dual_objective_2x: dual3,
+    };
+
+    verify_primal_dual_certificate(&grid3, mode3, &defects3, Some(&ew3), &sol3, &cert3).unwrap();
+
+    let mut bad_hld_inner = cert3.clone();
+    bad_hld_inner.blossom_duals[m3 / 2].z_2x += 2;
+    bad_hld_inner.blossom_duals[2 * m3].z_2x -= 2;
+    assert_eq!(
+        verify_primal_dual_certificate(&grid3, mode3, &defects3, Some(&ew3), &sol3, &bad_hld_inner),
+        Err(WarpError::CertificateInvalid)
+    );
+
+    let mut bad_hld_disjoint = cert3.clone();
+    bad_hld_disjoint.blossom_duals[2 * m3 + 1].z_2x += 2;
+    bad_hld_disjoint.blossom_duals[0].z_2x -= 2;
+    assert_eq!(
+        verify_primal_dual_certificate(
+            &grid3,
+            mode3,
+            &defects3,
+            Some(&ew3),
+            &sol3,
+            &bad_hld_disjoint
         ),
         Err(WarpError::CertificateInvalid)
     );

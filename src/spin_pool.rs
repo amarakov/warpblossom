@@ -253,12 +253,12 @@ impl<'a> JoinGuard<'a> {
             .compare_exchange(
                 SLOT_DONE,
                 SLOT_IDLE,
-                Ordering::AcqRel,
-                Ordering::Acquire,
+                Ordering::Release,
+                Ordering::Relaxed,
             )
             .is_err()
         {
-            let prev = slot.state.swap(SLOT_PARKED, Ordering::AcqRel);
+            let prev = slot.state.swap(SLOT_PARKED, Ordering::Release);
             debug_assert_eq!(prev, SLOT_DONE_PARKED);
         }
         self.inner

@@ -502,6 +502,8 @@ impl MwpmBackend for SerialWarpBlossomBackend {
             None => true,
         };
         if needs_rebuild {
+            let _ = ImplicitGrid::new(topology)?;
+            self.cached_solver = None;
             let mut cfg = self.config;
             cfg.parallel_threads = 1;
             cfg.tile_grid = None;
@@ -552,19 +554,68 @@ mod tests {
         let (sol2, warm2) = solver.solve_with_warm_state(&[], None).unwrap();
         assert_eq!(sol2.total_weight, 0);
         assert_eq!(warm2.node_duals_2x().len(), 64 * 64);
+        assert_eq!(warm2.snapshot.owner.capacity(), 0);
+        assert_eq!(warm2.snapshot.source_leaf.capacity(), 0);
+        assert_eq!(warm2.snapshot.vert_next.capacity(), 0);
+        assert_eq!(warm2.snapshot.frozen_excess.capacity(), 0);
+        assert_eq!(warm2.snapshot.defect_region.capacity(), 0);
         assert!(solver.arena.is_none());
         assert!(solver.thread_pool.is_none());
+
+        let (sol_z2z, warm_z2z) = solver.re_solve_incremental(&warm2, &[], None).unwrap();
+        assert_eq!(sol_z2z.total_weight, 0);
+        assert_eq!(warm_z2z.snapshot.owner.capacity(), 0);
+        assert_eq!(warm_z2z.snapshot.source_leaf.capacity(), 0);
+        assert_eq!(warm_z2z.snapshot.vert_next.capacity(), 0);
+        assert_eq!(warm_z2z.snapshot.frozen_excess.capacity(), 0);
+        assert_eq!(warm_z2z.snapshot.defect_region.capacity(), 0);
+        assert!(solver.arena.is_none());
+        assert!(solver.thread_pool.is_some());
 
         let defects = [NodeId(0), NodeId(5), NodeId(100), NodeId(105)];
         let sol3 = solver.solve(&defects, None).unwrap();
         assert_eq!(sol3.total_weight, 10);
         assert!(solver.arena.is_none());
-        assert!(solver.thread_pool.is_none());
 
-        let (sol4, warm4) = solver.re_solve_incremental(&warm2, &defects, None).unwrap();
+        let (sol4, warm4) = solver.re_solve_incremental(&warm_z2z, &defects, None).unwrap();
         assert_eq!(sol4.total_weight, 10);
         assert_eq!(warm4.node_duals_2x().len(), 64 * 64);
         assert!(solver.arena.is_none());
+        assert!(solver.thread_pool.is_some());
+
+        let win_placement = WindowPlacement::from_origin(64, 64, 1, 1);
+        let (sol_win0, warm_win0) = solver
+            .re_solve_window(&warm2, win_placement, &[], None)
+            .unwrap();
+        assert_eq!(sol_win0.total_weight, 0);
+        assert_eq!(warm_win0.snapshot.owner.capacity(), 0);
+        let (sol_win1, _) = solver
+            .re_solve_window(&warm_win0, win_placement, &defects, None)
+            .unwrap();
+        assert_eq!(sol_win1.total_weight, 10);
+    }
+
+    #[test]
+    fn parallel_solver_thread_pool_remains_none_until_re_solve() {
+        let rayon_default = rayon::current_num_threads();
+        let custom_threads = if rayon_default == 2 { 3 } else { 2 };
+        let topo = Topology::TorusGrid2D {
+            width: 64,
+            height: 64,
+        };
+        let cfg = SolverConfig {
+            parallel_threads: custom_threads,
+            tile_grid: Some((2, 2)),
+            ..SolverConfig::default()
+        };
+        let mut solver = WarpBlossomSolver::new(topo, WeightMode::UnitWeight, cfg).unwrap();
+        let defects = [NodeId(0), NodeId(5), NodeId(100), NodeId(105)];
+        let _ = solver.solve(&[], None).unwrap();
+        let _ = solver.solve(&defects, None).unwrap();
+        let (_, warm) = solver.solve_with_warm_state(&[], None).unwrap();
+        assert!(solver.arena.is_none());
+        assert!(solver.thread_pool.is_none());
+        let _ = solver.re_solve_incremental(&warm, &defects, None).unwrap();
         assert!(solver.thread_pool.is_some());
     }
 
@@ -607,6 +658,28 @@ mod tests {
             .owner
             .as_ptr() as usize;
         assert_eq!(ptr_a, ptr_a2);
+
+        assert_eq!(
+            backend.solve(
+                Topology::PlanarGrid2D {
+                    width: 0,
+                    height: 8,
+                    boundary_mode: BoundaryMode::Free,
+                },
+                WeightMode::UnitWeight,
+                &[],
+                None,
+            ),
+            Err(WarpError::InvalidDimensions)
+        );
+        let ptr_after_invalid = backend
+            .cached_solver
+            .as_ref()
+            .and_then(|s| s.arena.as_ref())
+            .expect("cached solver preserved across InvalidDimensions")
+            .owner
+            .as_ptr() as usize;
+        assert_eq!(ptr_a, ptr_after_invalid);
 
         let topo_b = Topology::PlanarGrid2D {
             width: 20,

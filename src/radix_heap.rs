@@ -1,3 +1,14 @@
+const BUCKET_SHRINK_THRESHOLD: usize = 4096;
+const BUCKET_SHRINK_TARGET: usize = 1024;
+
+#[inline]
+fn clear_and_trim<T>(v: &mut Vec<T>) {
+    v.clear();
+    if v.capacity() > BUCKET_SHRINK_THRESHOLD {
+        v.shrink_to(BUCKET_SHRINK_TARGET);
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct RadixHeap<T> {
     buckets: [Vec<(u32, T)>; 33],
@@ -5,6 +16,7 @@ pub struct RadixHeap<T> {
     non_empty: u64,
     last_key: u32,
     len: usize,
+    peak_len: usize,
 }
 
 impl<T> Default for RadixHeap<T> {
@@ -21,6 +33,7 @@ impl<T> RadixHeap<T> {
             non_empty: 0,
             last_key: 0,
             len: 0,
+            peak_len: 0,
         }
     }
 
@@ -58,6 +71,7 @@ impl<T> RadixHeap<T> {
             self.bucket_min[b] = key;
         }
         self.len += 1;
+        self.peak_len = self.peak_len.max(self.len);
     }
 
     #[inline]
@@ -111,16 +125,24 @@ impl<T> RadixHeap<T> {
     }
 
     pub fn clear(&mut self) {
-        let mut mask = self.non_empty;
-        while mask != 0 {
-            let b = mask.trailing_zeros() as usize;
-            self.buckets[b].clear();
-            self.bucket_min[b] = u32::MAX;
-            mask &= mask - 1;
+        if self.peak_len > BUCKET_SHRINK_THRESHOLD / 2 {
+            for (b, bucket) in self.buckets.iter_mut().enumerate() {
+                clear_and_trim(bucket);
+                self.bucket_min[b] = u32::MAX;
+            }
+        } else {
+            let mut mask = self.non_empty;
+            while mask != 0 {
+                let b = mask.trailing_zeros() as usize;
+                clear_and_trim(&mut self.buckets[b]);
+                self.bucket_min[b] = u32::MAX;
+                mask &= mask - 1;
+            }
         }
         self.non_empty = 0;
         self.last_key = 0;
         self.len = 0;
+        self.peak_len = 0;
     }
 }
 
@@ -131,16 +153,6 @@ const WHEEL_SIZE: usize = 1 << WHEEL_BITS;
 const WHEEL_MASK_U64: u64 = (WHEEL_SIZE as u64) - 1;
 const RADIX_BUCKETS: usize = (64 - WHEEL_BITS) as usize;
 const RADIX_SHIFT_BASE: u32 = 63 - WHEEL_BITS;
-const BUCKET_SHRINK_THRESHOLD: usize = 4096;
-const BUCKET_SHRINK_TARGET: usize = 1024;
-
-#[inline]
-fn clear_and_trim<T>(v: &mut Vec<T>) {
-    v.clear();
-    if v.capacity() > BUCKET_SHRINK_THRESHOLD {
-        v.shrink_to(BUCKET_SHRINK_TARGET);
-    }
-}
 
 #[derive(Clone, Debug)]
 pub struct EventRadixHeap {
@@ -154,6 +166,7 @@ pub struct EventRadixHeap {
     non_empty: u64,
     last_key: u64,
     len: usize,
+    peak_len: usize,
 }
 
 impl Default for EventRadixHeap {
@@ -175,6 +188,7 @@ impl EventRadixHeap {
             non_empty: 0,
             last_key: 0,
             len: 0,
+            peak_len: 0,
         }
     }
 
@@ -208,6 +222,7 @@ impl EventRadixHeap {
             }
         }
         self.len += 1;
+        self.peak_len = self.peak_len.max(self.len);
     }
 
     #[inline]
@@ -232,6 +247,7 @@ impl EventRadixHeap {
             }
         }
         self.len += 1;
+        self.peak_len = self.peak_len.max(self.len);
     }
 
     #[inline]
@@ -259,7 +275,13 @@ impl EventRadixHeap {
                     self.len -= 1;
                     return Some((self.last_key, false, p));
                 }
-                std::mem::swap(&mut self.edge_now, &mut self.wheel[slot]);
+                if self.wheel[slot].len() <= 8
+                    && self.edge_now.capacity() > BUCKET_SHRINK_THRESHOLD
+                {
+                    self.edge_now.append(&mut self.wheel[slot]);
+                } else {
+                    std::mem::swap(&mut self.edge_now, &mut self.wheel[slot]);
+                }
                 let p = self.edge_now.pop()?;
                 debug_assert_eq!(p & SHRINK_TAG, 0);
                 self.len -= 1;
@@ -346,18 +368,35 @@ impl EventRadixHeap {
     pub fn clear(&mut self) {
         clear_and_trim(&mut self.shrink_now);
         clear_and_trim(&mut self.edge_now);
-        for slot in &mut self.wheel {
-            clear_and_trim(slot);
+        if self.peak_len > BUCKET_SHRINK_THRESHOLD / 2 {
+            for slot in &mut self.wheel {
+                clear_and_trim(slot);
+            }
+            for (b, bucket) in self.buckets.iter_mut().enumerate() {
+                clear_and_trim(bucket);
+                self.bucket_min[b] = u64::MAX;
+            }
+        } else {
+            let mut wmask = self.wheel_mask;
+            while wmask != 0 {
+                let s = wmask.trailing_zeros() as usize;
+                clear_and_trim(&mut self.wheel[s]);
+                wmask &= wmask - 1;
+            }
+            let mut mask = self.non_empty;
+            while mask != 0 {
+                let b = mask.trailing_zeros() as usize;
+                clear_and_trim(&mut self.buckets[b]);
+                self.bucket_min[b] = u64::MAX;
+                mask &= mask - 1;
+            }
         }
         self.wheel_mask = 0;
         self.wheel_has_shrink = 0;
-        for (b, bucket) in self.buckets.iter_mut().enumerate() {
-            clear_and_trim(bucket);
-            self.bucket_min[b] = u64::MAX;
-        }
         self.non_empty = 0;
         self.last_key = 0;
         self.len = 0;
+        self.peak_len = 0;
     }
 }
 
@@ -423,6 +462,50 @@ mod tests {
         assert!(heap.buckets.iter().all(|b| b.capacity() <= BUCKET_SHRINK_THRESHOLD));
         assert_eq!(heap.buckets[small_bucket_idx].capacity(), small_cap);
         assert_eq!(heap.wheel_has_shrink, 0);
+        assert_eq!(heap.peak_len, 0);
+
+        for i in 0..32u64 {
+            heap.push_edge(3, i);
+            heap.push_edge(10_000, i);
+        }
+        assert!(heap.peak_len <= BUCKET_SHRINK_THRESHOLD / 2);
+        let fast_b = heap.buckets.iter().position(|b| b.len() == 32).unwrap();
+        let cap_before_fast_clear = heap.buckets[fast_b].capacity();
+        while heap.pop_min().is_some() {}
+        let wheel3_cap_after_pop = heap.wheel[3].capacity();
+        heap.clear();
+        assert_eq!(heap.buckets[fast_b].capacity(), cap_before_fast_clear);
+        assert_eq!(heap.wheel[3].capacity(), wheel3_cap_after_pop);
+        assert_eq!(heap.peak_len, 0);
+    }
+
+    #[test]
+    fn event_radix_heap_does_not_ping_pong_oversized_edge_now_into_tiny_wheel_slot() {
+        let mut heap = EventRadixHeap::new();
+        for i in 0..6000u64 {
+            heap.push_edge(0, i);
+        }
+        let big_ptr = heap.edge_now.as_ptr();
+        assert!(heap.edge_now.capacity() > BUCKET_SHRINK_THRESHOLD);
+        for i in 0..4u64 {
+            heap.push_edge(5, 10_000 + i);
+        }
+        let tiny_wheel_cap = heap.wheel[5].capacity();
+        assert!(tiny_wheel_cap <= 8);
+
+        for _ in 0..6000 {
+            let _ = heap.pop_min().unwrap();
+        }
+        assert!(heap.edge_now.is_empty());
+        assert_eq!(heap.edge_now.as_ptr(), big_ptr);
+
+        assert_eq!(heap.pop_min(), Some((5, false, 10_003)));
+        assert_eq!(heap.edge_now.as_ptr(), big_ptr);
+        assert_eq!(heap.wheel[5].capacity(), tiny_wheel_cap);
+        assert_eq!(heap.pop_min(), Some((5, false, 10_002)));
+        assert_eq!(heap.pop_min(), Some((5, false, 10_001)));
+        assert_eq!(heap.pop_min(), Some((5, false, 10_000)));
+        assert!(heap.is_empty());
     }
 
     #[test]
