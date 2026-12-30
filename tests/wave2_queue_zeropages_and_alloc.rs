@@ -2,14 +2,18 @@ use rand::Rng;
 use rand::SeedableRng;
 use rand_chacha::ChaCha8Rng;
 use std::collections::BTreeMap;
-use warpblossom::arena::SolverArena;
-use warpblossom::bucket_queue::{CircularBucketQueue, BUCKET_RELEASE_CAPACITY};
+use warpblossom::arena::{SolverArena, NONE_U32};
+use warpblossom::bucket_queue::{
+    normalize_radix, CircularBucketQueue, BUCKET_RELEASE_CAPACITY, MAX_BUCKET_RADIX,
+};
 use warpblossom::grid::ImplicitGrid;
-use warpblossom::parallel_blossom::{solve_parallel_with_executor, ParallelExecutor};
+use warpblossom::parallel_blossom::{
+    should_use_parallel, solve_parallel_with_executor, ParallelExecutor,
+};
 use warpblossom::serial_blossom::solve_serial;
 use warpblossom::{
-    BoundaryMode, GridEdgeWeights, NodeId, SeamAxis, SeamShift, SolverConfig, Topology,
-    WarpBlossomSolver, WeightMode, WindowPlacement,
+    BoundaryMode, DualGridMetric, GridEdgeWeights, NodeId, SeamAxis, SeamShift, SolverConfig,
+    Topology, WarpBlossomSolver, WarpError, WeightMode, WindowPlacement,
 };
 
 fn gen_defects(
@@ -237,7 +241,7 @@ fn serial_arena_unit_vs_weighted_radix_and_zero_page_top_owner_reuse() {
     let n = (w * h) as usize;
     let mut arena = SolverArena::new(n, 64);
 
-    assert!(arena.top_owner.iter().all(|&x| x == 0));
+    assert!((0..(n as u32)).all(|v| arena.top_owner_of(v) == NONE_U32));
     assert!(arena.source_leaf.iter().all(|&x| x == 0));
     assert!(arena.vert_next.iter().all(|&x| x == 0));
     assert!(arena.frozen_excess.iter().all(|&x| x == 0));
@@ -323,7 +327,7 @@ fn serial_arena_unit_vs_weighted_radix_and_zero_page_top_owner_reuse() {
     .expect("unit cert 2");
 
     arena.clear_previous_solve();
-    assert!(arena.top_owner.iter().all(|&x| x == 0));
+    assert!((0..(n as u32)).all(|v| arena.top_owner_of(v) == NONE_U32));
     assert!(arena.source_leaf.iter().all(|&x| x == 0));
     assert!(arena.vert_next.iter().all(|&x| x == 0));
     assert!(arena.frozen_excess.iter().all(|&x| x == 0));
@@ -656,5 +660,214 @@ fn weighted_nested_blossoms_and_singleton_boundary_parity() {
             assert!(p_sol.stats.blossoms_created > 100);
         }
     }
+}
+
+#[test]
+fn implicit_grid_and_solver_enforce_max_edge_event_nodes_cap() {
+    let exact_topo = Topology::PlanarGrid2D {
+        width: 32_768,
+        height: 16_384,
+        boundary_mode: BoundaryMode::Free,
+    };
+    let exact_grid = ImplicitGrid::new(exact_topo).expect("exact 2^29 grid allowed");
+    assert_eq!(exact_grid.num_nodes(), 1u32 << 29);
+
+    let exact_torus = Topology::TorusGrid2D {
+        width: 32_768,
+        height: 16_384,
+    };
+    let exact_torus_grid = ImplicitGrid::new(exact_torus).expect("exact 2^29 torus allowed");
+    assert_eq!(exact_torus_grid.num_nodes(), 1u32 << 29);
+
+    let over_topo = Topology::PlanarGrid2D {
+        width: 32_768,
+        height: 16_385,
+        boundary_mode: BoundaryMode::Free,
+    };
+    assert_eq!(
+        ImplicitGrid::new(over_topo).unwrap_err(),
+        WarpError::InvalidDimensions
+    );
+    assert_eq!(
+        WarpBlossomSolver::new(over_topo, WeightMode::UnitWeight, SolverConfig::default())
+            .unwrap_err(),
+        WarpError::InvalidDimensions
+    );
+
+    let over_torus = Topology::TorusGrid2D {
+        width: 32_768,
+        height: 16_385,
+    };
+    assert_eq!(
+        ImplicitGrid::new(over_torus).unwrap_err(),
+        WarpError::InvalidDimensions
+    );
+    assert_eq!(
+        WarpBlossomSolver::new(over_torus, WeightMode::UnitWeight, SolverConfig::default())
+            .unwrap_err(),
+        WarpError::InvalidDimensions
+    );
+}
+
+#[test]
+fn parallel_solver_empty_defects_stays_parallel_and_matches_serial() {
+    let mut rng = ChaCha8Rng::seed_from_u64(0xE0F7_0000_0006);
+    let par_cfg = SolverConfig {
+        parallel_threads: 4,
+        tile_grid: None,
+        enable_dist1_prematch: true,
+        verify_certificate_debug: true,
+        ..SolverConfig::default()
+    };
+    let ser_cfg = SolverConfig {
+        parallel_threads: 1,
+        tile_grid: None,
+        enable_dist1_prematch: true,
+        verify_certificate_debug: true,
+        ..SolverConfig::default()
+    };
+
+    let cases = [
+        (
+            Topology::TorusGrid2D {
+                width: 32,
+                height: 32,
+            },
+            WeightMode::UnitWeight,
+        ),
+        (
+            Topology::PlanarGrid2D {
+                width: 32,
+                height: 32,
+                boundary_mode: BoundaryMode::Free,
+            },
+            WeightMode::UnitWeight,
+        ),
+        (
+            Topology::PlanarGrid2D {
+                width: 32,
+                height: 32,
+                boundary_mode: BoundaryMode::OpenBoundaryVirtualNodes,
+            },
+            WeightMode::UnitWeight,
+        ),
+        (
+            Topology::TorusGrid2D {
+                width: 32,
+                height: 32,
+            },
+            WeightMode::SmallIntegerWeight {
+                max_edge_weight: 20,
+            },
+        ),
+        (
+            Topology::PlanarGrid2D {
+                width: 32,
+                height: 32,
+                boundary_mode: BoundaryMode::OpenBoundaryVirtualNodes,
+            },
+            WeightMode::SmallIntegerWeight {
+                max_edge_weight: 20,
+            },
+        ),
+    ];
+
+    for (topo, wm) in cases {
+        let grid = ImplicitGrid::new(topo).expect("grid");
+        assert!(should_use_parallel(&grid, &par_cfg, 0));
+        assert!(!should_use_parallel(&grid, &ser_cfg, 0));
+
+        let ew = match wm {
+            WeightMode::UnitWeight => None,
+            WeightMode::SmallIntegerWeight { max_edge_weight } => {
+                Some(gen_weights(&mut rng, topo, max_edge_weight))
+            }
+        };
+
+        let mut par = WarpBlossomSolver::new(topo, wm, par_cfg).expect("par");
+        let mut ser = WarpBlossomSolver::new(topo, wm, ser_cfg).expect("ser");
+
+        let p_sol = par.solve(&[], ew.as_ref()).expect("par empty solve");
+        let s_sol = ser.solve(&[], ew.as_ref()).expect("ser empty solve");
+        assert_eq!(p_sol.total_weight, 0);
+        assert_eq!(p_sol.dual_objective_2x, 0);
+        assert!(p_sol.pairs.is_empty());
+        assert_eq!(p_sol.homology_winding, s_sol.homology_winding);
+
+        let (p_sol_c, p_cert) = par
+            .solve_with_certificate(&[], ew.as_ref())
+            .expect("par empty cert");
+        par.verify_certificate(&[], ew.as_ref(), &p_sol_c, &p_cert)
+            .expect("verify par empty cert");
+        assert_eq!(p_cert.node_duals_2x.len(), grid.num_nodes() as usize);
+        assert!(p_cert.node_duals_2x.iter().all(|&d| d == 0));
+        assert!(p_cert.blossom_duals.is_empty());
+
+        let (p_sol_w, p_warm) = par
+            .solve_with_warm_state(&[], ew.as_ref())
+            .expect("par empty warm");
+        assert_eq!(p_sol_w.total_weight, 0);
+
+        let follow_defs = [NodeId(0), NodeId(5)];
+        let (inc_sol, _, inc_cert) = par
+            .re_solve_incremental_with_certificate(&p_warm, &follow_defs, ew.as_ref())
+            .expect("incremental from empty warm");
+        par.verify_certificate(&follow_defs, ew.as_ref(), &inc_sol, &inc_cert)
+            .expect("verify inc from empty warm");
+        let cold_sol = ser.solve(&follow_defs, ew.as_ref()).expect("ser follow");
+        assert_eq!(inc_sol.total_weight, cold_sol.total_weight);
+
+        if !matches!(wm, WeightMode::UnitWeight) {
+            assert_eq!(
+                par.solve(&[], None).unwrap_err(),
+                WarpError::WeightLengthMismatch
+            );
+        }
+    }
+}
+
+#[test]
+fn bucket_queue_non_ord_payload_and_clamped_radix() {
+    #[derive(Clone, Debug)]
+    struct NonOrdPayload {
+        tag: f32,
+        id: u32,
+    }
+
+    assert_eq!(normalize_radix(0), 4);
+    assert_eq!(normalize_radix(3), 4);
+    assert_eq!(normalize_radix(5), 8);
+    assert_eq!(normalize_radix(MAX_BUCKET_RADIX), MAX_BUCKET_RADIX);
+    assert_eq!(normalize_radix(usize::MAX), MAX_BUCKET_RADIX);
+
+    let q_big = CircularBucketQueue::<NonOrdPayload>::new(usize::MAX);
+    assert_eq!(q_big.radix(), MAX_BUCKET_RADIX);
+
+    let mut q = CircularBucketQueue::<NonOrdPayload>::new(4);
+    q.push(100, NonOrdPayload { tag: 1.5, id: 1 });
+    q.push(20, NonOrdPayload { tag: 2.5, id: 2 });
+    q.push(2, NonOrdPayload { tag: 3.5, id: 3 });
+    q.push(20, NonOrdPayload { tag: 4.5, id: 4 });
+
+    let mut drained = Vec::new();
+    let mut t = 0i32;
+    while let Some(nt) = q.peek_next_time(t) {
+        t = nt;
+        q.advance_to(t);
+        while let Some(item) = q.pop_at(t) {
+            drained.push((t, item.id, item.tag));
+        }
+    }
+    assert_eq!(drained.len(), 4);
+    assert_eq!(drained[0].0, 2);
+    assert_eq!(drained[0].1, 3);
+    assert_eq!(drained[1].0, 20);
+    assert_eq!(drained[2].0, 20);
+    let mut ids_at_20 = [drained[1].1, drained[2].1];
+    ids_at_20.sort_unstable();
+    assert_eq!(ids_at_20, [2, 4]);
+    assert_eq!(drained[3].0, 100);
+    assert_eq!(drained[3].1, 1);
+    assert!(q.is_empty());
 }
 

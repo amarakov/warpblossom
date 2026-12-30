@@ -1,22 +1,54 @@
-use std::cmp::Reverse;
+use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 
 pub const BUCKET_RELEASE_CAPACITY: usize = 65_536;
+pub const MAX_BUCKET_RADIX: usize = 1 << 20;
+
+#[inline]
+pub fn normalize_radix(requested_radix: usize) -> usize {
+    requested_radix.clamp(4, MAX_BUCKET_RADIX).next_power_of_two()
+}
+
+#[derive(Clone, Debug)]
+struct OverflowEntry<T>(i32, T);
+
+impl<T> PartialEq for OverflowEntry<T> {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.0 == other.0
+    }
+}
+
+impl<T> Eq for OverflowEntry<T> {}
+
+impl<T> PartialOrd for OverflowEntry<T> {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl<T> Ord for OverflowEntry<T> {
+    #[inline]
+    fn cmp(&self, other: &Self) -> Ordering {
+        other.0.cmp(&self.0)
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct CircularBucketQueue<T> {
     ring: Vec<Vec<T>>,
     mask: usize,
     radix: i32,
-    overflow: BinaryHeap<Reverse<(i32, T)>>,
+    overflow: BinaryHeap<OverflowEntry<T>>,
     count: usize,
     ring_count: usize,
     current_time: i32,
 }
 
-impl<T: Ord> CircularBucketQueue<T> {
+impl<T> CircularBucketQueue<T> {
     pub fn new(requested_radix: usize) -> Self {
-        let radix_usize = requested_radix.max(4).next_power_of_two();
+        let radix_usize = normalize_radix(requested_radix);
         let mut ring = Vec::with_capacity(radix_usize);
         for _ in 0..radix_usize {
             ring.push(Vec::new());
@@ -99,7 +131,7 @@ impl<T: Ord> CircularBucketQueue<T> {
             self.ring[slot].push(item);
             self.ring_count += 1;
         } else {
-            self.overflow.push(Reverse((time, item)));
+            self.overflow.push(OverflowEntry(time, item));
         }
         self.count += 1;
     }
@@ -126,21 +158,12 @@ impl<T: Ord> CircularBucketQueue<T> {
         if new_time <= self.current_time {
             return;
         }
-        let old_time = self.current_time;
-        let span = (i64::from(new_time) - i64::from(old_time)).min(i64::from(self.radix)) as i32;
-        for dt in 0..span {
-            let slot = ((old_time.wrapping_add(dt)) as usize) & self.mask;
-            let bucket = &mut self.ring[slot];
-            if bucket.is_empty() && bucket.capacity() > BUCKET_RELEASE_CAPACITY {
-                *bucket = Vec::new();
-            }
-        }
         self.current_time = new_time;
         if !self.overflow.is_empty() {
             let limit = i64::from(new_time) + i64::from(self.radix);
-            while let Some(&Reverse((t, _))) = self.overflow.peek() {
-                if i64::from(t) < limit {
-                    if let Some(Reverse((t, item))) = self.overflow.pop() {
+            while let Some(entry) = self.overflow.peek() {
+                if i64::from(entry.0) < limit {
+                    if let Some(OverflowEntry(t, item)) = self.overflow.pop() {
                         debug_assert!(t >= new_time);
                         let slot = (t as usize) & self.mask;
                         self.ring[slot].push(item);
@@ -172,6 +195,6 @@ impl<T: Ord> CircularBucketQueue<T> {
                 }
             }
         }
-        self.overflow.peek().map(|&Reverse((t, _))| t)
+        self.overflow.peek().map(|entry| entry.0)
     }
 }

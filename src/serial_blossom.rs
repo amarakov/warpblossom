@@ -2,8 +2,10 @@ use crate::arena::{
     ensure_bounded_push_cap, SolverArena, BOUNDARY_SENTINEL, NONE_U32, STATE_DEAD, STATE_FROZEN,
     STATE_MINUS, STATE_PLUS,
 };
-use crate::bucket_queue::CircularBucketQueue;
-use crate::grid::{ImplicitGrid, DIR_BOUNDARY, DIR_DOWN, DIR_LEFT, DIR_RIGHT, DIR_UP};
+use crate::bucket_queue::{normalize_radix, CircularBucketQueue};
+use crate::grid::{
+    ImplicitGrid, DIR_BOUNDARY, DIR_DOWN, DIR_LEFT, DIR_RIGHT, DIR_UP, MAX_EDGE_EVENT_NODES,
+};
 use crate::prematch::prematch_distance_1;
 use crate::traits::DualGridMetric;
 use crate::types::{
@@ -22,8 +24,6 @@ const fn opposite_dir(dir: u8) -> u8 {
         _ => DIR_UP,
     }
 }
-
-pub(crate) const MAX_EDGE_EVENT_NODES: u32 = 1u32 << 29;
 
 #[inline]
 const fn pack_edge_event(u: u32, dir: u8) -> u32 {
@@ -160,7 +160,7 @@ fn solve_serial_typed<const IS_TORUS: bool, const OPEN_BOUNDARY: bool, const UNI
     let desired_edge_radix = if UNIT_WEIGHT {
         4
     } else {
-        config.bucket_queue_radix.max(4).next_power_of_two()
+        normalize_radix(config.bucket_queue_radix)
     };
     if arena.edge_queue.radix() != desired_edge_radix {
         arena.edge_queue = CircularBucketQueue::new(desired_edge_radix);
@@ -226,7 +226,7 @@ fn solve_serial_typed<const IS_TORUS: bool, const OPEN_BOUNDARY: bool, const UNI
         arena.owner[di] = r;
         arena.source_leaf[di] = r;
         arena.vert_next[di] = NONE_U32;
-        arena.frozen_excess[di] = 0;
+        debug_assert_eq!(arena.frozen_excess[di], 0);
         arena.num_defects = r + 1;
     }
 
@@ -1608,8 +1608,9 @@ fn build_dual_certificate(
 
     let n_regions = arena.state.len();
     let n_def_usize = arena.num_defects as usize;
-    let mut active_parent = vec![NONE_U32; n_regions];
-    for (r, slot) in active_parent.iter_mut().enumerate().skip(n_def_usize) {
+    let mut blossom_duals = Vec::new();
+    let mut member_stack: Vec<u32> = Vec::new();
+    for r in n_def_usize..n_regions {
         if arena.state[r] == STATE_DEAD || arena.radius_offset[r] <= 0 {
             continue;
         }
@@ -1618,15 +1619,6 @@ fn build_dual_certificate(
             && (arena.state[p as usize] == STATE_DEAD || arena.radius_offset[p as usize] <= 0)
         {
             p = arena.parent_blossom[p as usize];
-        }
-        *slot = p;
-    }
-
-    let mut blossom_duals = Vec::new();
-    let mut member_stack: Vec<u32> = Vec::new();
-    for (r, &p) in active_parent.iter().enumerate().skip(n_def_usize) {
-        if arena.state[r] == STATE_DEAD || arena.radius_offset[r] <= 0 {
-            continue;
         }
         let parent_id = if p == NONE_U32 {
             BlossomId::NONE

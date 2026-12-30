@@ -22,7 +22,7 @@ pub(crate) fn ensure_bounded_push_cap<T>(v: &mut Vec<T>, extra: usize) {
 pub struct SolverArena {
     pub num_nodes: usize,
     pub num_defects: u32,
-    pub top_owner: Vec<u32>,
+    pub(crate) top_owner: Vec<u32>,
     pub owner: Vec<u32>,
     pub source_leaf: Vec<u32>,
     pub vert_next: Vec<u32>,
@@ -832,5 +832,50 @@ mod tests {
             &c_b.expect("c_b"),
         )
         .expect("verify b");
+    }
+
+    #[test]
+    fn solver_arena_zero_page_raw_top_owner_and_clear_invariants() {
+        let mut arena = SolverArena::new(64, 64);
+        assert!(arena.top_owner.iter().all(|&x| x == 0));
+        assert!(arena.source_leaf.iter().all(|&x| x == 0));
+        assert!(arena.vert_next.iter().all(|&x| x == 0));
+        assert!(arena.frozen_excess.iter().all(|&x| x == 0));
+        assert_eq!(arena.top_owner_of(0), NONE_U32);
+        arena.set_top_owner(0, 0);
+        assert_eq!(arena.top_owner[0], 1);
+        assert_eq!(arena.top_owner_of(0), 0);
+        arena.set_top_owner(0, NONE_U32);
+        assert_eq!(arena.top_owner[0], 0);
+        assert_eq!(arena.top_owner_of(0), NONE_U32);
+
+        let grid = ImplicitGrid::new(Topology::TorusGrid2D {
+            width: 8,
+            height: 8,
+        })
+        .expect("grid");
+        let cfg = SolverConfig {
+            parallel_threads: 1,
+            tile_grid: None,
+            enable_dist1_prematch: false,
+            verify_certificate_debug: true,
+            ..SolverConfig::default()
+        };
+        let defects = [NodeId(0), NodeId(3), NodeId(16), NodeId(21)];
+        let _ = solve_serial(
+            &grid,
+            WeightMode::UnitWeight,
+            &cfg,
+            &mut arena,
+            &defects,
+            None,
+            false,
+        )
+        .expect("solve");
+        arena.clear_previous_solve();
+        assert!(arena.top_owner.iter().all(|&x| x == 0));
+        assert!(arena.source_leaf.iter().all(|&x| x == 0));
+        assert!(arena.vert_next.iter().all(|&x| x == 0));
+        assert!(arena.frozen_excess.iter().all(|&x| x == 0));
     }
 }

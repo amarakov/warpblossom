@@ -3,7 +3,10 @@ use crate::arena::{
     STATE_PLUS,
 };
 use crate::bucket_queue::CircularBucketQueue;
-use crate::grid::{ImplicitGrid, MagicDiv, DIR_BOUNDARY, DIR_DOWN, DIR_LEFT, DIR_RIGHT, DIR_UP};
+use crate::grid::{
+    ImplicitGrid, MagicDiv, DIR_BOUNDARY, DIR_DOWN, DIR_LEFT, DIR_RIGHT, DIR_UP,
+    MAX_EDGE_EVENT_NODES,
+};
 use crate::spin_pool::SpinPool;
 use crate::traits::{DualGridMetric, MwpmBackend};
 use crate::types::{
@@ -407,14 +410,30 @@ impl TileRect {
     }
 }
 
+const NO_TREE_SLOT: u32 = 0;
 const PAUSED_TAG: u32 = 0x8000_0000;
 const SINGLETON_TREE_TAG: u32 = u32::MAX - 1;
 const BLOSSOM_TAG: u32 = 0x8000_0000;
-pub(crate) const MAX_EDGE_EVENT_NODES: u32 = 1u32 << 29;
+
+#[inline]
+const fn is_real_tree_slot(slot: u32) -> bool {
+    slot != NO_TREE_SLOT && slot < PAUSED_TAG
+}
+
+#[inline]
+const fn real_tree_slot_index(slot: u32) -> usize {
+    debug_assert!(is_real_tree_slot(slot));
+    (slot - 1) as usize
+}
 
 #[inline]
 const fn is_paused_tree_slot(slot: u32) -> bool {
     slot >= PAUSED_TAG && slot < SINGLETON_TREE_TAG
+}
+
+#[inline]
+const fn is_no_tree_slot(slot: u32) -> bool {
+    slot == NO_TREE_SLOT || slot == NONE_U32
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -901,9 +920,13 @@ impl TileArena {
     fn ensure_tree_slot_len(&mut self) {
         let n = self.state.len();
         if self.tree_slot.len() < n {
-            let add = n - self.tree_slot.len();
-            ensure_bounded_push_cap(&mut self.tree_slot, add);
-            self.tree_slot.resize(n, NONE_U32);
+            if self.tree_slot.is_empty() && self.tree_slot.capacity() == 0 {
+                self.tree_slot = vec![NO_TREE_SLOT; n];
+            } else {
+                let add = n - self.tree_slot.len();
+                ensure_bounded_push_cap(&mut self.tree_slot, add);
+                self.tree_slot.resize(n, NO_TREE_SLOT);
+            }
         }
     }
 
@@ -911,8 +934,8 @@ impl TileArena {
     fn ensure_tree_slot(&mut self, r: u32) -> usize {
         let ri = r as usize;
         let cur = self.tree_slot[ri];
-        if cur < PAUSED_TAG {
-            return cur as usize;
+        if is_real_tree_slot(cur) {
+            return real_tree_slot_index(cur);
         }
         if is_paused_tree_slot(cur) {
             let pidx = (cur & !PAUSED_TAG) as usize;
@@ -930,7 +953,8 @@ impl TileArena {
             self.peak_tree_slots = self.peak_tree_slots.max(self.tree_slots.len() as u32);
             new_idx
         };
-        self.tree_slot[ri] = idx;
+        debug_assert!(idx + 1 < PAUSED_TAG);
+        self.tree_slot[ri] = idx + 1;
         idx as usize
     }
 
@@ -944,9 +968,10 @@ impl TileArena {
         debug_assert_ne!(r1, r2);
         let s1 = self.tree_slot[r1 as usize];
         let s2 = self.tree_slot[r2 as usize];
-        s1 < PAUSED_TAG
-            && s2 < PAUSED_TAG
-            && self.tree_slots[s1 as usize].tree_id == self.tree_slots[s2 as usize].tree_id
+        is_real_tree_slot(s1)
+            && is_real_tree_slot(s2)
+            && self.tree_slots[real_tree_slot_index(s1)].tree_id
+                == self.tree_slots[real_tree_slot_index(s2)].tree_id
     }
 
     #[inline]
@@ -957,12 +982,11 @@ impl TileArena {
             debug_assert_eq!(self.match_region[r as usize], NONE_U32);
             debug_assert_eq!(self.parent_blossom[r as usize], NONE_U32);
             let tid = self.register_tree(r);
-            self.tree_slot[r as usize] = NONE_U32;
+            self.tree_slot[r as usize] = NO_TREE_SLOT;
             self.add_to_tree_list(tid, r);
             tid
         } else {
-            debug_assert!(slot < PAUSED_TAG);
-            self.tree_slots[slot as usize].tree_id
+            self.tree_slots[real_tree_slot_index(slot)].tree_id
         }
     }
 
@@ -970,8 +994,8 @@ impl TileArena {
     fn release_tree_slot(&mut self, r: u32, new_tag: u32) {
         let ri = r as usize;
         let cur = self.tree_slot[ri];
-        if cur < PAUSED_TAG {
-            self.free_tree_slots.push(cur);
+        if is_real_tree_slot(cur) {
+            self.free_tree_slots.push(cur - 1);
         }
         self.tree_slot[ri] = new_tag;
     }
@@ -979,22 +1003,19 @@ impl TileArena {
     #[inline]
     fn tree_id_of(&self, r: u32) -> u32 {
         let slot = self.tree_slot[r as usize];
-        debug_assert!(slot < PAUSED_TAG);
-        self.tree_slots[slot as usize].tree_id
+        self.tree_slots[real_tree_slot_index(slot)].tree_id
     }
 
     #[inline]
     fn parent_my_leaf_of(&self, r: u32) -> u32 {
         let slot = self.tree_slot[r as usize];
-        debug_assert!(slot < PAUSED_TAG);
-        self.tree_slots[slot as usize].parent_my_leaf
+        self.tree_slots[real_tree_slot_index(slot)].parent_my_leaf
     }
 
     #[inline]
     fn parent_peer_leaf_of(&self, r: u32) -> u32 {
         let slot = self.tree_slot[r as usize];
-        debug_assert!(slot < PAUSED_TAG);
-        self.tree_slots[slot as usize].parent_peer_leaf
+        self.tree_slots[real_tree_slot_index(slot)].parent_peer_leaf
     }
 
     #[inline]
@@ -1064,7 +1085,7 @@ impl TileArena {
         self.match_region.push(NONE_U32);
         self.match_my_leaf.push(NONE_U32);
         self.match_peer_leaf.push(NONE_U32);
-        self.tree_slot.push(NONE_U32);
+        self.tree_slot.push(NO_TREE_SLOT);
         if init_tree_id != NONE_U32 {
             let slot = self.ensure_tree_slot(id);
             self.tree_slots[slot].tree_id = init_tree_id;
@@ -1089,7 +1110,7 @@ impl TileArena {
             let i = id as usize;
             debug_assert_eq!(self.state[i], STATE_DEAD);
             debug_assert_eq!(self.owned_head[i], NONE_U32);
-            debug_assert_eq!(self.tree_slot[i], NONE_U32);
+            debug_assert!(is_no_tree_slot(self.tree_slot[i]));
             self.leaf_node[i] = leaf;
             self.parent_blossom[i] = NONE_U32;
             self.uf_parent[i] = NONE_U32;
@@ -1100,7 +1121,7 @@ impl TileArena {
             self.match_region[i] = NONE_U32;
             self.match_my_leaf[i] = NONE_U32;
             self.match_peer_leaf[i] = NONE_U32;
-            self.tree_slot[i] = NONE_U32;
+            self.tree_slot[i] = NO_TREE_SLOT;
             if init_tree_id != NONE_U32 {
                 let slot = self.ensure_tree_slot(id);
                 self.tree_slots[slot].tree_id = init_tree_id;
@@ -1216,7 +1237,9 @@ impl TileArena {
             while cur != NONE_U32 {
                 let ci = cur as usize;
                 let slot = self.tree_slot[ci];
-                if slot >= PAUSED_TAG || self.tree_slots[slot as usize].in_tree_list != tid {
+                if !is_real_tree_slot(slot)
+                    || self.tree_slots[real_tree_slot_index(slot)].in_tree_list != tid
+                {
                     if prev_slot == NONE_U32 {
                         self.tree_head[ti] = NONE_U32;
                     } else {
@@ -1224,7 +1247,8 @@ impl TileArena {
                     }
                     break;
                 }
-                let next = self.tree_slots[slot as usize].tree_next;
+                let si = real_tree_slot_index(slot);
+                let next = self.tree_slots[si].tree_next;
                 if self.state[ci] == STATE_DEAD {
                     if prev_slot == NONE_U32 {
                         self.tree_head[ti] = next;
@@ -1233,16 +1257,16 @@ impl TileArena {
                     }
                     if next != NONE_U32 {
                         let n_slot = self.tree_slot[next as usize];
-                        if n_slot < PAUSED_TAG
-                            && self.tree_slots[n_slot as usize].in_tree_list == tid
+                        if is_real_tree_slot(n_slot)
+                            && self.tree_slots[real_tree_slot_index(n_slot)].in_tree_list == tid
                         {
-                            self.tree_slots[n_slot as usize].tree_prev = prev_reg;
+                            self.tree_slots[real_tree_slot_index(n_slot)].tree_prev = prev_reg;
                         }
                     }
-                    self.release_tree_slot(cur, NONE_U32);
+                    self.release_tree_slot(cur, NO_TREE_SLOT);
                 } else {
                     prev_reg = cur;
-                    prev_slot = slot;
+                    prev_slot = si as u32;
                 }
                 cur = next;
             }
@@ -1264,12 +1288,12 @@ impl TileArena {
             let expected_tag = PAUSED_TAG | (pidx as u32);
             if root_invalid {
                 if ri < self.tree_slot.len() && self.tree_slot[ri] == expected_tag {
-                    self.tree_slot[ri] = NONE_U32;
+                    self.tree_slot[ri] = NO_TREE_SLOT;
                 }
                 for m in pt.members.drain(..) {
                     let mi = m.region as usize;
                     if mi < self.tree_slot.len() && self.tree_slot[mi] == expected_tag {
-                        self.tree_slot[mi] = NONE_U32;
+                        self.tree_slot[mi] = NO_TREE_SLOT;
                     }
                 }
                 pt.root = NONE_U32;
@@ -1289,7 +1313,7 @@ impl TileArena {
                     for m in pt.members.drain(..) {
                         let mi = m.region as usize;
                         if mi < self.tree_slot.len() && self.tree_slot[mi] == expected_tag {
-                            self.tree_slot[mi] = NONE_U32;
+                            self.tree_slot[mi] = NO_TREE_SLOT;
                         }
                     }
                 }
@@ -1314,11 +1338,11 @@ impl TileArena {
         for r in 0..n_reg {
             if self.state[r] == STATE_DEAD {
                 debug_assert_eq!(self.owned_head[r], NONE_U32);
-                if self.tree_slot[r] < PAUSED_TAG {
+                if is_real_tree_slot(self.tree_slot[r]) {
                     self.unlink_from_tree_list(r as u32);
-                    self.release_tree_slot(r as u32, NONE_U32);
+                    self.release_tree_slot(r as u32, NO_TREE_SLOT);
                 } else {
-                    self.tree_slot[r] = NONE_U32;
+                    self.tree_slot[r] = NO_TREE_SLOT;
                 }
                 self.leaf_node[r] = NONE_U32;
                 self.parent_blossom[r] = NONE_U32;
@@ -1587,9 +1611,9 @@ impl TileArena {
             _ => cur_r,
         };
         let slot = self.tree_slot[ri];
-        if slot < PAUSED_TAG {
+        if is_real_tree_slot(slot) {
             let gen = self.next_shrink_gen();
-            self.tree_slots[slot as usize].shrink_gen = gen;
+            self.tree_slots[real_tree_slot_index(slot)].shrink_gen = gen;
         }
     }
 
@@ -1597,10 +1621,10 @@ impl TileArena {
     fn unlink_from_tree_list(&mut self, r: u32) {
         let ri = r as usize;
         let slot = self.tree_slot[ri];
-        if slot >= PAUSED_TAG {
+        if !is_real_tree_slot(slot) {
             return;
         }
-        let si = slot as usize;
+        let si = real_tree_slot_index(slot);
         let old_tid = self.tree_slots[si].in_tree_list;
         if old_tid == NONE_U32 {
             return;
@@ -1614,14 +1638,18 @@ impl TileArena {
             }
         } else {
             let p_slot = self.tree_slot[prev as usize];
-            if p_slot < PAUSED_TAG && self.tree_slots[p_slot as usize].in_tree_list == old_tid {
-                self.tree_slots[p_slot as usize].tree_next = next;
+            if is_real_tree_slot(p_slot)
+                && self.tree_slots[real_tree_slot_index(p_slot)].in_tree_list == old_tid
+            {
+                self.tree_slots[real_tree_slot_index(p_slot)].tree_next = next;
             }
         }
         if next != NONE_U32 {
             let n_slot = self.tree_slot[next as usize];
-            if n_slot < PAUSED_TAG && self.tree_slots[n_slot as usize].in_tree_list == old_tid {
-                self.tree_slots[n_slot as usize].tree_prev = prev;
+            if is_real_tree_slot(n_slot)
+                && self.tree_slots[real_tree_slot_index(n_slot)].in_tree_list == old_tid
+            {
+                self.tree_slots[real_tree_slot_index(n_slot)].tree_prev = prev;
             }
         }
         self.tree_slots[si].tree_prev = NONE_U32;
@@ -1648,8 +1676,10 @@ impl TileArena {
         self.tree_slots[slot].in_tree_list = tid;
         if old_head != NONE_U32 {
             let oh_slot = self.tree_slot[old_head as usize];
-            if oh_slot < PAUSED_TAG && self.tree_slots[oh_slot as usize].in_tree_list == tid {
-                self.tree_slots[oh_slot as usize].tree_prev = r;
+            if is_real_tree_slot(oh_slot)
+                && self.tree_slots[real_tree_slot_index(oh_slot)].in_tree_list == tid
+            {
+                self.tree_slots[real_tree_slot_index(oh_slot)].tree_prev = r;
             }
         }
         self.tree_head[ti] = r;
@@ -1671,14 +1701,15 @@ impl TileArena {
     #[inline]
     fn tree_parent_top(&mut self, r: u32) -> u32 {
         let slot = self.tree_slot[r as usize];
-        if slot >= PAUSED_TAG {
+        if !is_real_tree_slot(slot) {
             return NONE_U32;
         }
-        let p = self.tree_slots[slot as usize].tree_parent;
+        let si = real_tree_slot_index(slot);
+        let p = self.tree_slots[si].tree_parent;
         if p == NONE_U32 {
             return NONE_U32;
         }
-        let peer_leaf = self.tree_slots[slot as usize].parent_peer_leaf;
+        let peer_leaf = self.tree_slots[si].parent_peer_leaf;
         self.find_top_and_offset(peer_leaf).0
     }
 
@@ -1749,10 +1780,11 @@ fn choose_tile_grid_for_mode(
     (tx, ty)
 }
 
-pub fn should_use_parallel(grid: &ImplicitGrid, config: &SolverConfig, defect_count: usize) -> bool {
-    if defect_count == 0 {
-        return false;
-    }
+pub fn should_use_parallel(
+    grid: &ImplicitGrid,
+    config: &SolverConfig,
+    _defect_count: usize,
+) -> bool {
     let (tx, ty) = choose_tile_grid(grid.width(), grid.height(), config);
     tx * ty > 1
 }
@@ -2007,7 +2039,11 @@ fn solve_parallel_typed<
             None
         };
         let snap = if build_warm_snapshot {
-            Some(WarmArenaSnapshot::empty(w, h, edge_weights))
+            Some(WarmArenaSnapshot::empty(
+                w,
+                h,
+                if UNIT_WEIGHT { None } else { edge_weights },
+            ))
         } else {
             None
         };
@@ -2028,8 +2064,9 @@ fn solve_parallel_typed<
 
     let num_tiles = tx_usize * ty_usize;
     let avg_per_tile = defects.len().div_ceil(num_tiles);
+    let tile_cap = avg_per_tile.saturating_add((avg_per_tile / 64).max(64));
     let mut tile_defects: Vec<Vec<u32>> = (0..num_tiles)
-        .map(|_| Vec::with_capacity(avg_per_tile + 16))
+        .map(|_| Vec::with_capacity(tile_cap))
         .collect();
 
     let w_u64 = u64::from(w);
@@ -2412,7 +2449,7 @@ fn solve_leaf_tile_shared_owned<
         backing.set_owner(&mut arena, d_global, r);
         backing.set_source_leaf(&mut arena, d_global, r);
         backing.set_vert_next(&mut arena, d_global, NONE_U32);
-        backing.set_frozen_excess(&mut arena, d_global, 0);
+        debug_assert_eq!(backing.frozen_excess(&arena, d_global), 0);
         arena.num_defects = r + 1;
         arena.owned_count += 1;
     }
@@ -3788,9 +3825,11 @@ fn merge_shared_tiles(
     shrink_vec_if_oversized(&mut first.blossom_children_pool, target_pool_cap);
     shrink_vec_if_oversized(&mut first.blossom_edges_pool, target_pool_cap);
 
-    let mut fresh_tree_slot = Vec::with_capacity(target_reg_cap);
-    fresh_tree_slot.resize(new_r_len, NONE_U32);
-    first.tree_slot = fresh_tree_slot;
+    if !first.paused_trees.is_empty() {
+        let mut fresh_tree_slot = vec![NO_TREE_SLOT; target_reg_cap];
+        fresh_tree_slot.truncate(new_r_len);
+        first.tree_slot = fresh_tree_slot;
+    }
     first.unreclaimed_dead_blossoms = 0;
     first.unreclaimed_dead_pool_entries = 0;
     first.shrink_gen_counter = first.shrink_gen_counter.max(second.shrink_gen_counter);
@@ -4213,9 +4252,11 @@ pub(crate) fn merge_tiles_y(mut top: TileArena, mut bot: TileArena) -> TileArena
     shrink_vec_if_oversized(&mut top.blossom_children_pool, target_pool_cap);
     shrink_vec_if_oversized(&mut top.blossom_edges_pool, target_pool_cap);
 
-    let mut fresh_tree_slot = Vec::with_capacity(target_reg_cap);
-    fresh_tree_slot.resize(new_r_len, NONE_U32);
-    top.tree_slot = fresh_tree_slot;
+    if !top.paused_trees.is_empty() {
+        let mut fresh_tree_slot = vec![NO_TREE_SLOT; target_reg_cap];
+        fresh_tree_slot.truncate(new_r_len);
+        top.tree_slot = fresh_tree_slot;
+    }
     top.unreclaimed_dead_blossoms = 0;
     top.unreclaimed_dead_pool_entries = 0;
     top.shrink_gen_counter = top.shrink_gen_counter.max(bot.shrink_gen_counter);
@@ -4531,9 +4572,11 @@ pub(crate) fn merge_tiles_x(mut left: TileArena, mut right: TileArena) -> TileAr
     shrink_vec_if_oversized(&mut left.blossom_children_pool, target_pool_cap);
     shrink_vec_if_oversized(&mut left.blossom_edges_pool, target_pool_cap);
 
-    let mut fresh_tree_slot = Vec::with_capacity(target_reg_cap);
-    fresh_tree_slot.resize(new_r_len, NONE_U32);
-    left.tree_slot = fresh_tree_slot;
+    if !left.paused_trees.is_empty() {
+        let mut fresh_tree_slot = vec![NO_TREE_SLOT; target_reg_cap];
+        fresh_tree_slot.truncate(new_r_len);
+        left.tree_slot = fresh_tree_slot;
+    }
     left.unreclaimed_dead_blossoms = 0;
     left.unreclaimed_dead_pool_entries = 0;
     left.shrink_gen_counter = left.shrink_gen_counter.max(right.shrink_gen_counter);
@@ -4626,7 +4669,7 @@ fn resume_merged_arena_with_backing<
         if arena.match_region[ri] != NONE_U32
             || arena.parent_blossom[ri] != NONE_U32
             || arena.state[ri] != STATE_FROZEN
-            || arena.tree_slot[ri] != NONE_U32
+            || !is_no_tree_slot(arena.tree_slot[ri])
         {
             continue;
         }
@@ -4636,7 +4679,7 @@ fn resume_merged_arena_with_backing<
                 let mi = m.region as usize;
                 arena.parent_blossom[mi] == NONE_U32
                     && arena.state[mi] == STATE_FROZEN
-                    && arena.tree_slot[mi] == NONE_U32
+                    && is_no_tree_slot(arena.tree_slot[mi])
             });
 
         if can_restore_full {
@@ -5069,8 +5112,7 @@ fn schedule_shrink_event_with_backing<S: NodeBacking>(
     };
     debug_assert!(dt >= 0);
     let slot = arena.tree_slot[ri];
-    debug_assert!(slot < PAUSED_TAG);
-    let gen = arena.tree_slots[slot as usize].shrink_gen;
+    let gen = arena.tree_slots[real_tree_slot_index(slot)].shrink_gen;
     arena.shrink_queue.push(time + dt, pack_shrink_event(r, gen));
 }
 
@@ -5099,9 +5141,12 @@ fn handle_shrink_event_with_backing<
         return;
     }
     let slot = arena.tree_slot[ri];
-    if slot >= PAUSED_TAG || arena.tree_slots[slot as usize].shrink_gen != gen {
+    if !is_real_tree_slot(slot)
+        || arena.tree_slots[real_tree_slot_index(slot)].shrink_gen != gen
+    {
         return;
     }
+    let si = real_tree_slot_index(slot);
 
     let head = arena.owned_head[ri];
     if head != NONE_U32 && head != arena.leaf_node[ri] {
@@ -5151,7 +5196,7 @@ fn handle_shrink_event_with_backing<
         }
 
         let next_gen = arena.next_shrink_gen();
-        arena.tree_slots[slot as usize].shrink_gen = next_gen;
+        arena.tree_slots[si].shrink_gen = next_gen;
         schedule_shrink_event_with_backing(arena, backing, r, time);
         return;
     }
@@ -5610,15 +5655,17 @@ fn freeze_tree_with_backing<
     while cur != NONE_U32 {
         let ci = cur as usize;
         let slot = arena.tree_slot[ci];
-        if slot >= PAUSED_TAG || arena.tree_slots[slot as usize].in_tree_list != tid {
+        if !is_real_tree_slot(slot)
+            || arena.tree_slots[real_tree_slot_index(slot)].in_tree_list != tid
+        {
             break;
         }
-        let next = arena.tree_slots[slot as usize].tree_next;
+        let next = arena.tree_slots[real_tree_slot_index(slot)].tree_next;
         if arena.parent_blossom[ci] == NONE_U32 && arena.state[ci] != STATE_DEAD {
             arena.set_region_state(cur, STATE_FROZEN, time);
             arena.requeue_regions.push(cur);
         }
-        arena.release_tree_slot(cur, NONE_U32);
+        arena.release_tree_slot(cur, NO_TREE_SLOT);
         cur = next;
     }
 
@@ -5672,15 +5719,18 @@ fn pause_tree_with_backing<
     while cur != NONE_U32 {
         let ci = cur as usize;
         let slot = arena.tree_slot[ci];
-        if slot >= PAUSED_TAG || arena.tree_slots[slot as usize].in_tree_list != tid {
+        if !is_real_tree_slot(slot)
+            || arena.tree_slots[real_tree_slot_index(slot)].in_tree_list != tid
+        {
             break;
         }
-        let next = arena.tree_slots[slot as usize].tree_next;
+        let si = real_tree_slot_index(slot);
+        let next = arena.tree_slots[si].tree_next;
         if arena.parent_blossom[ci] == NONE_U32 && arena.state[ci] != STATE_DEAD {
             let was_plus = arena.state[ci] == STATE_PLUS;
             let par_top = arena.tree_parent_top(cur);
             let (pml, ppl) = if par_top != NONE_U32 {
-                let s = &arena.tree_slots[slot as usize];
+                let s = &arena.tree_slots[si];
                 (s.parent_my_leaf, s.parent_peer_leaf)
             } else {
                 (NONE_U32, NONE_U32)
@@ -5696,7 +5746,7 @@ fn pause_tree_with_backing<
             arena.release_tree_slot(cur, paused_tag);
             arena.requeue_regions.push(cur);
         } else {
-            arena.release_tree_slot(cur, NONE_U32);
+            arena.release_tree_slot(cur, NO_TREE_SLOT);
         }
         cur = next;
     }
@@ -5746,7 +5796,7 @@ fn freeze_singleton_with_backing<
 ) {
     debug_assert_eq!(arena.tree_slot[r as usize], SINGLETON_TREE_TAG);
     arena.set_region_state(r, STATE_FROZEN, time);
-    arena.tree_slot[r as usize] = NONE_U32;
+    arena.tree_slot[r as usize] = NO_TREE_SLOT;
     notify_plus_neighbors_of_frozen_region_with_backing::<IS_TORUS, OPEN_BOUNDARY, UNIT_WEIGHT, S>(
         grid,
         edge_weights,
@@ -5832,9 +5882,9 @@ fn augment_two_trees_with_backing<
         arena.match_peer_leaf[i2] = leaf1;
         rebase_blossom_tiled(arena, r2, leaf2);
         arena.set_region_state(r1, STATE_FROZEN, time);
-        arena.tree_slot[i1] = NONE_U32;
+        arena.tree_slot[i1] = NO_TREE_SLOT;
         arena.set_region_state(r2, STATE_FROZEN, time);
-        arena.tree_slot[i2] = NONE_U32;
+        arena.tree_slot[i2] = NO_TREE_SLOT;
         notify_plus_neighbors_of_frozen_region_with_backing::<
             IS_TORUS,
             OPEN_BOUNDARY,
@@ -5871,14 +5921,12 @@ fn augment_two_trees_with_backing<
     let tid1 = if s1 == SINGLETON_TREE_TAG {
         NONE_U32
     } else {
-        debug_assert!(s1 < PAUSED_TAG);
-        arena.tree_slots[s1 as usize].tree_id
+        arena.tree_slots[real_tree_slot_index(s1)].tree_id
     };
     let tid2 = if s2 == SINGLETON_TREE_TAG {
         NONE_U32
     } else {
-        debug_assert!(s2 < PAUSED_TAG);
-        arena.tree_slots[s2 as usize].tree_id
+        arena.tree_slots[real_tree_slot_index(s2)].tree_id
     };
     augment_tree_path_tiled(arena, r1, r2, leaf1, leaf2);
     augment_tree_path_tiled(arena, r2, r1, leaf2, leaf1);
@@ -6008,7 +6056,7 @@ fn augment_into_frozen_endpoint_with_backing<
         if pidx < arena.paused_trees.len() {
             arena.paused_trees[pidx].intact = false;
         }
-        arena.tree_slot[vi] = NONE_U32;
+        arena.tree_slot[vi] = NO_TREE_SLOT;
     }
     arena.match_region[vi] = r1;
     arena.match_my_leaf[vi] = leaf_v;
@@ -6073,15 +6121,13 @@ fn shrink_blossom_with_backing<
     let mut cur = r1;
     while cur != NONE_U32 {
         let slot = arena.tree_slot[cur as usize];
-        debug_assert!(slot < PAUSED_TAG);
-        arena.tree_slots[slot as usize].lca_stamp = epoch;
+        arena.tree_slots[real_tree_slot_index(slot)].lca_stamp = epoch;
         cur = arena.tree_parent_top(cur);
     }
     let mut lca = r2;
     loop {
         let slot = arena.tree_slot[lca as usize];
-        debug_assert!(slot < PAUSED_TAG);
-        if arena.tree_slots[slot as usize].lca_stamp == epoch {
+        if arena.tree_slots[real_tree_slot_index(slot)].lca_stamp == epoch {
             break;
         }
         lca = arena.tree_parent_top(lca);
@@ -6236,7 +6282,7 @@ fn expand_blossom_with_backing<
     debug_assert_eq!(arena.owned_head[bi], NONE_U32);
     arena.set_region_state(b, STATE_DEAD, time);
     arena.unlink_from_tree_list(b);
-    arena.release_tree_slot(b, NONE_U32);
+    arena.release_tree_slot(b, NO_TREE_SLOT);
 
     let (start, len) = arena.blossom_span_of(b);
     arena.leaf_node[bi] = NONE_U32;
@@ -6493,11 +6539,11 @@ fn freeze_expanded_pair_tiled(
     let i1 = c1 as usize;
     let i2 = c2 as usize;
     let s1 = arena.tree_slot[i1];
-    if s1 < PAUSED_TAG {
+    if is_real_tree_slot(s1) {
         arena.unlink_from_tree_list(c1);
-        arena.release_tree_slot(c1, NONE_U32);
+        arena.release_tree_slot(c1, NO_TREE_SLOT);
     } else {
-        arena.tree_slot[i1] = NONE_U32;
+        arena.tree_slot[i1] = NO_TREE_SLOT;
     }
     arena.match_region[i1] = c2;
     arena.match_my_leaf[i1] = u_leaf;
@@ -6505,11 +6551,11 @@ fn freeze_expanded_pair_tiled(
     arena.set_region_state(c1, STATE_FROZEN, time);
 
     let s2 = arena.tree_slot[i2];
-    if s2 < PAUSED_TAG {
+    if is_real_tree_slot(s2) {
         arena.unlink_from_tree_list(c2);
-        arena.release_tree_slot(c2, NONE_U32);
+        arena.release_tree_slot(c2, NO_TREE_SLOT);
     } else {
-        arena.tree_slot[i2] = NONE_U32;
+        arena.tree_slot[i2] = NO_TREE_SLOT;
     }
     arena.match_region[i2] = c1;
     arena.match_my_leaf[i2] = v_leaf;
@@ -6728,8 +6774,9 @@ pub(crate) fn build_dual_certificate_tiled(
         }
     }
 
-    let mut active_parent = vec![NONE_U32; n_regions];
-    for (r, slot) in active_parent.iter_mut().enumerate() {
+    let mut blossom_duals = Vec::new();
+    let mut member_stack: Vec<u32> = Vec::new();
+    for r in 0..n_regions {
         if !arena.is_blossom(r as u32)
             || arena.state[r] == STATE_DEAD
             || arena.radius_offset[r] <= 0
@@ -6741,18 +6788,6 @@ pub(crate) fn build_dual_certificate_tiled(
             && (arena.state[p as usize] == STATE_DEAD || arena.radius_offset[p as usize] <= 0)
         {
             p = arena.parent_blossom[p as usize];
-        }
-        *slot = p;
-    }
-
-    let mut blossom_duals = Vec::new();
-    let mut member_stack: Vec<u32> = Vec::new();
-    for (r, &p) in active_parent.iter().enumerate() {
-        if !arena.is_blossom(r as u32)
-            || arena.state[r] == STATE_DEAD
-            || arena.radius_offset[r] <= 0
-        {
-            continue;
         }
         let parent_id = if p == NONE_U32 {
             BlossomId::NONE
@@ -7436,8 +7471,8 @@ mod tests {
         let mut cur = arena.tree_head[tid1 as usize];
         while cur != NONE_U32 {
             list1.push(cur);
-            let slot = arena.tree_slot[cur as usize];
-            cur = arena.tree_slots[slot as usize].tree_next;
+            let slot = real_tree_slot_index(arena.tree_slot[cur as usize]);
+            cur = arena.tree_slots[slot].tree_next;
         }
         assert_eq!(list1, vec![a, c]);
 
@@ -7446,28 +7481,28 @@ mod tests {
         arena.live_blossoms = 0;
         arena.unreclaimed_dead_blossoms = 1;
 
-        let slot_a = arena.tree_slot[a as usize] as usize;
+        let slot_a = real_tree_slot_index(arena.tree_slot[a as usize]);
         let saved_next_a = arena.tree_slots[slot_a].tree_next;
         arena.tree_slots[slot_a].tree_next = b;
 
         arena.gc_dead_blossoms();
 
-        let slot_a2 = arena.tree_slot[a as usize] as usize;
+        let slot_a2 = real_tree_slot_index(arena.tree_slot[a as usize]);
         assert_eq!(arena.tree_slots[slot_a2].tree_next, NONE_U32);
         assert_eq!(saved_next_a, c);
-        assert_eq!(arena.tree_slot[b as usize], NONE_U32);
+        assert!(is_no_tree_slot(arena.tree_slot[b as usize]));
 
         let mut list2 = Vec::new();
         let mut cur2 = arena.tree_head[tid2 as usize];
         while cur2 != NONE_U32 {
             list2.push(cur2);
-            let slot = arena.tree_slot[cur2 as usize];
-            cur2 = arena.tree_slots[slot as usize].tree_next;
+            let slot = real_tree_slot_index(arena.tree_slot[cur2 as usize]);
+            cur2 = arena.tree_slots[slot].tree_next;
         }
         assert_eq!(list2, vec![d, e]);
         assert!(arena.free_blossom_ids.contains(&b));
-        let slot_d = arena.tree_slot[d as usize] as usize;
-        let slot_e = arena.tree_slot[e as usize] as usize;
+        let slot_d = real_tree_slot_index(arena.tree_slot[d as usize]);
+        let slot_e = real_tree_slot_index(arena.tree_slot[e as usize]);
         assert_eq!(arena.tree_slots[slot_d].tree_prev, NONE_U32);
         assert_eq!(arena.tree_slots[slot_d].tree_next, e);
         assert_eq!(arena.tree_slots[slot_e].tree_prev, d);
@@ -7485,10 +7520,10 @@ mod tests {
 
         arena.unlink_from_tree_list(n1);
         assert_eq!(arena.tree_head[tid3 as usize], n0);
-        let s0 = arena.tree_slot[n0 as usize] as usize;
-        let s1 = arena.tree_slot[n1 as usize] as usize;
-        let s2 = arena.tree_slot[n2 as usize] as usize;
-        let s3 = arena.tree_slot[n3 as usize] as usize;
+        let s0 = real_tree_slot_index(arena.tree_slot[n0 as usize]);
+        let s1 = real_tree_slot_index(arena.tree_slot[n1 as usize]);
+        let s2 = real_tree_slot_index(arena.tree_slot[n2 as usize]);
+        let s3 = real_tree_slot_index(arena.tree_slot[n3 as usize]);
         assert_eq!(arena.tree_slots[s0].tree_prev, NONE_U32);
         assert_eq!(arena.tree_slots[s0].tree_next, n2);
         assert_eq!(arena.tree_slots[s2].tree_prev, n0);
@@ -7615,19 +7650,19 @@ mod tests {
         );
 
         assert_eq!(arena.state[b as usize], STATE_DEAD);
-        assert_eq!(arena.tree_slot[b as usize], NONE_U32);
+        assert!(is_no_tree_slot(arena.tree_slot[b as usize]));
         assert_eq!(arena.state[c1 as usize], STATE_FROZEN);
         assert_eq!(arena.state[c2 as usize], STATE_FROZEN);
-        assert_eq!(arena.tree_slot[c1 as usize], NONE_U32);
-        assert_eq!(arena.tree_slot[c2 as usize], NONE_U32);
+        assert!(is_no_tree_slot(arena.tree_slot[c1 as usize]));
+        assert!(is_no_tree_slot(arena.tree_slot[c2 as usize]));
 
         let mut forward = Vec::new();
         let mut cur = arena.tree_head[tid as usize];
         let mut prev = NONE_U32;
         while cur != NONE_U32 {
             let slot = arena.tree_slot[cur as usize];
-            assert!(slot < PAUSED_TAG);
-            let s = &arena.tree_slots[slot as usize];
+            assert!(is_real_tree_slot(slot));
+            let s = &arena.tree_slots[real_tree_slot_index(slot)];
             assert_eq!(s.in_tree_list, tid);
             assert_eq!(s.tree_prev, prev);
             forward.push(cur);
@@ -7646,7 +7681,7 @@ mod tests {
         while cur_back != NONE_U32 {
             backward.push(cur_back);
             let slot = arena.tree_slot[cur_back as usize];
-            cur_back = arena.tree_slots[slot as usize].tree_prev;
+            cur_back = arena.tree_slots[real_tree_slot_index(slot)].tree_prev;
         }
         backward.reverse();
         assert_eq!(backward, forward);
@@ -8527,5 +8562,93 @@ mod tests {
             &cert,
         )
         .expect("valid open cert after solver-only drops");
+    }
+
+    #[test]
+    fn merge_shared_tiles_skips_tree_slot_when_no_paused_and_zero_inits_when_paused() {
+        let w = 64u32;
+        let h = 32u32;
+        let topo = Topology::PlanarGrid2D {
+            width: w,
+            height: h,
+            boundary_mode: BoundaryMode::Free,
+        };
+        let grid = ImplicitGrid::new(topo).expect("grid");
+        let cfg = SolverConfig {
+            parallel_threads: 2,
+            tile_grid: Some((2, 1)),
+            enable_dist1_prematch: true,
+            verify_certificate_debug: true,
+            ..SolverConfig::default()
+        };
+        let left_rect = TileRect {
+            x0: 0,
+            x1: 32,
+            y0: 0,
+            y1: 32,
+        };
+        let right_rect = TileRect {
+            x0: 32,
+            x1: 64,
+            y0: 0,
+            y1: 32,
+        };
+
+        {
+            let mut global = GlobalNodeArena::new(w, h);
+            let raw = global.as_raw();
+            let left = solve_leaf_tile_shared::<false, false, true>(
+                &grid,
+                &cfg,
+                None,
+                left_rect,
+                &[4 * w + 4, 4 * w + 5, 16 * w + 10, 16 * w + 11],
+                raw,
+            )
+            .expect("left");
+            let right = solve_leaf_tile_shared::<false, false, true>(
+                &grid,
+                &cfg,
+                None,
+                right_rect,
+                &[8 * w + 40, 8 * w + 41, 20 * w + 50, 20 * w + 51],
+                raw,
+            )
+            .expect("right");
+            assert!(left.paused_trees.is_empty());
+            assert!(right.paused_trees.is_empty());
+            let merged = merge_shared_tiles(left, right, raw, ParallelExecutor::SpinPool, 1);
+            assert!(merged.paused_trees.is_empty());
+            assert!(merged.tree_slot.is_empty());
+            assert_eq!(merged.tree_slot.capacity(), 0);
+            assert!(global.frozen_excess.get_mut().iter().all(|&x| x == 0));
+        }
+
+        {
+            let mut global = GlobalNodeArena::new(w, h);
+            let raw = global.as_raw();
+            let left = solve_leaf_tile_shared::<false, false, true>(
+                &grid,
+                &cfg,
+                None,
+                left_rect,
+                &[12 * w + 31],
+                raw,
+            )
+            .expect("left paused");
+            let right = solve_leaf_tile_shared::<false, false, true>(
+                &grid,
+                &cfg,
+                None,
+                right_rect,
+                &[12 * w + 32],
+                raw,
+            )
+            .expect("right paused");
+            let merged = merge_shared_tiles(left, right, raw, ParallelExecutor::SpinPool, 1);
+            assert_eq!(merged.paused_trees.len(), 2);
+            assert_eq!(merged.tree_slot.len(), merged.state.len());
+            assert!(merged.tree_slot.iter().all(|&x| x == NO_TREE_SLOT));
+        }
     }
 }
