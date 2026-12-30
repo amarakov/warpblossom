@@ -461,7 +461,23 @@ impl CsrGraph {
         let ui = u as usize;
         let lo = self.row_ptr[ui] as usize;
         let hi = self.row_ptr[ui + 1] as usize;
-        if hi > lo + 1 {
+        let deg = hi - lo;
+        if deg > 32 {
+            let mut tmp: Vec<(AdjEntry, u32, u32)> = (lo..hi)
+                .map(|s| (self.adj[s], self.adj_edge_id[s], self.adj_rev_slot[s]))
+                .collect();
+            tmp.sort_unstable_by_key(|&(entry, eid, _rev)| (entry.w_2x, entry.to(), eid));
+            for (off, (entry, eid, rev)) in tmp.into_iter().enumerate() {
+                let slot = lo + off;
+                self.adj[slot] = entry;
+                self.adj_edge_id[slot] = eid;
+                self.adj_rev_slot[slot] = rev;
+            }
+            for slot in lo..hi {
+                self.update_slot_backrefs(u, slot);
+            }
+        } else if deg > 1 {
+            let mut moved = false;
             for i in (lo + 1)..hi {
                 let entry = self.adj[i];
                 let eid = self.adj_edge_id[i];
@@ -477,14 +493,18 @@ impl CsrGraph {
                     self.adj[pos] = prev_e;
                     self.adj_edge_id[pos] = prev_eid;
                     self.adj_rev_slot[pos] = self.adj_rev_slot[pos - 1];
-                    self.update_slot_backrefs(u, pos);
                     pos -= 1;
                 }
                 if pos != i {
                     self.adj[pos] = entry;
                     self.adj_edge_id[pos] = eid;
                     self.adj_rev_slot[pos] = rev;
-                    self.update_slot_backrefs(u, pos);
+                    moved = true;
+                }
+            }
+            if moved {
+                for slot in lo..hi {
+                    self.update_slot_backrefs(u, slot);
                 }
             }
         }
@@ -519,7 +539,6 @@ impl CsrGraph {
             self.adj[pos] = prev_e;
             self.adj_edge_id[pos] = prev_eid;
             self.adj_rev_slot[pos] = self.adj_rev_slot[pos - 1];
-            self.update_slot_backrefs(u, pos);
             pos -= 1;
         }
         if pos == slot {
@@ -532,7 +551,6 @@ impl CsrGraph {
                 self.adj[pos] = next_e;
                 self.adj_edge_id[pos] = next_eid;
                 self.adj_rev_slot[pos] = self.adj_rev_slot[pos + 1];
-                self.update_slot_backrefs(u, pos);
                 pos += 1;
             }
         }
@@ -540,10 +558,14 @@ impl CsrGraph {
             self.adj[pos] = entry;
             self.adj_edge_id[pos] = eid;
             self.adj_rev_slot[pos] = rev;
-            self.update_slot_backrefs(u, pos);
+            let (s_lo, s_hi) = if pos < slot { (pos, slot) } else { (slot, pos) };
+            for s in s_lo..=s_hi {
+                self.update_slot_backrefs(u, s);
+            }
         }
     }
 
+    #[doc(hidden)]
     #[inline]
     pub fn dirty_row_count(&self) -> u32 {
         self.dirty_row_total
@@ -601,9 +623,18 @@ impl CsrGraph {
         let mut min_w = self.bnd_weight_2x[ui];
         let lo = self.row_ptr[ui] as usize;
         let hi = self.row_ptr[ui + 1] as usize;
-        for entry in &self.adj[lo..hi] {
-            if entry.w_2x < min_w {
-                min_w = entry.w_2x;
+        if lo < hi {
+            if self.is_row_sorted(ui) {
+                let first_w = self.adj[lo].w_2x;
+                if first_w < min_w {
+                    min_w = first_w;
+                }
+            } else {
+                for entry in &self.adj[lo..hi] {
+                    if entry.w_2x < min_w {
+                        min_w = entry.w_2x;
+                    }
+                }
             }
         }
         self.min_inc_w2x[ui] = min_w;
@@ -799,6 +830,14 @@ const fn unpack_shrink_event(packed: u64) -> (u32, u32) {
     ((packed >> 31) as u32, (packed & SLOT_MASK) as u32)
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ObsBfsMode {
+    PositiveOnly,
+    StrictHopDag,
+    ZeroSuffixSimple,
+    UnrestrictedXorCancel,
+}
+
 #[derive(Clone, Copy, Debug)]
 struct ObsBfsState {
     node: u32,
@@ -829,6 +868,7 @@ struct DijkScratch {
     bfs_queue: VecDeque<u32>,
     bfs_states: Vec<ObsBfsState>,
     bfs_seen: HashSet<(u32, u64)>,
+    cancel_edges: Vec<u32>,
     in_path: Vec<u8>,
     dfs_frames: Vec<ZeroDfsFrame>,
 }
@@ -847,16 +887,21 @@ impl DijkScratch {
             bfs_queue: VecDeque::new(),
             bfs_states: Vec::new(),
             bfs_seen: HashSet::new(),
+            cancel_edges: Vec::new(),
             in_path: Vec::new(),
             dfs_frames: Vec::new(),
         }
     }
 
     #[inline]
-    fn ensure_fallback_buffers(&mut self, num_nodes: usize) {
+    fn ensure_rev_dist(&mut self, num_nodes: usize) {
         if self.rev_dist.is_empty() {
             self.rev_dist.resize(num_nodes, u32::MAX);
         }
+    }
+
+    #[inline]
+    fn ensure_hops(&mut self, num_nodes: usize) {
         if self.hops.is_empty() {
             self.hops.resize(num_nodes, u32::MAX);
         }
@@ -874,10 +919,15 @@ impl DijkScratch {
 struct CsrArena {
     num_defects: u32,
     dead_blossoms: u32,
+    dead_pool_entries: usize,
+    live_pool_entries: usize,
+    last_compact_verts: usize,
     nodes_hot: Vec<NodeHot>,
     nodes_cold: Vec<NodeCold>,
     regions_hot: Vec<RegionHot>,
     leaf_node: Vec<u32>,
+    leaf_blossom_touched: Vec<u8>,
+    blossom_touched_leaves: Vec<u32>,
     parent_blossom: Vec<u32>,
     uf_top: Vec<u32>,
     uf_offset: Vec<i32>,
@@ -927,10 +977,15 @@ impl CsrArena {
         Self {
             num_defects: 0,
             dead_blossoms: 0,
+            dead_pool_entries: 0,
+            live_pool_entries: 0,
+            last_compact_verts: 0,
             nodes_hot: vec![NodeHot::empty(); num_nodes],
             nodes_cold: vec![NodeCold::empty(); num_nodes],
             regions_hot: Vec::new(),
             leaf_node: Vec::new(),
+            leaf_blossom_touched: Vec::new(),
+            blossom_touched_leaves: Vec::new(),
             parent_blossom: Vec::new(),
             uf_top: Vec::new(),
             uf_offset: Vec::new(),
@@ -999,8 +1054,13 @@ impl CsrArena {
         }
         self.num_defects = 0;
         self.dead_blossoms = 0;
+        self.dead_pool_entries = 0;
+        self.live_pool_entries = 0;
+        self.last_compact_verts = 0;
         self.regions_hot.clear();
         self.leaf_node.clear();
+        self.leaf_blossom_touched.clear();
+        self.blossom_touched_leaves.clear();
         self.parent_blossom.clear();
         self.uf_top.clear();
         self.uf_offset.clear();
@@ -1057,6 +1117,9 @@ impl CsrArena {
         self.regions_hot
             .push(RegionHot::new(init_state, init_radius_offset, init_tree_id));
         self.leaf_node.push(leaf);
+        if leaf != NONE_U32 {
+            self.leaf_blossom_touched.push(0);
+        }
         self.parent_blossom.push(NONE_U32);
         self.uf_top.push(NONE_U32);
         self.uf_offset.push(0);
@@ -1307,14 +1370,19 @@ impl CsrArena {
 
     #[inline]
     fn maybe_compact_dead_blossoms(&mut self) {
-        let dead = self.dead_blossoms as usize;
-        if dead < 64 {
+        let dead_b = self.dead_blossoms as usize;
+        if dead_b == 0 {
             return;
         }
-        let total_blossoms = self.regions_hot.len().saturating_sub(self.num_defects as usize);
-        debug_assert!(dead <= total_blossoms);
-        let live_blossoms = total_blossoms - dead;
-        if dead >= live_blossoms.max(64) {
+        let dead_p = self.dead_pool_entries;
+        let vert_b_floor = self.last_compact_verts >> 5;
+        let vert_p_floor = self.last_compact_verts >> 3;
+        let total_b = self.regions_hot.len().saturating_sub(self.num_defects as usize);
+        debug_assert!(dead_b <= total_b);
+        let live_b = total_b - dead_b;
+        let blossom_thresh = live_b.max(64).max(vert_b_floor);
+        let pool_thresh = self.live_pool_entries.max(256).max(vert_p_floor);
+        if dead_b >= blossom_thresh || dead_p >= pool_thresh {
             self.compact_dead_blossoms();
         }
     }
@@ -1325,15 +1393,15 @@ impl CsrArena {
         if old_n <= n_def || self.dead_blossoms == 0 {
             return;
         }
+        debug_assert_eq!(self.leaf_blossom_touched.len(), n_def);
 
+        let n_old_blossoms = old_n - n_def;
         let mut remap = std::mem::take(&mut self.dfs_stack);
         remap.clear();
-        remap.resize(old_n, NONE_U32);
-        for (r, slot) in remap.iter_mut().enumerate().take(n_def) {
-            *slot = r as u32;
-        }
+        remap.resize(n_old_blossoms, NONE_U32);
         let mut new_n = n_def;
-        for (r, slot) in remap.iter_mut().enumerate().take(old_n).skip(n_def) {
+        for (off, slot) in remap.iter_mut().enumerate() {
+            let r = n_def + off;
             if self.regions_hot[r].state() != STATE_DEAD {
                 *slot = new_n as u32;
                 new_n += 1;
@@ -1343,52 +1411,29 @@ impl CsrArena {
         }
         debug_assert_eq!(self.dead_blossoms as usize, old_n - new_n);
 
-        for r in 0..n_def {
-            let old_pb = self.parent_blossom[r];
-            let new_pb = if old_pb == NONE_U32 {
-                NONE_U32
+        let map_id = |id: u32, remap: &[u32]| -> u32 {
+            let idx = id as usize;
+            if idx < n_def {
+                id
             } else {
-                let np = remap[old_pb as usize];
-                debug_assert!(np != NONE_U32);
-                np
-            };
-            let mut rh = self.regions_hot[r];
-            if new_pb != NONE_U32 {
-                rh.match_region = NONE_U32;
-            } else if rh.match_region != NONE_U32 && rh.match_region != BOUNDARY_SENTINEL {
-                let nm = remap[rh.match_region as usize];
-                debug_assert!(nm != NONE_U32);
-                rh.match_region = nm;
+                remap[idx - n_def]
             }
-            rh.set_tree_id(NONE_TREE);
-            self.regions_hot[r] = rh;
-            self.parent_blossom[r] = new_pb;
-            self.uf_top[r] = NONE_U32;
-            self.uf_offset[r] = 0;
-            self.tree_parent[r] = NONE_U32;
-            self.parent_my_leaf[r] = NONE_U32;
-            self.parent_peer_leaf[r] = NONE_U32;
-            self.parent_obs[r] = 0;
-            self.tree_next[r] = NONE_U32;
-            self.in_tree_list[r] = NONE_U32;
-            self.shrink_gen[r] = 0;
-            self.lca_stamp[r] = 0;
-            self.peel_stamp[r] = 0;
-        }
+        };
 
         let mut pool_write = 0usize;
-        for r in n_def..old_n {
-            let new_r_u32 = remap[r];
+        for off in 0..n_old_blossoms {
+            let new_r_u32 = remap[off];
             if new_r_u32 == NONE_U32 {
                 continue;
             }
+            let r = n_def + off;
             let new_r = new_r_u32 as usize;
             debug_assert!(new_r <= r);
             let old_pb = self.parent_blossom[r];
             let new_pb = if old_pb == NONE_U32 {
                 NONE_U32
             } else {
-                let np = remap[old_pb as usize];
+                let np = map_id(old_pb, &remap);
                 debug_assert!(np != NONE_U32);
                 np
             };
@@ -1396,9 +1441,13 @@ impl CsrArena {
             if new_pb != NONE_U32 {
                 rh.match_region = NONE_U32;
             } else if rh.match_region != NONE_U32 && rh.match_region != BOUNDARY_SENTINEL {
-                let nm = remap[rh.match_region as usize];
+                let old_m = rh.match_region;
+                let nm = map_id(old_m, &remap);
                 debug_assert!(nm != NONE_U32);
                 rh.match_region = nm;
+                if (old_m as usize) < n_def {
+                    self.regions_hot[old_m as usize].match_region = new_r_u32;
+                }
             }
             rh.set_tree_id(NONE_TREE);
             self.regions_hot[new_r] = rh;
@@ -1428,9 +1477,12 @@ impl CsrArena {
             debug_assert!(dst <= s);
             for i in 0..l {
                 let old_c = self.blossom_children_pool[s + i];
-                let new_c = remap[old_c as usize];
+                let new_c = map_id(old_c, &remap);
                 debug_assert!(new_c != NONE_U32);
                 self.blossom_children_pool[dst + i] = new_c;
+                if (new_c as usize) < n_def {
+                    self.parent_blossom[new_c as usize] = new_r_u32;
+                }
             }
             if dst != s {
                 for i in 0..l {
@@ -1441,6 +1493,7 @@ impl CsrArena {
             self.blossom_span[new_r] = (dst as u32, len);
             pool_write += l;
         }
+        debug_assert_eq!(pool_write, self.live_pool_entries);
 
         self.regions_hot.truncate(new_n);
         self.leaf_node.truncate(new_n);
@@ -1465,23 +1518,50 @@ impl CsrArena {
         self.blossom_children_pool.truncate(pool_write);
         self.blossom_edges_pool.truncate(pool_write);
         self.blossom_edges_obs_pool.truncate(pool_write);
-        self.lca_epoch = 0;
-        self.peel_epoch = 0;
+
+        let pool_shrink_thresh = pool_write.max(4096).saturating_mul(4);
+        let pool_target_cap = pool_write.max(2048).saturating_mul(2);
+        if self.blossom_children_pool.capacity() > pool_shrink_thresh {
+            self.blossom_children_pool.shrink_to(pool_target_cap);
+        }
+        if self.blossom_edges_pool.capacity() > pool_shrink_thresh {
+            self.blossom_edges_pool.shrink_to(pool_target_cap);
+        }
+        if self.blossom_edges_obs_pool.capacity() > pool_shrink_thresh {
+            self.blossom_edges_obs_pool.shrink_to(pool_target_cap);
+        }
+
         self.dead_blossoms = 0;
+        self.dead_pool_entries = 0;
         self.tree_root_region.clear();
         self.tree_head.clear();
         self.event_queue.clear();
 
         for r in &mut self.retained_mates {
-            let nr = remap[*r as usize];
+            let nr = map_id(*r, &remap);
             debug_assert!(nr != NONE_U32);
             *r = nr;
         }
 
+        let new_live_blossoms = new_n - n_def;
         remap.clear();
+        if remap.capacity() > new_live_blossoms.max(4096).saturating_mul(4) {
+            remap.shrink_to(new_live_blossoms.max(2048).saturating_mul(2));
+        }
         self.dfs_stack = remap;
 
-        for r in 0..new_n {
+        let n_touched_leaves = self.blossom_touched_leaves.len();
+        for idx in 0..n_touched_leaves {
+            let l = self.blossom_touched_leaves[idx] as usize;
+            self.uf_top[l] = NONE_U32;
+            self.uf_offset[l] = 0;
+            if self.parent_blossom[l] != NONE_U32 {
+                self.regions_hot[l].match_region = NONE_U32;
+            }
+        }
+
+        let mut touched_verts = 0usize;
+        for r in n_def..new_n {
             let mut v = self.owned_head[r];
             if v == NONE_U32 {
                 continue;
@@ -1495,9 +1575,39 @@ impl CsrArena {
                     top_owner: top,
                     frozen_excess: fe,
                 };
+                touched_verts += 1;
                 v = self.nodes_cold[vi].vert_next;
             }
         }
+
+        let mut write_leaf = 0usize;
+        for idx in 0..n_touched_leaves {
+            let l_u32 = self.blossom_touched_leaves[idx];
+            let l = l_u32 as usize;
+            let mut v = self.owned_head[l];
+            if v != NONE_U32 {
+                let (top, reg_off) = self.resolve_region(l_u32);
+                while v != NONE_U32 {
+                    let vi = v as usize;
+                    debug_assert_eq!(self.nodes_cold[vi].owner, l_u32);
+                    let fe = self.nodes_cold[vi].base_excess + reg_off;
+                    self.nodes_hot[vi] = NodeHot {
+                        top_owner: top,
+                        frozen_excess: fe,
+                    };
+                    touched_verts += 1;
+                    v = self.nodes_cold[vi].vert_next;
+                }
+            }
+            if self.parent_blossom[l] != NONE_U32 {
+                self.blossom_touched_leaves[write_leaf] = l_u32;
+                write_leaf += 1;
+            } else {
+                self.leaf_blossom_touched[l] = 0;
+            }
+        }
+        self.blossom_touched_leaves.truncate(write_leaf);
+        self.last_compact_verts = touched_verts;
 
         #[cfg(debug_assertions)]
         {
@@ -1511,6 +1621,15 @@ impl CsrArena {
                         m == NONE_U32 || m == BOUNDARY_SENTINEL || (m as usize) < new_n
                     );
                 }
+                let ut = self.uf_top[r];
+                debug_assert!(
+                    ut == NONE_U32
+                        || ((ut as usize) < new_n
+                            && self.regions_hot[ut as usize].state() < STATE_DEAD)
+                );
+                if r < n_def && pb != NONE_U32 {
+                    debug_assert_eq!(self.leaf_blossom_touched[r], 1);
+                }
             }
             for v in 0..self.nodes_hot.len() {
                 let top = self.nodes_hot[v].top_owner;
@@ -1521,6 +1640,14 @@ impl CsrArena {
                 );
                 let ow = self.nodes_cold[v].owner;
                 debug_assert!(ow == NONE_U32 || (ow as usize) < new_n);
+                if top != NONE_U32 {
+                    let (real_top, reg_off) = self.resolve_region_readonly(ow);
+                    debug_assert_eq!(top, real_top);
+                    debug_assert_eq!(
+                        self.nodes_hot[v].frozen_excess,
+                        self.nodes_cold[v].base_excess + reg_off
+                    );
+                }
             }
         }
     }
@@ -1695,21 +1822,37 @@ impl CsrSolver {
         self.weight_undo_log.len()
     }
 
+    #[doc(hidden)]
     #[inline]
     pub fn arena_region_len(&self) -> usize {
         self.arena.regions_hot.len()
     }
 
+    #[doc(hidden)]
     #[inline]
     pub fn arena_blossom_pool_len(&self) -> usize {
         self.arena.blossom_children_pool.len()
     }
 
+    #[doc(hidden)]
+    #[inline]
+    pub fn arena_blossom_pool_capacity(&self) -> usize {
+        self.arena.blossom_children_pool.capacity()
+    }
+
+    #[doc(hidden)]
+    #[inline]
+    pub fn arena_dfs_stack_capacity(&self) -> usize {
+        self.arena.dfs_stack.capacity()
+    }
+
+    #[doc(hidden)]
     #[inline]
     pub fn arena_dead_blossoms(&self) -> u32 {
         self.arena.dead_blossoms
     }
 
+    #[doc(hidden)]
     #[inline]
     pub fn has_dijkstra_scratch(&self) -> bool {
         self.arena.dijk_scratch.is_some()
@@ -2111,7 +2254,6 @@ impl CsrSolver {
         }
 
         if self.arena.peel_list.is_empty() {
-            self.arena.maybe_compact_dead_blossoms();
             self.has_live_solution = true;
             wstats.elapsed_ns = start_instant.elapsed().as_nanos() as u64;
             return Ok(wstats);
@@ -2725,8 +2867,12 @@ fn dissolve_top_region(arena: &mut CsrArena, root_r: u32) {
         }
         arena.owned_head[si] = NONE_U32;
         if sub >= arena.num_defects {
+            let (start, len) = arena.blossom_span[si];
             if arena.regions_hot[si].state() != STATE_DEAD {
+                let span_len = len as usize;
                 arena.dead_blossoms += 1;
+                arena.dead_pool_entries += span_len;
+                arena.live_pool_entries = arena.live_pool_entries.saturating_sub(span_len);
             }
             arena.regions_hot[si] = RegionHot::new(STATE_DEAD, 0, NONE_TREE);
             arena.parent_blossom[si] = NONE_U32;
@@ -2737,7 +2883,6 @@ fn dissolve_top_region(arena: &mut CsrArena, root_r: u32) {
             arena.match_peer_leaf[si] = NONE_U32;
             arena.match_obs[si] = 0;
             arena.tree_parent[si] = NONE_U32;
-            let (start, len) = arena.blossom_span[si];
             let s = start as usize;
             let l = len as usize;
             for i in 0..l {
@@ -3710,6 +3855,7 @@ fn shrink_blossom(
         arena.blossom_edges_obs_pool.push(arena.new_edges_obs[i]);
     }
     arena.blossom_span[bi] = (pool_start, cycle_len as u32);
+    arena.live_pool_entries += cycle_len;
 
     let li = lca as usize;
     arena.tree_parent[bi] = arena.tree_parent_top(lca);
@@ -3734,6 +3880,10 @@ fn shrink_blossom(
     for i in 0..cycle_len {
         let c = arena.blossom_children_pool[s + i];
         let ci = c as usize;
+        if c < arena.num_defects && arena.leaf_blossom_touched[ci] == 0 {
+            arena.leaf_blossom_touched[ci] = 1;
+            arena.blossom_touched_leaves.push(c);
+        }
         if arena.regions_hot[ci].state() == STATE_MINUS {
             arena.requeue_regions.push(c);
         }
@@ -3769,12 +3919,15 @@ fn expand_blossom(
     let mate_peer_leaf = arena.match_peer_leaf[bi];
     let mate_obs = arena.match_obs[bi];
 
+    let (start, len) = arena.blossom_span[bi];
     if arena.regions_hot[bi].state() != STATE_DEAD {
+        let span_len = len as usize;
         arena.dead_blossoms += 1;
+        arena.dead_pool_entries += span_len;
+        arena.live_pool_entries = arena.live_pool_entries.saturating_sub(span_len);
     }
     arena.set_region_state(b, STATE_DEAD, time);
 
-    let (start, len) = arena.blossom_span[bi];
     let s = start as usize;
     let m = len as usize;
 
@@ -4358,7 +4511,7 @@ fn run_obs_bfs_phase(
     v_opt: Option<u32>,
     target_u64: u64,
     target_obs: u64,
-    strict_hop_dag: bool,
+    mode: ObsBfsMode,
     out: &mut Vec<CsrMatchedEdge>,
 ) -> bool {
     scratch.bfs_queue.clear();
@@ -4382,7 +4535,6 @@ fn run_obs_bfs_phase(
         let xi = x as usize;
         let dx_u32 = scratch.dist[xi];
         let dx = u64::from(dx_u32);
-        let hx = scratch.hops[xi];
 
         match v_opt {
             Some(tv) => {
@@ -4417,27 +4569,34 @@ fn run_obs_bfs_phase(
                 continue;
             }
             if ew == 0 {
-                if strict_hop_dag {
-                    if scratch.hops[yi] <= hx {
+                match mode {
+                    ObsBfsMode::PositiveOnly => {
                         continue;
                     }
-                } else {
-                    let mut p = s_idx;
-                    let mut repeats = false;
-                    while p != NONE_U32 {
-                        let pst = scratch.bfs_states[p as usize];
-                        if scratch.dist[pst.node as usize] != dx_u32 {
-                            break;
+                    ObsBfsMode::StrictHopDag => {
+                        if scratch.hops[yi] <= scratch.hops[xi] {
+                            continue;
                         }
-                        if pst.node == y {
-                            repeats = true;
-                            break;
+                    }
+                    ObsBfsMode::ZeroSuffixSimple => {
+                        let mut p = s_idx;
+                        let mut repeats = false;
+                        while p != NONE_U32 {
+                            let pst = scratch.bfs_states[p as usize];
+                            if scratch.dist[pst.node as usize] != dx_u32 {
+                                break;
+                            }
+                            if pst.node == y {
+                                repeats = true;
+                                break;
+                            }
+                            p = pst.parent_idx;
                         }
-                        p = pst.parent_idx;
+                        if repeats {
+                            continue;
+                        }
                     }
-                    if repeats {
-                        continue;
-                    }
+                    ObsBfsMode::UnrestrictedXorCancel => {}
                 }
             }
             let eid = graph.adj_edge_id[lo + off];
@@ -4460,11 +4619,35 @@ fn run_obs_bfs_phase(
         if is_bnd {
             out.push(CsrMatchedEdge::Boundary(end_node));
         }
-        let mut cur = goal_idx;
-        while cur != 0 {
-            let st = scratch.bfs_states[cur as usize];
-            out.push(CsrMatchedEdge::Edge(st.prev_eid));
-            cur = st.parent_idx;
+        if mode == ObsBfsMode::UnrestrictedXorCancel {
+            scratch.cancel_edges.clear();
+            let mut cur = goal_idx;
+            while cur != 0 {
+                let st = scratch.bfs_states[cur as usize];
+                scratch.cancel_edges.push(st.prev_eid);
+                cur = st.parent_idx;
+            }
+            scratch.cancel_edges.sort_unstable();
+            let len = scratch.cancel_edges.len();
+            let mut i = 0usize;
+            while i < len {
+                let eid = scratch.cancel_edges[i];
+                let mut j = i + 1;
+                while j < len && scratch.cancel_edges[j] == eid {
+                    j += 1;
+                }
+                if ((j - i) & 1) == 1 {
+                    out.push(CsrMatchedEdge::Edge(eid));
+                }
+                i = j;
+            }
+        } else {
+            let mut cur = goal_idx;
+            while cur != 0 {
+                let st = scratch.bfs_states[cur as usize];
+                out.push(CsrMatchedEdge::Edge(st.prev_eid));
+                cur = st.parent_idx;
+            }
         }
         true
     } else {
@@ -4512,9 +4695,17 @@ fn run_obs_zero_dfs_phase(
         if frame.slot_cursor == lo {
             match v_opt {
                 Some(tv) => {
-                    if x == tv && frame.obs == target_obs {
-                        found = true;
-                        break;
+                    if x == tv {
+                        if frame.obs == target_obs {
+                            found = true;
+                            break;
+                        }
+                        scratch.in_path[xi] = 0;
+                        if frame.entered_positive_layer {
+                            scratch.bfs_seen.insert((x, frame.obs));
+                        }
+                        scratch.dfs_frames.pop();
+                        continue;
                     }
                 }
                 None => {
@@ -4606,7 +4797,7 @@ fn extract_pair_edges_exact_obs_fallback(
 ) -> Result<(), WarpError> {
     let n_nodes = graph.num_nodes as usize;
     let target_u64 = u64::from(target_weight);
-    scratch.ensure_fallback_buffers(n_nodes);
+    scratch.ensure_rev_dist(n_nodes);
     scratch.rev_touched.clear();
     scratch.heap.clear();
 
@@ -4653,6 +4844,7 @@ fn extract_pair_edges_exact_obs_fallback(
         return Err(WarpError::CertificateInvalid);
     }
 
+    let mut saw_zero_weight_sp_edge = false;
     while let Some((rd, x)) = scratch.heap.pop_min() {
         let xi = x as usize;
         if rd > scratch.rev_dist[xi] {
@@ -4667,8 +4859,12 @@ fn extract_pair_edges_exact_obs_fallback(
             if dy == u32::MAX {
                 continue;
             }
-            let nrd_u64 = u64::from(rd) + u64::from((e.w_2x / 2) as u32);
+            let ew = u64::from((e.w_2x / 2) as u32);
+            let nrd_u64 = u64::from(rd) + ew;
             if u64::from(dy) + nrd_u64 <= target_u64 {
+                if ew == 0 && u64::from(dy) + nrd_u64 == target_u64 {
+                    saw_zero_weight_sp_edge = true;
+                }
                 let nrd = nrd_u64 as u32;
                 if nrd < scratch.rev_dist[yi] {
                     if scratch.rev_dist[yi] == u32::MAX {
@@ -4690,73 +4886,99 @@ fn extract_pair_edges_exact_obs_fallback(
         return Err(WarpError::CertificateInvalid);
     }
 
-    scratch.bfs_queue.clear();
-    scratch.hops[u as usize] = 0;
-    scratch.bfs_queue.push_back(u);
-    let mut saw_zero_weight_sp_edge = false;
-    while let Some(x) = scratch.bfs_queue.pop_front() {
-        let xi = x as usize;
-        let dx = u64::from(scratch.dist[xi]);
-        let next_hop = scratch.hops[xi] + 1;
-        let lo = graph.row_ptr[xi] as usize;
-        let hi = graph.row_ptr[xi + 1] as usize;
-        for &e in &graph.adj[lo..hi] {
-            let y = e.to();
-            let yi = y as usize;
-            let rdy = scratch.rev_dist[yi];
-            if rdy == u32::MAX {
-                continue;
-            }
-            let ew = u64::from((e.w_2x / 2) as u32);
-            if dx + ew + u64::from(rdy) == target_u64 {
-                if ew == 0 {
-                    saw_zero_weight_sp_edge = true;
-                }
-                if scratch.hops[yi] == u32::MAX {
-                    scratch.hops[yi] = next_hop;
-                    scratch.bfs_queue.push_back(y);
-                }
-            }
-        }
-    }
-
-    let mut found = run_obs_bfs_phase(
-        graph,
-        scratch,
-        u,
-        v_opt,
-        target_u64,
-        target_obs,
-        true,
-        out,
-    );
-
-    if !found && saw_zero_weight_sp_edge {
-        found = run_obs_bfs_phase(
+    let found = if !saw_zero_weight_sp_edge {
+        run_obs_bfs_phase(
             graph,
             scratch,
             u,
             v_opt,
             target_u64,
             target_obs,
-            false,
+            ObsBfsMode::PositiveOnly,
+            out,
+        )
+    } else {
+        scratch.ensure_hops(n_nodes);
+        scratch.bfs_queue.clear();
+        scratch.hops[u as usize] = 0;
+        scratch.bfs_queue.push_back(u);
+        while let Some(x) = scratch.bfs_queue.pop_front() {
+            let xi = x as usize;
+            let dx = u64::from(scratch.dist[xi]);
+            let next_hop = scratch.hops[xi] + 1;
+            let lo = graph.row_ptr[xi] as usize;
+            let hi = graph.row_ptr[xi + 1] as usize;
+            for &e in &graph.adj[lo..hi] {
+                let y = e.to();
+                let yi = y as usize;
+                let rdy = scratch.rev_dist[yi];
+                if rdy == u32::MAX {
+                    continue;
+                }
+                let ew = u64::from((e.w_2x / 2) as u32);
+                if dx + ew + u64::from(rdy) == target_u64 && scratch.hops[yi] == u32::MAX {
+                    scratch.hops[yi] = next_hop;
+                    scratch.bfs_queue.push_back(y);
+                }
+            }
+        }
+
+        let mut ok = run_obs_bfs_phase(
+            graph,
+            scratch,
+            u,
+            v_opt,
+            target_u64,
+            target_obs,
+            ObsBfsMode::StrictHopDag,
             out,
         );
-    }
+        if !ok {
+            ok = run_obs_bfs_phase(
+                graph,
+                scratch,
+                u,
+                v_opt,
+                target_u64,
+                target_obs,
+                ObsBfsMode::ZeroSuffixSimple,
+                out,
+            );
+        }
+        if !ok {
+            ok = run_obs_zero_dfs_phase(graph, scratch, u, v_opt, target_u64, target_obs, out);
+        }
+        if !ok {
+            ok = run_obs_bfs_phase(
+                graph,
+                scratch,
+                u,
+                v_opt,
+                target_u64,
+                target_obs,
+                ObsBfsMode::UnrestrictedXorCancel,
+                out,
+            );
+        }
+        ok
+    };
 
-    if !found && saw_zero_weight_sp_edge {
-        found = run_obs_zero_dfs_phase(graph, scratch, u, v_opt, target_u64, target_obs, out);
-    }
-
-    for &t in &scratch.rev_touched {
-        let ti = t as usize;
-        scratch.rev_dist[ti] = u32::MAX;
-        scratch.hops[ti] = u32::MAX;
+    if saw_zero_weight_sp_edge {
+        for &t in &scratch.rev_touched {
+            let ti = t as usize;
+            scratch.rev_dist[ti] = u32::MAX;
+            scratch.hops[ti] = u32::MAX;
+        }
+    } else {
+        for &t in &scratch.rev_touched {
+            scratch.rev_dist[t as usize] = u32::MAX;
+        }
     }
     scratch.rev_touched.clear();
     scratch.bfs_queue.clear();
     scratch.bfs_states.clear();
     scratch.bfs_seen.clear();
+    scratch.cancel_edges.clear();
     scratch.dfs_frames.clear();
 
     if found {
@@ -5556,6 +5778,26 @@ mod tests {
             assert_graph_sorted_and_consistent(&g);
             assert_eq!(g.edge_weight(eid), w);
         }
+
+        let mut hub_edges = Vec::new();
+        for i in 1..=40u32 {
+            hub_edges.push(CsrEdgeInput {
+                u: 0,
+                v: i,
+                weight: 41 - i,
+                obs_mask: u64::from(i & 1),
+            });
+        }
+        let mut hub = CsrGraph::build(41, &hub_edges, &[]).expect("hub");
+        assert_graph_sorted_and_consistent(&hub);
+        for eid in 0..40u32 {
+            hub.set_edge_weight_raw_2x(eid, ((eid * 7) % 50) as i32 * 2);
+            hub.mark_row_dirty(0);
+        }
+        hub.resort_row(0);
+        assert_graph_sorted_and_consistent(&hub);
+        hub.recompute_min_inc_w2x(0);
+        assert_eq!(hub.min_inc_w2x[0], 0);
     }
 
     #[test]
@@ -5615,40 +5857,139 @@ mod tests {
 
     #[test]
     fn unit_extract_pair_edges_zero_weight_cycle_and_simple_path_cases() {
+        let edges_pos_diamond = vec![
+            CsrEdgeInput {
+                u: 0,
+                v: 1,
+                weight: 3,
+                obs_mask: 0,
+            },
+            CsrEdgeInput {
+                u: 1,
+                v: 3,
+                weight: 3,
+                obs_mask: 0,
+            },
+            CsrEdgeInput {
+                u: 0,
+                v: 2,
+                weight: 3,
+                obs_mask: 1,
+            },
+            CsrEdgeInput {
+                u: 2,
+                v: 3,
+                weight: 3,
+                obs_mask: 0,
+            },
+        ];
+        let g_pos = CsrGraph::build(4, &edges_pos_diamond, &[]).expect("pos diamond");
+        let mut arena_pos = CsrArena::new(4);
+        let mut out = Vec::new();
+        extract_pair_edges(&g_pos, &mut arena_pos, 0, Some(3), 6, 1, &mut out).expect("pos obs");
+        assert_eq!(out.len(), 2);
+        assert!(arena_pos.dijk_scratch.as_ref().expect("scratch").hops.is_empty());
+
         let edges_trap = vec![
             CsrEdgeInput {
                 u: 0,
                 v: 1,
                 weight: 0,
-                obs_mask: 1,
+                obs_mask: 0b01,
             },
             CsrEdgeInput {
                 u: 1,
+                v: 2,
+                weight: 0,
+                obs_mask: 0b00,
+            },
+            CsrEdgeInput {
+                u: 2,
+                v: 0,
+                weight: 0,
+                obs_mask: 0b00,
+            },
+            CsrEdgeInput {
+                u: 0,
+                v: 3,
+                weight: 5,
+                obs_mask: 0b00,
+            },
+        ];
+        let g_trap = CsrGraph::build(4, &edges_trap, &[]).expect("trap");
+        let mut arena_trap = CsrArena::new(4);
+        out.clear();
+        assert_eq!(
+            extract_pair_edges(&g_trap, &mut arena_trap, 0, Some(3), 5, 0b10, &mut out),
+            Err(WarpError::CertificateInvalid)
+        );
+        assert!(out.is_empty());
+
+        extract_pair_edges(&g_trap, &mut arena_trap, 0, Some(3), 5, 0b01, &mut out)
+            .expect("tier4 cycle obs");
+        assert_eq!(out.len(), 4);
+        let mut trap_obs = 0u64;
+        let mut trap_seen = HashSet::new();
+        for &me in &out {
+            let CsrMatchedEdge::Edge(eid) = me else {
+                panic!("expected edge");
+            };
+            assert!(trap_seen.insert(eid));
+            trap_obs ^= g_trap.edge_obs_mask(eid);
+        }
+        assert_eq!(trap_obs, 0b01);
+
+        let edges_bridge_cancel = vec![
+            CsrEdgeInput {
+                u: 0,
+                v: 1,
+                weight: 5,
+                obs_mask: 0,
+            },
+            CsrEdgeInput {
+                u: 0,
                 v: 2,
                 weight: 0,
                 obs_mask: 0,
             },
             CsrEdgeInput {
                 u: 2,
-                v: 0,
+                v: 3,
+                weight: 0,
+                obs_mask: 1,
+            },
+            CsrEdgeInput {
+                u: 3,
+                v: 4,
                 weight: 0,
                 obs_mask: 0,
             },
             CsrEdgeInput {
-                u: 0,
-                v: 3,
-                weight: 5,
+                u: 4,
+                v: 2,
+                weight: 0,
                 obs_mask: 0,
             },
         ];
-        let g_trap = CsrGraph::build(4, &edges_trap, &[]).expect("trap");
-        let mut arena_trap = CsrArena::new(4);
-        let mut out = Vec::new();
-        assert_eq!(
-            extract_pair_edges(&g_trap, &mut arena_trap, 0, Some(3), 5, 1, &mut out),
-            Err(WarpError::CertificateInvalid)
-        );
-        assert!(out.is_empty());
+        let g_bc = CsrGraph::build(5, &edges_bridge_cancel, &[]).expect("bridge cancel");
+        let mut arena_bc = CsrArena::new(5);
+        out.clear();
+        extract_pair_edges(&g_bc, &mut arena_bc, 0, Some(1), 5, 1, &mut out)
+            .expect("xor canceled bridge");
+        assert!(!out.contains(&CsrMatchedEdge::Edge(1)));
+        let mut bc_obs = 0u64;
+        let mut bc_w = 0u32;
+        let mut bc_seen = HashSet::new();
+        for &me in &out {
+            let CsrMatchedEdge::Edge(eid) = me else {
+                panic!("expected edge");
+            };
+            assert!(bc_seen.insert(eid));
+            bc_obs ^= g_bc.edge_obs_mask(eid);
+            bc_w += g_bc.edge_weight(eid);
+        }
+        assert_eq!(bc_obs, 1);
+        assert_eq!(bc_w, 5);
 
         let edges_case_a = vec![
             CsrEdgeInput {
@@ -5797,5 +6138,135 @@ mod tests {
         run_fresh_solve_with_arena(&g, &cfg, &mut arena, &defs).expect("solve");
         assert!(arena.dijk_scratch.is_none());
         assert!(arena.requeue_regions.is_empty());
+
+        let edges_4 = vec![
+            CsrEdgeInput {
+                u: 0,
+                v: 2,
+                weight: 2,
+                obs_mask: 0,
+            },
+            CsrEdgeInput {
+                u: 1,
+                v: 3,
+                weight: 2,
+                obs_mask: 0,
+            },
+            CsrEdgeInput {
+                u: 2,
+                v: 3,
+                weight: 2,
+                obs_mask: 0,
+            },
+            CsrEdgeInput {
+                u: 0,
+                v: 3,
+                weight: 4,
+                obs_mask: 0,
+            },
+            CsrEdgeInput {
+                u: 1,
+                v: 2,
+                weight: 4,
+                obs_mask: 0,
+            },
+            CsrEdgeInput {
+                u: 4,
+                v: 2,
+                weight: 6,
+                obs_mask: 0,
+            },
+            CsrEdgeInput {
+                u: 5,
+                v: 3,
+                weight: 6,
+                obs_mask: 0,
+            },
+            CsrEdgeInput {
+                u: 4,
+                v: 5,
+                weight: 100,
+                obs_mask: 0,
+            },
+        ];
+        let g4 = CsrGraph::build(6, &edges_4, &[]).expect("g4");
+        let mut a4 = CsrArena::new(6);
+        let defs4 = vec![NodeId(0), NodeId(1), NodeId(4), NodeId(5)];
+        run_fresh_solve_with_arena(&g4, &cfg, &mut a4, &defs4).expect("solve 4");
+        let (pairs, total_w, _obs) = extract_matching(&mut a4).expect("extract 4");
+        assert_eq!(pairs.len(), 2);
+        assert_eq!(total_w, 16);
+
+        let mut a_direct = CsrArena::new(6);
+        for (i, &d) in defs4.iter().enumerate() {
+            let r = i as u32;
+            a_direct.push_region(d.0, STATE_PLUS, 0, d.0, r);
+            a_direct.tree_root_region.push(r);
+            a_direct.tree_head.push(NONE_U32);
+            a_direct.add_to_tree_list(r, r);
+            a_direct.nodes_hot[d.0 as usize] = NodeHot {
+                top_owner: r,
+                frozen_excess: 0,
+            };
+            a_direct.nodes_cold[d.0 as usize].owner = r;
+            a_direct.nodes_cold[d.0 as usize].source_leaf = r;
+            a_direct.num_defects = r + 1;
+        }
+        a_direct.event_queue.clear();
+        augment_two_trees(&g4, &mut a_direct, 0, 0, 1, 1, 0, 0, true);
+        assert_eq!(a_direct.event_queue.len(), 0);
+    }
+
+    #[test]
+    fn unit_dead_pool_entries_triggers_compaction_and_shrinks_capacity() {
+        let mut arena = CsrArena::new(500);
+        for i in 0..300u32 {
+            arena.push_region(i, STATE_FROZEN, 0, i, NONE_TREE);
+            arena.nodes_hot[i as usize] = NodeHot {
+                top_owner: i,
+                frozen_excess: 0,
+            };
+            arena.nodes_cold[i as usize].owner = i;
+            arena.nodes_cold[i as usize].source_leaf = i;
+            arena.num_defects = i + 1;
+        }
+        for round in 0..20usize {
+            let b = arena.push_region(NONE_U32, STATE_FROZEN, 0, NONE_U32, NONE_TREE);
+            let bi = b as usize;
+            let start = arena.blossom_children_pool.len() as u32;
+            let cycle_len = 255usize;
+            for k in 0..cycle_len {
+                let c = (k % 255) as u32;
+                arena.blossom_children_pool.push(c);
+                arena.blossom_edges_pool.push((c, ((k + 1) % 255) as u32));
+                arena.blossom_edges_obs_pool.push(0);
+            }
+            arena.blossom_span[bi] = (start, cycle_len as u32);
+            arena.live_pool_entries += cycle_len;
+            if round < 19 {
+                arena.regions_hot[bi].set_state(STATE_DEAD);
+                arena.dead_blossoms += 1;
+                arena.dead_pool_entries += cycle_len;
+                arena.live_pool_entries -= cycle_len;
+            } else {
+                for k in 0..cycle_len {
+                    let c = k as u32;
+                    arena.regions_hot[k].set_state(STATE_ABSORBED);
+                    arena.parent_blossom[k] = b;
+                    arena.uf_top[k] = b;
+                    arena.leaf_blossom_touched[k] = 1;
+                    arena.blossom_touched_leaves.push(c);
+                }
+            }
+        }
+        assert!(arena.dead_blossoms < 64);
+        assert!(arena.dead_pool_entries >= 4000);
+        arena.blossom_children_pool.reserve(25_000);
+        assert!(arena.blossom_children_pool.capacity() >= 25_000);
+        arena.maybe_compact_dead_blossoms();
+        assert_eq!(arena.dead_blossoms, 0);
+        assert_eq!(arena.dead_pool_entries, 0);
+        assert_eq!(arena.blossom_children_pool.len(), 255);
+        assert!(arena.blossom_children_pool.capacity() <= 8192);
     }
 }

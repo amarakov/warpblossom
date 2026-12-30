@@ -1988,3 +1988,459 @@ fn csr_issue27_and_issue37_deep_nested_blossoms_and_multi_tree_augment() {
         verify_decoded_edges(&graph, &defects, oracle_w, &matched_edges);
     }
 }
+
+#[test]
+fn csr_issue36_zero_radius_leaf_shrink_cut_vertex_counterexamples() {
+    let edges_8 = vec![
+        CsrEdgeInput {
+            u: 6,
+            v: 0,
+            weight: 2,
+            obs_mask: 0,
+        },
+        CsrEdgeInput {
+            u: 0,
+            v: 3,
+            weight: 0,
+            obs_mask: 0,
+        },
+        CsrEdgeInput {
+            u: 3,
+            v: 7,
+            weight: 0,
+            obs_mask: 0,
+        },
+        CsrEdgeInput {
+            u: 3,
+            v: 7,
+            weight: 0,
+            obs_mask: 1,
+        },
+        CsrEdgeInput {
+            u: 2,
+            v: 3,
+            weight: 4,
+            obs_mask: 0,
+        },
+        CsrEdgeInput {
+            u: 2,
+            v: 4,
+            weight: 10,
+            obs_mask: 0,
+        },
+        CsrEdgeInput {
+            u: 5,
+            v: 2,
+            weight: 11,
+            obs_mask: 0,
+        },
+        CsrEdgeInput {
+            u: 1,
+            v: 3,
+            weight: 15,
+            obs_mask: 0,
+        },
+    ];
+    let boundaries_8 = vec![
+        CsrBoundaryInput {
+            u: 4,
+            weight: 9,
+            obs_mask: 0,
+        },
+        CsrBoundaryInput {
+            u: 7,
+            weight: 2,
+            obs_mask: 0,
+        },
+    ];
+    let defects_8 = vec![
+        NodeId(1),
+        NodeId(2),
+        NodeId(4),
+        NodeId(5),
+        NodeId(6),
+        NodeId(7),
+    ];
+    let g8 = CsrGraph::build(8, &edges_8, &boundaries_8).expect("g8");
+    let edges_8_simple: Vec<CsrEdgeInput> = edges_8
+        .iter()
+        .enumerate()
+        .filter(|&(i, _)| i != 3)
+        .map(|(_, &e)| e)
+        .collect();
+    let oracle_8 = fusion_csr_oracle(8, &edges_8_simple, &boundaries_8, &defects_8);
+
+    let mut saw_obs1_pair = false;
+    for enable_prematch in [false, true] {
+        let mut solver = CsrSolver::new(
+            g8.clone(),
+            CsrSolverConfig {
+                enable_min_edge_prematch: enable_prematch,
+                verify_certificate_debug: true,
+            },
+        );
+        let (sol, cert) = solver
+            .solve_with_certificate(&defects_8)
+            .expect("solve g8");
+        assert_eq!(sol.total_weight, oracle_8);
+        if sol.obs_mask == 1 {
+            saw_obs1_pair = true;
+        }
+        verify_csr_primal_dual_certificate(&g8, &defects_8, &sol, &cert).expect("cert g8");
+
+        let cur_edges = solver
+            .extract_current_matched_edges()
+            .expect("extract current g8");
+        verify_decoded_edges(&g8, &defects_8, oracle_8, &cur_edges);
+        let mut cur_obs = 0u64;
+        for &me in &cur_edges {
+            match me {
+                CsrMatchedEdge::Edge(eid) => cur_obs ^= g8.edge_obs_mask(eid),
+                CsrMatchedEdge::Boundary(u) => cur_obs ^= g8.boundary_obs_mask(u),
+            }
+        }
+        assert_eq!(cur_obs, sol.obs_mask);
+
+        let (sol_d, dec_edges) = solver.decode_to_edges(&defects_8).expect("decode g8");
+        assert_eq!(sol_d.total_weight, oracle_8);
+        verify_decoded_edges(&g8, &defects_8, oracle_8, &dec_edges);
+        let mut dec_obs = 0u64;
+        for &me in &dec_edges {
+            match me {
+                CsrMatchedEdge::Edge(eid) => dec_obs ^= g8.edge_obs_mask(eid),
+                CsrMatchedEdge::Boundary(u) => dec_obs ^= g8.boundary_obs_mask(u),
+            }
+        }
+        assert_eq!(dec_obs, sol_d.obs_mask);
+    }
+    assert!(saw_obs1_pair);
+
+    let edges_12 = vec![
+        CsrEdgeInput {
+            u: 6,
+            v: 0,
+            weight: 2,
+            obs_mask: 0,
+        },
+        CsrEdgeInput {
+            u: 0,
+            v: 3,
+            weight: 0,
+            obs_mask: 0,
+        },
+        CsrEdgeInput {
+            u: 3,
+            v: 7,
+            weight: 0,
+            obs_mask: 0,
+        },
+        CsrEdgeInput {
+            u: 7,
+            v: 8,
+            weight: 0,
+            obs_mask: 1,
+        },
+        CsrEdgeInput {
+            u: 8,
+            v: 3,
+            weight: 0,
+            obs_mask: 0,
+        },
+        CsrEdgeInput {
+            u: 2,
+            v: 3,
+            weight: 4,
+            obs_mask: 0,
+        },
+        CsrEdgeInput {
+            u: 2,
+            v: 4,
+            weight: 10,
+            obs_mask: 0,
+        },
+        CsrEdgeInput {
+            u: 5,
+            v: 2,
+            weight: 11,
+            obs_mask: 0,
+        },
+        CsrEdgeInput {
+            u: 1,
+            v: 3,
+            weight: 15,
+            obs_mask: 0,
+        },
+        CsrEdgeInput {
+            u: 9,
+            v: 10,
+            weight: 0,
+            obs_mask: 0,
+        },
+        CsrEdgeInput {
+            u: 10,
+            v: 11,
+            weight: 0,
+            obs_mask: 1,
+        },
+        CsrEdgeInput {
+            u: 11,
+            v: 9,
+            weight: 0,
+            obs_mask: 0,
+        },
+        CsrEdgeInput {
+            u: 9,
+            v: 3,
+            weight: 0,
+            obs_mask: 0,
+        },
+    ];
+    let boundaries_12 = vec![
+        CsrBoundaryInput {
+            u: 4,
+            weight: 9,
+            obs_mask: 0,
+        },
+        CsrBoundaryInput {
+            u: 7,
+            weight: 2,
+            obs_mask: 0,
+        },
+    ];
+    let g12 = CsrGraph::build(12, &edges_12, &boundaries_12).expect("g12");
+    let oracle_12 = fusion_csr_oracle(12, &edges_12, &boundaries_12, &defects_8);
+    for enable_prematch in [false, true] {
+        let mut solver = CsrSolver::new(
+            g12.clone(),
+            CsrSolverConfig {
+                enable_min_edge_prematch: enable_prematch,
+                verify_certificate_debug: true,
+            },
+        );
+        let (sol, cert) = solver
+            .solve_with_certificate(&defects_8)
+            .expect("solve g12");
+        assert_eq!(sol.total_weight, oracle_12);
+        verify_csr_primal_dual_certificate(&g12, &defects_8, &sol, &cert).expect("cert g12");
+
+        let (sol_d, dec_edges) = solver.decode_to_edges(&defects_8).expect("decode g12");
+        assert_eq!(sol_d.total_weight, oracle_12);
+        verify_decoded_edges(&g12, &defects_8, oracle_12, &dec_edges);
+        let mut dec_obs = 0u64;
+        for &me in &dec_edges {
+            match me {
+                CsrMatchedEdge::Edge(eid) => dec_obs ^= g12.edge_obs_mask(eid),
+                CsrMatchedEdge::Boundary(u) => dec_obs ^= g12.boundary_obs_mask(u),
+            }
+        }
+        assert_eq!(dec_obs, sol_d.obs_mask);
+    }
+}
+
+#[test]
+fn csr_issue28_large_d_small_live_blossoms_keeps_dfs_stack_small() {
+    let n_far_pairs = 1000u32;
+    let gadget_base = n_far_pairs * 2;
+    let total_nodes = gadget_base + 8;
+    let mut edges = Vec::new();
+    let mut defects = Vec::new();
+    for p in 0..n_far_pairs {
+        let u = p * 2;
+        let v = u + 1;
+        edges.push(CsrEdgeInput {
+            u,
+            v,
+            weight: 4,
+            obs_mask: u64::from(p & 1),
+        });
+        defects.push(NodeId(u));
+        defects.push(NodeId(v));
+    }
+
+    let g0 = gadget_base;
+    let gadget_edges = [
+        (g0, g0 + 1, 2u32, 1u64),
+        (g0 + 1, g0 + 2, 2, 0),
+        (g0 + 2, g0, 2, 0),
+        (g0 + 2, g0 + 3, 20, 1),
+        (g0 + 3, g0 + 4, 2, 0),
+        (g0 + 4, g0 + 5, 2, 1),
+        (g0 + 5, g0 + 3, 2, 0),
+        (g0 + 5, g0 + 6, 10, 0),
+        (g0 + 6, g0 + 7, 2, 1),
+        (g0 + 7, g0, 14, 0),
+    ];
+    let gadget_edge_start = edges.len();
+    for &(u, v, w, obs) in &gadget_edges {
+        edges.push(CsrEdgeInput {
+            u,
+            v,
+            weight: w,
+            obs_mask: obs,
+        });
+    }
+    for k in 0..8u32 {
+        defects.push(NodeId(g0 + k));
+    }
+
+    let graph = CsrGraph::build(total_nodes, &edges, &[]).expect("large-D graph");
+    let mut solver = CsrSolver::new(
+        graph,
+        CsrSolverConfig {
+            enable_min_edge_prematch: false,
+            verify_certificate_debug: true,
+        },
+    );
+    let mut cur_edges = edges;
+    let sol0 = solver.solve(&defects).expect("base large-D solve");
+    let mut total_blossoms = u64::from(sol0.stats.blossoms_created);
+    let mut compactions = 0u32;
+    let mut prev_regions = solver.arena_region_len();
+
+    for round in 0..140usize {
+        let e_bridge = gadget_edge_start + 3;
+        let e_exit = gadget_edge_start + 7;
+        let e_tri = gadget_edge_start + (round % 3);
+        let w_bridge = if round % 2 == 0 { 1 } else { 20 };
+        let w_exit = if round % 3 == 0 { 1 } else { 12 };
+        let w_tri = if round % 4 == 0 { 8 } else { 2 };
+        cur_edges[e_bridge].weight = w_bridge;
+        cur_edges[e_exit].weight = w_exit;
+        cur_edges[e_tri].weight = w_tri;
+
+        let updates = vec![
+            EdgeWeightUpdate {
+                target: EdgeWeightTarget::Edge(e_bridge as u32),
+                new_weight: w_bridge,
+            },
+            EdgeWeightUpdate {
+                target: EdgeWeightTarget::Edge(e_exit as u32),
+                new_weight: w_exit,
+            },
+            EdgeWeightUpdate {
+                target: EdgeWeightTarget::Edge(e_tri as u32),
+                new_weight: w_tri,
+            },
+        ];
+
+        let (w_obs, _obs, wstats) = solver
+            .reweight_and_repair_obs_in_place(&updates)
+            .expect("large-D repair");
+        total_blossoms += u64::from(wstats.repair_blossoms_created);
+        let cur_regions = solver.arena_region_len();
+        if cur_regions < prev_regions {
+            compactions += 1;
+        }
+        prev_regions = cur_regions;
+
+        if round % 35 == 34 {
+            let (sol_c, _ws_c, cert_c) = solver
+                .reweight_and_repair_with_certificate(&defects, &[])
+                .expect("cert check");
+            assert_eq!(sol_c.total_weight, w_obs);
+            let oracle_w = fusion_csr_oracle(total_nodes, &cur_edges, &[], &defects);
+            assert_eq!(w_obs, oracle_w);
+            verify_csr_primal_dual_certificate(solver.graph(), &defects, &sol_c, &cert_c)
+                .expect("large-D cert valid");
+            solver.commit_weights();
+        }
+    }
+
+    assert!(total_blossoms >= 100);
+    assert!(compactions >= 1);
+    assert!(
+        solver.arena_dfs_stack_capacity() < 512,
+        "dfs_stack bloated to {} for D={}",
+        solver.arena_dfs_stack_capacity(),
+        defects.len()
+    );
+    assert!(solver.arena_region_len() < defects.len() + 100);
+}
+
+#[test]
+fn csr_issue28_large_cycle_pool_compaction_and_capacity_bound() {
+    let cycle_len = 51u32;
+    let exit_node = cycle_len;
+    let total_nodes = cycle_len + 1;
+    let mut edges = Vec::new();
+    for i in 0..cycle_len {
+        let j = (i + 1) % cycle_len;
+        edges.push(CsrEdgeInput {
+            u: i,
+            v: j,
+            weight: 2,
+            obs_mask: u64::from(i == 0),
+        });
+    }
+    let exit_eid = edges.len() as u32;
+    edges.push(CsrEdgeInput {
+        u: 0,
+        v: exit_node,
+        weight: 60,
+        obs_mask: 1,
+    });
+
+    let defects: Vec<NodeId> = (0..total_nodes).map(NodeId).collect();
+    let graph = CsrGraph::build(total_nodes, &edges, &[]).expect("large cycle");
+    let mut solver = CsrSolver::new(
+        graph,
+        CsrSolverConfig {
+            enable_min_edge_prematch: false,
+            verify_certificate_debug: true,
+        },
+    );
+    let mut cur_edges = edges;
+    let (sol0, cert0) = solver
+        .solve_with_certificate(&defects)
+        .expect("initial cycle solve");
+    let oracle0 = fusion_csr_oracle(total_nodes, &cur_edges, &[], &defects);
+    assert_eq!(sol0.total_weight, oracle0);
+    verify_csr_primal_dual_certificate(solver.graph(), &defects, &sol0, &cert0).expect("cert0");
+
+    let mut total_blossoms = u64::from(sol0.stats.blossoms_created);
+    let mut max_pool_len = solver.arena_blossom_pool_len();
+    let mut pool_compactions = 0u32;
+    let mut prev_pool_len = max_pool_len;
+
+    for round in 0..30usize {
+        let w_exit = if round % 2 == 0 { 1 } else { 60 };
+        let w_mid = if round % 2 == 0 { 2 } else { 4 };
+        cur_edges[exit_eid as usize].weight = w_exit;
+        cur_edges[25].weight = w_mid;
+
+        let updates = vec![
+            EdgeWeightUpdate {
+                target: EdgeWeightTarget::Edge(exit_eid),
+                new_weight: w_exit,
+            },
+            EdgeWeightUpdate {
+                target: EdgeWeightTarget::Edge(25),
+                new_weight: w_mid,
+            },
+        ];
+
+        let (sol, wstats, cert) = solver
+            .reweight_and_repair_with_certificate(&defects, &updates)
+            .expect("cycle repair");
+        let oracle_w = fusion_csr_oracle(total_nodes, &cur_edges, &[], &defects);
+        assert_eq!(sol.total_weight, oracle_w);
+        verify_csr_primal_dual_certificate(solver.graph(), &defects, &sol, &cert)
+            .expect("cycle cert");
+        total_blossoms += u64::from(wstats.repair_blossoms_created);
+
+        let cur_pool = solver.arena_blossom_pool_len();
+        if cur_pool < prev_pool_len {
+            pool_compactions += 1;
+        }
+        prev_pool_len = cur_pool;
+        max_pool_len = max_pool_len.max(cur_pool);
+    }
+
+    assert!(total_blossoms >= 12);
+    assert!(
+        pool_compactions >= 1,
+        "expected dead_pool_entries compaction on large cycles"
+    );
+    assert!(max_pool_len < 1024);
+    assert!(solver.arena_blossom_pool_capacity() <= 8192);
+}
