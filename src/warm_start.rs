@@ -138,16 +138,15 @@ impl WarmArenaSnapshot {
         height: u32,
         edge_weights: Option<&GridEdgeWeights>,
     ) -> Self {
-        let n_nodes = (width as usize) * (height as usize);
         Self {
             width,
             height,
             num_defects: 0,
-            owner: vec![NONE_U32; n_nodes],
-            source_leaf: vec![NONE_U32; n_nodes],
-            vert_next: vec![NONE_U32; n_nodes],
-            frozen_excess: vec![0; n_nodes],
-            defect_region: vec![NONE_U32; n_nodes],
+            owner: Vec::new(),
+            source_leaf: Vec::new(),
+            vert_next: Vec::new(),
+            frozen_excess: Vec::new(),
+            defect_region: Vec::new(),
             leaf_node: Vec::new(),
             parent_blossom: Vec::new(),
             state: Vec::new(),

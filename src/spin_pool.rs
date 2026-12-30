@@ -14,6 +14,12 @@ const SLOT_PARKED: u64 = 1;
 const SLOT_READY: u64 = 2;
 const SLOT_DONE: u64 = 3;
 const SLOT_SHUTDOWN: u64 = 4;
+const SLOT_DONE_PARKED: u64 = 5;
+
+#[inline]
+const fn is_done_state(st: u64) -> bool {
+    st == SLOT_DONE || st == SLOT_DONE_PARKED
+}
 
 const WORKER_SPIN_DURATION: Duration = Duration::from_micros(750);
 const JOINER_SPIN_DURATION: Duration = Duration::from_micros(250);
@@ -153,28 +159,38 @@ fn worker_loop(inner_ptr: InnerPtr, idx: usize) {
         std::hint::spin_loop();
         spin_iters = spin_iters.wrapping_add(1);
         if (spin_iters & (SPIN_CHECK_BATCH - 1)) == 0
-            && st == SLOT_IDLE
+            && (st == SLOT_IDLE || st == SLOT_DONE)
             && spin_start.elapsed() >= WORKER_SPIN_DURATION
         {
             let mut guard = slot.park_lock.lock().unwrap_or_else(|e| e.into_inner());
-            if slot
-                .state
-                .compare_exchange(
-                    SLOT_IDLE,
-                    SLOT_PARKED,
-                    Ordering::SeqCst,
-                    Ordering::Acquire,
-                )
-                .is_ok()
-            {
-                inner.parked_mask.fetch_or(bit, Ordering::Relaxed);
-                while slot.state.load(Ordering::Acquire) == SLOT_PARKED {
+            let parked_ok = loop {
+                let cur = slot.state.load(Ordering::Acquire);
+                let target = match cur {
+                    SLOT_IDLE => SLOT_PARKED,
+                    SLOT_DONE => SLOT_DONE_PARKED,
+                    _ => break false,
+                };
+                if slot
+                    .state
+                    .compare_exchange(cur, target, Ordering::SeqCst, Ordering::Acquire)
+                    .is_ok()
+                {
+                    break true;
+                }
+            };
+            if parked_ok {
+                inner.parked_mask.fetch_or(bit, Ordering::Release);
+                loop {
+                    let cur = slot.state.load(Ordering::Acquire);
+                    if cur != SLOT_PARKED && cur != SLOT_DONE_PARKED {
+                        break;
+                    }
                     guard = slot
                         .park_cvar
                         .wait(guard)
                         .unwrap_or_else(|e| e.into_inner());
                 }
-                inner.parked_mask.fetch_and(!bit, Ordering::Relaxed);
+                inner.parked_mask.fetch_and(!bit, Ordering::Release);
                 spin_start = Instant::now();
                 spin_iters = 0;
             }
@@ -212,7 +228,7 @@ impl<'a> JoinGuard<'a> {
         let slot = &self.inner.slots[self.idx];
         let mut spin_start: Option<Instant> = None;
         let mut spin_iters: u32 = 0;
-        while slot.state.load(Ordering::Acquire) != SLOT_DONE {
+        while !is_done_state(slot.state.load(Ordering::Acquire)) {
             std::hint::spin_loop();
             spin_iters = spin_iters.wrapping_add(1);
             if (spin_iters & (SPIN_CHECK_BATCH - 1)) == 0 {
@@ -220,7 +236,7 @@ impl<'a> JoinGuard<'a> {
                 if start.elapsed() >= JOINER_SPIN_DURATION {
                     let mut guard = slot.done_lock.lock().unwrap_or_else(|e| e.into_inner());
                     slot.done_waiting.store(true, Ordering::SeqCst);
-                    while slot.state.load(Ordering::SeqCst) != SLOT_DONE {
+                    while !is_done_state(slot.state.load(Ordering::SeqCst)) {
                         guard = slot
                             .done_cvar
                             .wait(guard)
@@ -232,7 +248,19 @@ impl<'a> JoinGuard<'a> {
             }
         }
         let worker_panic = unsafe { (*slot.panic_payload.get()).take() };
-        slot.state.store(SLOT_IDLE, Ordering::Release);
+        if slot
+            .state
+            .compare_exchange(
+                SLOT_DONE,
+                SLOT_IDLE,
+                Ordering::Release,
+                Ordering::Relaxed,
+            )
+            .is_err()
+        {
+            let prev = slot.state.swap(SLOT_PARKED, Ordering::Release);
+            debug_assert_eq!(prev, SLOT_DONE_PARKED);
+        }
         self.inner
             .avail_mask
             .fetch_or(1u64 << self.idx, Ordering::Release);
@@ -309,7 +337,7 @@ impl SpinPool {
 
     #[inline]
     pub fn parked_worker_count(&self) -> u32 {
-        self.inner().parked_mask.load(Ordering::Relaxed).count_ones()
+        self.inner().parked_mask.load(Ordering::Acquire).count_ones()
     }
 
     #[inline]
@@ -361,6 +389,7 @@ impl SpinPool {
             completed: false,
         };
         let prev = slot.state.swap(SLOT_READY, Ordering::SeqCst);
+        debug_assert!(prev == SLOT_IDLE || prev == SLOT_PARKED);
         if prev == SLOT_PARKED {
             let _park_g = slot.park_lock.lock().unwrap_or_else(|e| e.into_inner());
             slot.park_cvar.notify_one();
