@@ -1,6 +1,7 @@
 #[derive(Clone, Debug)]
 pub struct RadixHeap<T> {
     buckets: [Vec<(u32, T)>; 33],
+    bucket_min: [u32; 33],
     non_empty: u64,
     last_key: u32,
     len: usize,
@@ -16,6 +17,7 @@ impl<T> RadixHeap<T> {
     pub fn new() -> Self {
         Self {
             buckets: std::array::from_fn(|_| Vec::new()),
+            bucket_min: [u32::MAX; 33],
             non_empty: 0,
             last_key: 0,
             len: 0,
@@ -52,43 +54,60 @@ impl<T> RadixHeap<T> {
         let b = Self::bucket_index(key ^ self.last_key);
         self.buckets[b].push((key, val));
         self.non_empty |= 1u64 << b;
+        if key < self.bucket_min[b] {
+            self.bucket_min[b] = key;
+        }
         self.len += 1;
     }
 
+    #[inline]
     pub fn pop_min(&mut self) -> Option<(u32, T)> {
         if self.len == 0 {
             return None;
         }
-        if self.buckets[0].is_empty() {
-            self.pull();
+        if let Some(item) = self.buckets[0].pop() {
+            self.len -= 1;
+            if self.buckets[0].is_empty() {
+                self.non_empty &= !1u64;
+                self.bucket_min[0] = u32::MAX;
+            }
+            return Some(item);
         }
-        let item = self.buckets[0].pop()?;
-        self.len -= 1;
-        if self.buckets[0].is_empty() {
-            self.non_empty &= !1u64;
-        }
-        Some(item)
+        self.pull_and_pop()
     }
 
-    fn pull(&mut self) {
+    fn pull_and_pop(&mut self) -> Option<(u32, T)> {
         debug_assert!(self.non_empty != 0);
         let b = self.non_empty.trailing_zeros() as usize;
         debug_assert!(b > 0 && b < 33);
-        let mut min_key = u32::MAX;
-        for &(k, _) in &self.buckets[b] {
-            if k < min_key {
-                min_key = k;
-            }
+        self.non_empty &= !(1u64 << b);
+        let min_key = self.bucket_min[b];
+        self.bucket_min[b] = u32::MAX;
+        if self.buckets[b].len() == 1 {
+            let (k, v) = self.buckets[b].pop()?;
+            debug_assert_eq!(k, min_key);
+            self.last_key = k;
+            self.len -= 1;
+            return Some((k, v));
         }
         self.last_key = min_key;
-        self.non_empty &= !(1u64 << b);
         let mut src = std::mem::take(&mut self.buckets[b]);
         for (k, v) in src.drain(..) {
             let nb = Self::bucket_index(k ^ min_key);
             self.buckets[nb].push((k, v));
             self.non_empty |= 1u64 << nb;
+            if k < self.bucket_min[nb] {
+                self.bucket_min[nb] = k;
+            }
         }
         self.buckets[b] = src;
+        let item = self.buckets[0].pop()?;
+        self.len -= 1;
+        if self.buckets[0].is_empty() {
+            self.non_empty &= !1u64;
+            self.bucket_min[0] = u32::MAX;
+        }
+        Some(item)
     }
 
     pub fn clear(&mut self) {
@@ -96,6 +115,7 @@ impl<T> RadixHeap<T> {
         while mask != 0 {
             let b = mask.trailing_zeros() as usize;
             self.buckets[b].clear();
+            self.bucket_min[b] = u32::MAX;
             mask &= mask - 1;
         }
         self.non_empty = 0;
@@ -111,6 +131,16 @@ const WHEEL_SIZE: usize = 1 << WHEEL_BITS;
 const WHEEL_MASK_U64: u64 = (WHEEL_SIZE as u64) - 1;
 const RADIX_BUCKETS: usize = (64 - WHEEL_BITS) as usize;
 const RADIX_SHIFT_BASE: u32 = 63 - WHEEL_BITS;
+const BUCKET_SHRINK_THRESHOLD: usize = 4096;
+const BUCKET_SHRINK_TARGET: usize = 1024;
+
+#[inline]
+fn clear_and_trim<T>(v: &mut Vec<T>) {
+    v.clear();
+    if v.capacity() > BUCKET_SHRINK_THRESHOLD {
+        v.shrink_to(BUCKET_SHRINK_TARGET);
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct EventRadixHeap {
@@ -118,6 +148,7 @@ pub struct EventRadixHeap {
     edge_now: Vec<u64>,
     wheel: [Vec<u64>; WHEEL_SIZE],
     wheel_mask: u64,
+    wheel_has_shrink: u64,
     buckets: [Vec<(u64, u64)>; RADIX_BUCKETS],
     bucket_min: [u64; RADIX_BUCKETS],
     non_empty: u64,
@@ -138,6 +169,7 @@ impl EventRadixHeap {
             edge_now: Vec::new(),
             wheel: std::array::from_fn(|_| Vec::new()),
             wheel_mask: 0,
+            wheel_has_shrink: 0,
             buckets: std::array::from_fn(|_| Vec::new()),
             bucket_min: [u64::MAX; RADIX_BUCKETS],
             non_empty: 0,
@@ -187,8 +219,10 @@ impl EventRadixHeap {
             self.shrink_now.push(payload);
         } else if diff <= WHEEL_MASK_U64 {
             let slot = (key & WHEEL_MASK_U64) as usize;
+            let bit = 1u64 << slot;
             self.wheel[slot].push(payload | SHRINK_TAG);
-            self.wheel_mask |= 1u64 << slot;
+            self.wheel_mask |= bit;
+            self.wheel_has_shrink |= bit;
         } else {
             let b = (RADIX_SHIFT_BASE - diff.leading_zeros()) as usize;
             self.buckets[b].push((key, payload | SHRINK_TAG));
@@ -212,8 +246,25 @@ impl EventRadixHeap {
         }
         if self.wheel_mask != 0 {
             let slot = self.wheel_mask.trailing_zeros() as usize;
-            self.wheel_mask &= !(1u64 << slot);
+            let bit = 1u64 << slot;
+            self.wheel_mask &= !bit;
+            let has_shrink = (self.wheel_has_shrink & bit) != 0;
+            self.wheel_has_shrink &= !bit;
             self.last_key = (self.last_key & !WHEEL_MASK_U64) | (slot as u64);
+            if !has_shrink {
+                debug_assert!(self.edge_now.is_empty());
+                if self.wheel[slot].len() == 1 {
+                    let p = self.wheel[slot].pop()?;
+                    debug_assert_eq!(p & SHRINK_TAG, 0);
+                    self.len -= 1;
+                    return Some((self.last_key, false, p));
+                }
+                std::mem::swap(&mut self.edge_now, &mut self.wheel[slot]);
+                let p = self.edge_now.pop()?;
+                debug_assert_eq!(p & SHRINK_TAG, 0);
+                self.len -= 1;
+                return Some((self.last_key, false, p));
+            }
             let bucket = &mut self.wheel[slot];
             if bucket.len() == 1 {
                 let tagged = bucket.pop()?;
@@ -247,6 +298,7 @@ impl EventRadixHeap {
 
     fn pull_and_pop(&mut self) -> Option<(u64, bool, u64)> {
         debug_assert_eq!(self.wheel_mask, 0);
+        debug_assert_eq!(self.wheel_has_shrink, 0);
         let b = self.non_empty.trailing_zeros() as usize;
         self.non_empty &= !(1u64 << b);
         let min_key = self.bucket_min[b];
@@ -271,6 +323,7 @@ impl EventRadixHeap {
                 let slot = (k & WHEEL_MASK_U64) as usize;
                 self.wheel[slot].push(tagged);
                 self.wheel_mask |= 1u64 << slot;
+                self.wheel_has_shrink |= (tagged >> 63) << slot;
             } else {
                 let nb = (RADIX_SHIFT_BASE - diff.leading_zeros()) as usize;
                 self.buckets[nb].push((k, tagged));
@@ -291,24 +344,105 @@ impl EventRadixHeap {
     }
 
     pub fn clear(&mut self) {
-        self.shrink_now.clear();
-        self.edge_now.clear();
-        let mut wmask = self.wheel_mask;
-        while wmask != 0 {
-            let s = wmask.trailing_zeros() as usize;
-            self.wheel[s].clear();
-            wmask &= wmask - 1;
+        clear_and_trim(&mut self.shrink_now);
+        clear_and_trim(&mut self.edge_now);
+        for slot in &mut self.wheel {
+            clear_and_trim(slot);
         }
         self.wheel_mask = 0;
-        let mut mask = self.non_empty;
-        while mask != 0 {
-            let b = mask.trailing_zeros() as usize;
-            self.buckets[b].clear();
+        self.wheel_has_shrink = 0;
+        for (b, bucket) in self.buckets.iter_mut().enumerate() {
+            clear_and_trim(bucket);
             self.bucket_min[b] = u64::MAX;
-            mask &= mask - 1;
         }
         self.non_empty = 0;
         self.last_key = 0;
         self.len = 0;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn event_radix_heap_pure_edge_wheel_slot_swaps_in_o1() {
+        let mut heap = EventRadixHeap::new();
+        for i in 0..32u64 {
+            heap.push_edge(5, i + 100);
+        }
+        assert_eq!(heap.wheel_has_shrink, 0);
+        let wheel_ptr = heap.wheel[5].as_ptr();
+        let first = heap.pop_min().unwrap();
+        assert_eq!(first, (5, false, 131));
+        assert_eq!(heap.edge_now.as_ptr(), wheel_ptr);
+        assert!(heap.wheel[5].is_empty());
+        assert_eq!(heap.wheel_has_shrink, 0);
+
+        for expected in (100..131u64).rev() {
+            assert_eq!(heap.pop_min(), Some((5, false, expected)));
+        }
+        assert!(heap.is_empty());
+    }
+
+    #[test]
+    fn event_radix_heap_mixed_wheel_slot_and_clear_shrink() {
+        let mut heap = EventRadixHeap::new();
+        heap.push_edge(7, 1);
+        heap.push_shrink(7, 2);
+        heap.push_edge(7, 3);
+        assert_ne!(heap.wheel_has_shrink & (1u64 << 7), 0);
+        assert_eq!(heap.pop_min(), Some((7, true, 2)));
+        assert_eq!(heap.wheel_has_shrink, 0);
+        assert_eq!(heap.pop_min(), Some((7, false, 3)));
+        assert_eq!(heap.pop_min(), Some((7, false, 1)));
+        assert!(heap.is_empty());
+
+        for i in 0..10_000u64 {
+            heap.push_edge(7, i);
+            heap.push_edge(10, i);
+            heap.push_edge(500, i);
+        }
+        for i in 0..64u64 {
+            heap.push_edge(1_000_000, i);
+        }
+        let small_bucket_idx = heap.buckets.iter().position(|b| b.len() == 64).unwrap();
+        let small_cap = heap.buckets[small_bucket_idx].capacity();
+        assert!(small_cap <= BUCKET_SHRINK_THRESHOLD);
+        assert!(heap.edge_now.capacity() > BUCKET_SHRINK_THRESHOLD);
+        assert!(heap.wheel[10].capacity() > BUCKET_SHRINK_THRESHOLD);
+        assert!(heap.buckets.iter().any(|b| b.capacity() > BUCKET_SHRINK_THRESHOLD));
+
+        while heap.pop_min().is_some() {}
+        assert!(heap.is_empty());
+
+        heap.clear();
+        assert!(heap.edge_now.capacity() <= BUCKET_SHRINK_THRESHOLD);
+        assert!(heap.shrink_now.capacity() <= BUCKET_SHRINK_THRESHOLD);
+        assert!(heap.wheel.iter().all(|w| w.capacity() <= BUCKET_SHRINK_THRESHOLD));
+        assert!(heap.buckets.iter().all(|b| b.capacity() <= BUCKET_SHRINK_THRESHOLD));
+        assert_eq!(heap.buckets[small_bucket_idx].capacity(), small_cap);
+        assert_eq!(heap.wheel_has_shrink, 0);
+    }
+
+    #[test]
+    fn radix_heap_bucket_min_and_single_element_fast_path() {
+        let mut heap: RadixHeap<u32> = RadixHeap::new();
+        heap.push(100, 1);
+        heap.push(10_000, 2);
+        heap.push(u32::MAX, 3);
+        assert_eq!(heap.pop_min(), Some((100, 1)));
+        assert_eq!(heap.pop_min(), Some((10_000, 2)));
+        assert_eq!(heap.pop_min(), Some((u32::MAX, 3)));
+        assert_eq!(heap.pop_min(), None);
+        assert!(heap.bucket_min.iter().all(|&m| m == u32::MAX));
+
+        heap.clear();
+        heap.push(0, 10);
+        heap.push(1, 11);
+        heap.push(u32::MAX, 12);
+        heap.clear();
+        assert!(heap.bucket_min.iter().all(|&m| m == u32::MAX));
+        assert_eq!(heap.last_key(), 0);
     }
 }
