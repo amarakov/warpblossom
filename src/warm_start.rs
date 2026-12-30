@@ -1915,14 +1915,7 @@ fn solve_warm_leaf_tile<const IS_TORUS: bool, const OPEN_BOUNDARY: bool, const U
     arena.match_region.resize(kr, NONE_U32);
     arena.match_my_leaf.resize(kr, NONE_U32);
     arena.match_peer_leaf.resize(kr, NONE_U32);
-    arena.tree_id.resize(kr, NONE_U32);
-    arena.tree_parent.resize(kr, NONE_U32);
-    arena.parent_my_leaf.resize(kr, NONE_U32);
-    arena.parent_peer_leaf.resize(kr, NONE_U32);
-    arena.tree_next.resize(kr, NONE_U32);
-    arena.in_tree_list.resize(kr, NONE_U32);
-    arena.shrink_gen.resize(kr, 0);
-    arena.lca_stamp.resize(kr, 0);
+    arena.tree_slot.resize(kr, NONE_U32);
     arena.blossom_span.resize(kr, (0, 0));
 
     let mut kept_leaf_count = 0u32;
@@ -1979,6 +1972,8 @@ fn solve_warm_leaf_tile<const IS_TORUS: bool, const OPEN_BOUNDARY: bool, const U
                 ));
             }
             arena.blossom_span[local_i] = (pool_start, l_old);
+            arena.live_blossoms += 1;
+            arena.live_pool_entries += lo;
         }
     }
 
@@ -2069,13 +2064,18 @@ fn solve_warm_leaf_tile<const IS_TORUS: bool, const OPEN_BOUNDARY: bool, const U
             prematch_released_dist1_tile_local(&mut arena, released_start, released_end);
     }
 
+    let mut unmatched_count = 0usize;
+    for r in released_start..released_end {
+        if arena.match_region[r as usize] == NONE_U32 {
+            unmatched_count += 1;
+        }
+    }
+    arena.reserve_trees(unmatched_count);
+
     let mut unmatched_trees = 0u32;
     for r in released_start..released_end {
         if arena.match_region[r as usize] == NONE_U32 {
-            let tid = arena.tree_root_region.len() as u32;
-            arena.tree_root_region.push(r);
-            arena.tree_head.push(NONE_U32);
-            arena.tree_id[r as usize] = tid;
+            let tid = arena.register_tree(r);
             arena.add_to_tree_list(tid, r);
             unmatched_trees += 1;
         }
@@ -2113,6 +2113,7 @@ fn solve_warm_leaf_tile<const IS_TORUS: bool, const OPEN_BOUNDARY: bool, const U
         start_time,
         unmatched_trees,
     )?;
+    arena.release_ephemeral_buffers();
 
     Ok(arena)
 }
@@ -2163,14 +2164,7 @@ fn solve_warm_single_tile<
     arena.match_region.resize(kr, NONE_U32);
     arena.match_my_leaf.resize(kr, NONE_U32);
     arena.match_peer_leaf.resize(kr, NONE_U32);
-    arena.tree_id.resize(kr, NONE_U32);
-    arena.tree_parent.resize(kr, NONE_U32);
-    arena.parent_my_leaf.resize(kr, NONE_U32);
-    arena.parent_peer_leaf.resize(kr, NONE_U32);
-    arena.tree_next.resize(kr, NONE_U32);
-    arena.in_tree_list.resize(kr, NONE_U32);
-    arena.shrink_gen.resize(kr, 0);
-    arena.lca_stamp.resize(kr, 0);
+    arena.tree_slot.resize(kr, NONE_U32);
     arena.blossom_span.resize(kr, (0, 0));
 
     for old_r in 0..old_n_reg {
@@ -2231,6 +2225,8 @@ fn solve_warm_single_tile<
                     .push((old_to_new_reg[ea as usize], old_to_new_reg[eb as usize]));
             }
             arena.blossom_span[nri] = (pool_start, l_old);
+            arena.live_blossoms += 1;
+            arena.live_pool_entries += lo;
         }
     }
 
@@ -2403,13 +2399,18 @@ fn solve_warm_single_tile<
             );
         }
 
+        let mut unmatched_count = 0usize;
+        for r in released_start..released_end {
+            if arena.match_region[r as usize] == NONE_U32 {
+                unmatched_count += 1;
+            }
+        }
+        arena.reserve_trees(unmatched_count);
+
         let mut unmatched_trees = 0u32;
         for r in released_start..released_end {
             if arena.match_region[r as usize] == NONE_U32 {
-                let tid = arena.tree_root_region.len() as u32;
-                arena.tree_root_region.push(r);
-                arena.tree_head.push(NONE_U32);
-                arena.tree_id[r as usize] = tid;
+                let tid = arena.register_tree(r);
                 arena.add_to_tree_list(tid, r);
                 unmatched_trees += 1;
             }
@@ -2444,6 +2445,7 @@ fn solve_warm_single_tile<
                 start_time,
                 unmatched_trees,
             )?;
+            arena.release_ephemeral_buffers();
         }
     }
 
