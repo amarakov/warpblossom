@@ -1972,6 +1972,8 @@ fn solve_warm_leaf_tile<const IS_TORUS: bool, const OPEN_BOUNDARY: bool, const U
                 ));
             }
             arena.blossom_span[local_i] = (pool_start, l_old);
+            arena.live_blossoms += 1;
+            arena.live_pool_entries += lo;
         }
     }
 
@@ -2062,12 +2064,18 @@ fn solve_warm_leaf_tile<const IS_TORUS: bool, const OPEN_BOUNDARY: bool, const U
             prematch_released_dist1_tile_local(&mut arena, released_start, released_end);
     }
 
+    let mut unmatched_count = 0usize;
+    for r in released_start..released_end {
+        if arena.match_region[r as usize] == NONE_U32 {
+            unmatched_count += 1;
+        }
+    }
+    arena.reserve_trees(unmatched_count);
+
     let mut unmatched_trees = 0u32;
     for r in released_start..released_end {
         if arena.match_region[r as usize] == NONE_U32 {
-            let tid = arena.tree_root_region.len() as u32;
-            arena.tree_root_region.push(r);
-            arena.tree_head.push(NONE_U32);
+            let tid = arena.register_tree(r);
             arena.add_to_tree_list(tid, r);
             unmatched_trees += 1;
         }
@@ -2105,6 +2113,7 @@ fn solve_warm_leaf_tile<const IS_TORUS: bool, const OPEN_BOUNDARY: bool, const U
         start_time,
         unmatched_trees,
     )?;
+    arena.release_ephemeral_buffers();
 
     Ok(arena)
 }
@@ -2216,6 +2225,8 @@ fn solve_warm_single_tile<
                     .push((old_to_new_reg[ea as usize], old_to_new_reg[eb as usize]));
             }
             arena.blossom_span[nri] = (pool_start, l_old);
+            arena.live_blossoms += 1;
+            arena.live_pool_entries += lo;
         }
     }
 
@@ -2388,12 +2399,18 @@ fn solve_warm_single_tile<
             );
         }
 
+        let mut unmatched_count = 0usize;
+        for r in released_start..released_end {
+            if arena.match_region[r as usize] == NONE_U32 {
+                unmatched_count += 1;
+            }
+        }
+        arena.reserve_trees(unmatched_count);
+
         let mut unmatched_trees = 0u32;
         for r in released_start..released_end {
             if arena.match_region[r as usize] == NONE_U32 {
-                let tid = arena.tree_root_region.len() as u32;
-                arena.tree_root_region.push(r);
-                arena.tree_head.push(NONE_U32);
+                let tid = arena.register_tree(r);
                 arena.add_to_tree_list(tid, r);
                 unmatched_trees += 1;
             }

@@ -709,11 +709,14 @@ pub(crate) struct TileArena {
     pub(crate) blossom_children_pool: Vec<u32>,
     pub(crate) blossom_edges_pool: Vec<(u32, u32)>,
     pub(crate) free_blossom_ids: Vec<u32>,
+    pub(crate) live_blossoms: usize,
+    pub(crate) live_pool_entries: usize,
     pub(crate) unreclaimed_dead_blossoms: u32,
     pub(crate) unreclaimed_dead_pool_entries: usize,
     pub(crate) gc_runs: u32,
     pub(crate) tree_root_region: Vec<u32>,
     pub(crate) tree_head: Vec<u32>,
+    pub(crate) active_tree_ids: Vec<u32>,
     pub(crate) paused_trees: Vec<PausedTree>,
     pub(crate) dfs_stack: Vec<u32>,
     pub(crate) uf_stack: Vec<(u32, i32)>,
@@ -765,11 +768,14 @@ impl TileArena {
             blossom_children_pool: Vec::new(),
             blossom_edges_pool: Vec::new(),
             free_blossom_ids: Vec::new(),
+            live_blossoms: 0,
+            live_pool_entries: 0,
             unreclaimed_dead_blossoms: 0,
             unreclaimed_dead_pool_entries: 0,
             gc_runs: 0,
             tree_root_region: Vec::new(),
             tree_head: Vec::new(),
+            active_tree_ids: Vec::new(),
             paused_trees: Vec::new(),
             dfs_stack: Vec::new(),
             uf_stack: Vec::new(),
@@ -821,11 +827,14 @@ impl TileArena {
             blossom_children_pool: Vec::new(),
             blossom_edges_pool: Vec::new(),
             free_blossom_ids: Vec::new(),
+            live_blossoms: 0,
+            live_pool_entries: 0,
             unreclaimed_dead_blossoms: 0,
             unreclaimed_dead_pool_entries: 0,
             gc_runs: 0,
             tree_root_region: Vec::new(),
             tree_head: Vec::new(),
+            active_tree_ids: Vec::new(),
             paused_trees: Vec::new(),
             dfs_stack: Vec::new(),
             uf_stack: Vec::new(),
@@ -1041,11 +1050,50 @@ impl TileArena {
     }
 
     #[inline]
+    pub(crate) fn reserve_trees(&mut self, extra: usize) {
+        if extra > 0 {
+            self.tree_root_region.reserve_exact(extra);
+            self.tree_head.reserve_exact(extra);
+            self.active_tree_ids.reserve_exact(extra);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn register_tree(&mut self, root: u32) -> u32 {
+        let tid = self.tree_root_region.len() as u32;
+        self.tree_root_region.push(root);
+        self.tree_head.push(NONE_U32);
+        self.active_tree_ids.push(tid);
+        tid
+    }
+
+    pub(crate) fn release_ephemeral_buffers(&mut self) {
+        self.tree_slots = Vec::new();
+        self.free_tree_slots = Vec::new();
+        self.free_blossom_ids = Vec::new();
+        self.tree_root_region = Vec::new();
+        self.tree_head = Vec::new();
+        self.active_tree_ids = Vec::new();
+        self.dfs_stack = Vec::new();
+        self.uf_stack = Vec::new();
+        self.path_a = Vec::new();
+        self.path_b = Vec::new();
+        self.new_children = Vec::new();
+        self.new_edges = Vec::new();
+        self.requeue_regions = Vec::new();
+        self.edge_queue.clear_and_release();
+        self.shrink_queue.clear_and_release();
+        self.seam_queue.clear_and_release();
+    }
+
+    #[inline]
     fn should_gc_dead_blossoms(&self) -> bool {
-        let reg_threshold = (self.num_defects / 12).clamp(2_048, 524_288);
-        let pool_threshold = (reg_threshold as usize).saturating_mul(8);
-        self.unreclaimed_dead_blossoms >= reg_threshold
-            || self.unreclaimed_dead_pool_entries >= pool_threshold
+        let reg_threshold = (self.state.len() / 8).max(2_048);
+        let pool_floor = reg_threshold.saturating_mul(4).max(16_384);
+        let pool_trigger = self.unreclaimed_dead_pool_entries >= pool_floor
+            && self.unreclaimed_dead_pool_entries.saturating_mul(2)
+                >= self.blossom_children_pool.len();
+        (self.unreclaimed_dead_blossoms as usize) >= reg_threshold || pool_trigger
     }
 
     fn count_dead_regions(&self) -> usize {
@@ -1077,15 +1125,21 @@ impl TileArena {
 
         self.ensure_tree_slot_len();
 
-        for tid in 0..self.tree_head.len() {
+        let mut write_tid = 0usize;
+        for read_tid in 0..self.active_tree_ids.len() {
+            let tid = self.active_tree_ids[read_tid];
+            let ti = tid as usize;
+            if self.tree_head[ti] == NONE_U32 {
+                continue;
+            }
             let mut prev_slot = NONE_U32;
-            let mut cur = self.tree_head[tid];
+            let mut cur = self.tree_head[ti];
             while cur != NONE_U32 {
                 let ci = cur as usize;
                 let slot = self.tree_slot[ci];
-                if slot >= PAUSED_TAG {
+                if slot >= PAUSED_TAG || self.tree_slots[slot as usize].in_tree_list != tid {
                     if prev_slot == NONE_U32 {
-                        self.tree_head[tid] = NONE_U32;
+                        self.tree_head[ti] = NONE_U32;
                     } else {
                         self.tree_slots[prev_slot as usize].tree_next = NONE_U32;
                     }
@@ -1093,9 +1147,8 @@ impl TileArena {
                 }
                 let next = self.tree_slots[slot as usize].tree_next;
                 if self.state[ci] == STATE_DEAD {
-                    debug_assert_eq!(self.tree_slots[slot as usize].in_tree_list, tid as u32);
                     if prev_slot == NONE_U32 {
-                        self.tree_head[tid] = next;
+                        self.tree_head[ti] = next;
                     } else {
                         self.tree_slots[prev_slot as usize].tree_next = next;
                     }
@@ -1105,7 +1158,12 @@ impl TileArena {
                 }
                 cur = next;
             }
+            if self.tree_head[ti] != NONE_U32 {
+                self.active_tree_ids[write_tid] = tid;
+                write_tid += 1;
+            }
         }
+        self.active_tree_ids.truncate(write_tid);
 
         for (pidx, pt) in self.paused_trees.iter_mut().enumerate() {
             if pt.root == NONE_U32 {
@@ -1149,15 +1207,8 @@ impl TileArena {
 
         self.repair_dead_uf_parents();
 
-        let mut live_blossoms = 0usize;
-        let mut live_pool_len = 0usize;
-        for r in 0..n_reg {
-            if self.state[r] != STATE_DEAD && self.is_blossom(r as u32) {
-                live_blossoms += 1;
-                live_pool_len += self.blossom_span_of(r as u32).1 as usize;
-            }
-        }
-
+        let live_blossoms = self.live_blossoms;
+        let live_pool_len = self.live_pool_entries;
         let pool_headroom = (live_pool_len / 8).max(1024);
         let mut new_children = Vec::with_capacity(live_pool_len + pool_headroom);
         let mut new_edges = Vec::with_capacity(live_pool_len + pool_headroom);
@@ -1205,6 +1256,10 @@ impl TileArena {
                 }
             }
         }
+        debug_assert_eq!(new_children.len(), live_pool_len);
+        if self.compact_mode {
+            debug_assert_eq!(new_spans.len(), live_blossoms);
+        }
         self.free_blossom_ids.reverse();
 
         self.blossom_children_pool = new_children;
@@ -1219,32 +1274,30 @@ impl TileArena {
     }
 
     fn compact_local_tile(&mut self) {
+        self.release_ephemeral_buffers();
+        self.tree_slot = Vec::new();
         if self.unreclaimed_dead_blossoms > 0 {
             self.repair_dead_uf_parents();
+            self.uf_stack = Vec::new();
         }
         let n_reg = self.state.len();
         let dead = self.count_dead_regions();
         if dead == 0 {
-            self.free_blossom_ids.clear();
             self.unreclaimed_dead_blossoms = 0;
             self.unreclaimed_dead_pool_entries = 0;
             return;
         }
 
+        let live_count = n_reg - dead;
         let mut map = vec![NONE_U32; n_reg];
-        let mut live_count = 0u32;
-        let mut live_blossoms = 0usize;
-        let mut live_pool_len = 0usize;
+        let mut next_id = 0u32;
         for (r, slot) in map.iter_mut().enumerate() {
             if self.state[r] != STATE_DEAD {
-                *slot = live_count;
-                live_count += 1;
-                if self.is_blossom(r as u32) {
-                    live_blossoms += 1;
-                    live_pool_len += self.blossom_span_of(r as u32).1 as usize;
-                }
+                *slot = next_id;
+                next_id += 1;
             }
         }
+        debug_assert_eq!(next_id as usize, live_count);
 
         for o in &mut self.owner {
             if *o != NONE_U32 {
@@ -1268,6 +1321,8 @@ impl TileArena {
             }
         }
 
+        let live_pool_len = self.live_pool_entries;
+        let live_blossoms = self.live_blossoms;
         let mut new_children = Vec::with_capacity(live_pool_len);
         let mut new_edges = Vec::with_capacity(live_pool_len);
         let mut new_spans = if self.compact_mode {
@@ -1312,44 +1367,40 @@ impl TileArena {
                     self.blossom_span[dst] = (0, 0);
                 }
             }
-            self.parent_blossom[dst] = remap_opt_map(self.parent_blossom[r], &map);
-            self.uf_parent[dst] = remap_opt_map(self.uf_parent[r], &map);
-            self.uf_offset[dst] = self.uf_offset[r];
-            self.state[dst] = self.state[r];
-            self.radius_offset[dst] = self.radius_offset[r];
-            self.owned_head[dst] = self.owned_head[r];
-            self.match_region[dst] = remap_match_map(self.match_region[r], &map);
-            self.match_my_leaf[dst] = remap_opt_map(self.match_my_leaf[r], &map);
-            self.match_peer_leaf[dst] = remap_opt_map(self.match_peer_leaf[r], &map);
             dst += 1;
         }
-        debug_assert_eq!(dst, live_count as usize);
-
-        self.leaf_node.truncate(dst);
-        self.parent_blossom.truncate(dst);
-        self.uf_parent.truncate(dst);
-        self.uf_offset.truncate(dst);
-        self.state.truncate(dst);
-        self.radius_offset.truncate(dst);
-        self.owned_head.truncate(dst);
-        self.match_region.truncate(dst);
-        self.match_my_leaf.truncate(dst);
-        self.match_peer_leaf.truncate(dst);
+        debug_assert_eq!(dst, live_count);
+        debug_assert_eq!(new_children.len(), live_pool_len);
+        self.leaf_node.truncate(live_count);
         if !self.compact_mode {
-            self.blossom_span.truncate(dst);
+            self.blossom_span.truncate(live_count);
         } else {
+            debug_assert_eq!(new_spans.len(), live_blossoms);
             self.compact_blossom_spans = new_spans;
         }
         self.blossom_children_pool = new_children;
         self.blossom_edges_pool = new_edges;
 
+        let old_state = std::mem::take(&mut self.state);
+        compact_inplace_remap_opt(&mut self.parent_blossom, &old_state, &map, live_count, true);
+        compact_inplace_remap_opt(&mut self.uf_parent, &old_state, &map, live_count, true);
+        compact_inplace_copy(&mut self.uf_offset, &old_state, live_count);
+        compact_inplace_copy(&mut self.radius_offset, &old_state, live_count);
+        compact_inplace_copy(&mut self.owned_head, &old_state, live_count);
+        compact_inplace_remap_match(&mut self.match_region, &old_state, &map, live_count);
+        compact_inplace_remap_opt(&mut self.match_my_leaf, &old_state, &map, live_count, true);
+        compact_inplace_remap_opt(
+            &mut self.match_peer_leaf,
+            &old_state,
+            &map,
+            live_count,
+            true,
+        );
+        self.state = old_state;
+        compact_inplace_state(&mut self.state, live_count);
+
         remap_paused_trees_with_map(&mut self.paused_trees, &map);
 
-        self.tree_slot.clear();
-        self.tree_slot.resize(dst, NONE_U32);
-        self.tree_slots.clear();
-        self.free_tree_slots.clear();
-        self.free_blossom_ids.clear();
         self.unreclaimed_dead_blossoms = 0;
         self.unreclaimed_dead_pool_entries = 0;
     }
@@ -1451,12 +1502,57 @@ impl TileArena {
     }
 
     #[inline]
+    fn unlink_from_tree_list(&mut self, r: u32) {
+        let ri = r as usize;
+        let slot = self.tree_slot[ri];
+        if slot >= PAUSED_TAG {
+            return;
+        }
+        let old_tid = self.tree_slots[slot as usize].in_tree_list;
+        if old_tid == NONE_U32 {
+            return;
+        }
+        let ti = old_tid as usize;
+        let mut prev_slot = NONE_U32;
+        let mut cur = self.tree_head[ti];
+        while cur != NONE_U32 {
+            let ci = cur as usize;
+            let cslot = self.tree_slot[ci];
+            if cslot >= PAUSED_TAG || self.tree_slots[cslot as usize].in_tree_list != old_tid {
+                if prev_slot == NONE_U32 {
+                    self.tree_head[ti] = NONE_U32;
+                } else {
+                    self.tree_slots[prev_slot as usize].tree_next = NONE_U32;
+                }
+                break;
+            }
+            let next = self.tree_slots[cslot as usize].tree_next;
+            if cur == r {
+                if prev_slot == NONE_U32 {
+                    self.tree_head[ti] = next;
+                } else {
+                    self.tree_slots[prev_slot as usize].tree_next = next;
+                }
+                break;
+            }
+            prev_slot = cslot;
+            cur = next;
+        }
+        self.tree_slots[slot as usize].tree_next = NONE_U32;
+        self.tree_slots[slot as usize].in_tree_list = NONE_U32;
+    }
+
+    #[inline]
     pub(crate) fn add_to_tree_list(&mut self, tid: u32, r: u32) {
         self.ensure_tree_slot_len();
         let slot = self.ensure_tree_slot(r);
         self.tree_slots[slot].tree_id = tid;
-        if self.tree_slots[slot].in_tree_list == tid {
+        let cur_tid = self.tree_slots[slot].in_tree_list;
+        if cur_tid == tid {
             return;
+        }
+        if cur_tid != NONE_U32 {
+            self.unlink_from_tree_list(r);
         }
         let ti = tid as usize;
         self.tree_slots[slot].tree_next = self.tree_head[ti];
@@ -2081,18 +2177,25 @@ fn solve_leaf_tile_shared<
     }
 
     let n_def = arena.num_defects;
+    let mut unmatched_count = 0usize;
+    for r in 0..n_def {
+        if arena.match_region[r as usize] == NONE_U32 {
+            unmatched_count += 1;
+        }
+    }
+    arena.reserve_trees(unmatched_count);
+
     let mut unmatched_trees = 0u32;
     for r in 0..n_def {
         if arena.match_region[r as usize] == NONE_U32 {
-            let tid = arena.tree_root_region.len() as u32;
-            arena.tree_root_region.push(r);
-            arena.tree_head.push(NONE_U32);
+            let tid = arena.register_tree(r);
             arena.add_to_tree_list(tid, r);
             unmatched_trees += 1;
         }
     }
 
     if unmatched_trees == 0 {
+        arena.release_ephemeral_buffers();
         return Ok(arena);
     }
 
@@ -2126,6 +2229,7 @@ fn solve_leaf_tile_shared<
         start_time,
         unmatched_trees,
     )?;
+    arena.release_ephemeral_buffers();
 
     Ok(arena)
 }
@@ -2524,6 +2628,306 @@ fn remap_global_nodes_with_map(
     }
 }
 
+const COMPACT_CHUNK: usize = 16_384;
+
+fn compute_live_chunk_offsets(state: &[u8]) -> (Vec<usize>, usize) {
+    let n = state.len();
+    let num_chunks = n.div_ceil(COMPACT_CHUNK);
+    let mut offsets = Vec::with_capacity(num_chunks + 1);
+    offsets.push(0);
+    let mut total = 0usize;
+    for chunk in state.chunks(COMPACT_CHUNK) {
+        let mut live = 0usize;
+        for &st in chunk {
+            live += usize::from(st != STATE_DEAD);
+        }
+        total += live;
+        offsets.push(total);
+    }
+    (offsets, total)
+}
+
+fn par_map_chunks_rec<F>(
+    executor: ParallelExecutor,
+    max_workers: usize,
+    c0: usize,
+    c1: usize,
+    map_slice: &mut [u32],
+    f: &F,
+) where
+    F: Fn(usize, &mut [u32]) + Sync,
+{
+    let n_chunks = c1 - c0;
+    if n_chunks == 0 || map_slice.is_empty() {
+        return;
+    }
+    if n_chunks == 1 || max_workers == 0 {
+        let mut rem = map_slice;
+        for ci in c0..c1 {
+            let take = COMPACT_CHUNK.min(rem.len());
+            let (head, tail) = rem.split_at_mut(take);
+            f(ci, head);
+            rem = tail;
+        }
+        return;
+    }
+    let mid = c0 + n_chunks / 2;
+    let split_pos = (mid - c0) * COMPACT_CHUNK;
+    let (left_map, right_map) = map_slice.split_at_mut(split_pos);
+    exec_join(
+        executor,
+        max_workers,
+        || par_map_chunks_rec(executor, max_workers, c0, mid, left_map, f),
+        || par_map_chunks_rec(executor, max_workers, mid, c1, right_map, f),
+    );
+}
+
+fn build_compact_map_exec(
+    state: &[u8],
+    chunk_offsets: &[usize],
+    base_id: u32,
+    executor: ParallelExecutor,
+    max_workers: usize,
+) -> Vec<u32> {
+    let n = state.len();
+    let mut map = vec![NONE_U32; n];
+    if n >= 32_768 && max_workers > 0 {
+        let num_chunks = chunk_offsets.len() - 1;
+        par_map_chunks_rec(
+            executor,
+            max_workers,
+            0,
+            num_chunks,
+            &mut map,
+            &|ci, m_chunk| {
+                let base = ci * COMPACT_CHUNK;
+                let st_chunk = &state[base..base + m_chunk.len()];
+                let mut next_id = base_id + (chunk_offsets[ci] as u32);
+                for (m, &st) in m_chunk.iter_mut().zip(st_chunk) {
+                    if st != STATE_DEAD {
+                        *m = next_id;
+                        next_id += 1;
+                    }
+                }
+                debug_assert_eq!(next_id, base_id + (chunk_offsets[ci + 1] as u32));
+            },
+        );
+    } else {
+        let mut next_id = base_id;
+        for (m, &st) in map.iter_mut().zip(state) {
+            if st != STATE_DEAD {
+                *m = next_id;
+                next_id += 1;
+            }
+        }
+    }
+    map
+}
+
+fn par_compact_chunks_rec<T, F>(
+    executor: ParallelExecutor,
+    max_workers: usize,
+    c0: usize,
+    c1: usize,
+    chunk_offsets: &[usize],
+    out_slice: &mut [T],
+    f: &F,
+) where
+    T: Send,
+    F: Fn(usize, &mut [T]) + Sync,
+{
+    let n_chunks = c1 - c0;
+    if n_chunks == 0 || out_slice.is_empty() {
+        return;
+    }
+    if n_chunks == 1 || max_workers == 0 {
+        let base = chunk_offsets[c0];
+        for ci in c0..c1 {
+            let rel0 = chunk_offsets[ci] - base;
+            let rel1 = chunk_offsets[ci + 1] - base;
+            f(ci, &mut out_slice[rel0..rel1]);
+        }
+        return;
+    }
+    let mid = c0 + n_chunks / 2;
+    let split_pos = chunk_offsets[mid] - chunk_offsets[c0];
+    let (left_out, right_out) = out_slice.split_at_mut(split_pos);
+    exec_join(
+        executor,
+        max_workers,
+        || par_compact_chunks_rec(executor, max_workers, c0, mid, chunk_offsets, left_out, f),
+        || par_compact_chunks_rec(executor, max_workers, mid, c1, chunk_offsets, right_out, f),
+    );
+}
+
+fn compact_inplace_copy<T: Copy>(v: &mut Vec<T>, state: &[u8], live_len: usize) {
+    let mut dst = 0usize;
+    for (r, &st) in state.iter().enumerate() {
+        if st != STATE_DEAD {
+            v[dst] = v[r];
+            dst += 1;
+        }
+    }
+    debug_assert_eq!(dst, live_len);
+    v.truncate(live_len);
+}
+
+fn compact_inplace_state(state: &mut Vec<u8>, live_len: usize) {
+    let mut dst = 0usize;
+    for r in 0..state.len() {
+        let st = state[r];
+        if st != STATE_DEAD {
+            state[dst] = st;
+            dst += 1;
+        }
+    }
+    debug_assert_eq!(dst, live_len);
+    state.truncate(live_len);
+}
+
+fn compact_inplace_remap_opt(
+    v: &mut Vec<u32>,
+    state: &[u8],
+    map: &[u32],
+    live_len: usize,
+    assert_non_dead: bool,
+) {
+    let mut dst = 0usize;
+    for (r, &st) in state.iter().enumerate() {
+        if st != STATE_DEAD {
+            let old = v[r];
+            let mapped = remap_opt_map(old, map);
+            if assert_non_dead {
+                debug_assert!(old == NONE_U32 || mapped != NONE_U32);
+            }
+            v[dst] = mapped;
+            dst += 1;
+        }
+    }
+    debug_assert_eq!(dst, live_len);
+    v.truncate(live_len);
+}
+
+fn compact_inplace_remap_match(v: &mut Vec<u32>, state: &[u8], map: &[u32], live_len: usize) {
+    let mut dst = 0usize;
+    for (r, &st) in state.iter().enumerate() {
+        if st != STATE_DEAD {
+            v[dst] = remap_match_map(v[r], map);
+            dst += 1;
+        }
+    }
+    debug_assert_eq!(dst, live_len);
+    v.truncate(live_len);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn extend_compact_map_exec<F>(
+    dst: &mut Vec<u32>,
+    src: Vec<u32>,
+    sec_state: &[u8],
+    chunk_offsets: &[usize],
+    live_len: usize,
+    headroom: usize,
+    executor: ParallelExecutor,
+    max_workers: usize,
+    f: F,
+) where
+    F: Fn(u32) -> u32 + Sync,
+{
+    let old_len = dst.len();
+    dst.reserve_exact(live_len + headroom);
+    dst.resize(old_len + live_len, NONE_U32);
+    let tail = &mut dst[old_len..];
+    let n = src.len();
+    if n >= 32_768 && max_workers > 0 {
+        let num_chunks = chunk_offsets.len() - 1;
+        let src_ref = src.as_slice();
+        par_compact_chunks_rec(
+            executor,
+            max_workers,
+            0,
+            num_chunks,
+            chunk_offsets,
+            tail,
+            &|ci, out_chunk| {
+                let s0 = ci * COMPACT_CHUNK;
+                let s1 = (s0 + COMPACT_CHUNK).min(n);
+                let mut pos = 0usize;
+                for r in s0..s1 {
+                    if sec_state[r] != STATE_DEAD {
+                        out_chunk[pos] = f(src_ref[r]);
+                        pos += 1;
+                    }
+                }
+                debug_assert_eq!(pos, out_chunk.len());
+            },
+        );
+    } else {
+        let mut pos = 0usize;
+        for (&st, &v) in sec_state.iter().zip(&src) {
+            if st != STATE_DEAD {
+                tail[pos] = f(v);
+                pos += 1;
+            }
+        }
+        debug_assert_eq!(pos, live_len);
+    }
+    drop(src);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn extend_compact_copy_exec<T: Copy + Send + Sync>(
+    dst: &mut Vec<T>,
+    src: Vec<T>,
+    sec_state: &[u8],
+    chunk_offsets: &[usize],
+    live_len: usize,
+    headroom: usize,
+    default_val: T,
+    executor: ParallelExecutor,
+    max_workers: usize,
+) {
+    let old_len = dst.len();
+    dst.reserve_exact(live_len + headroom);
+    dst.resize(old_len + live_len, default_val);
+    let tail = &mut dst[old_len..];
+    let n = src.len();
+    if n >= 32_768 && max_workers > 0 {
+        let num_chunks = chunk_offsets.len() - 1;
+        let src_ref = src.as_slice();
+        par_compact_chunks_rec(
+            executor,
+            max_workers,
+            0,
+            num_chunks,
+            chunk_offsets,
+            tail,
+            &|ci, out_chunk| {
+                let s0 = ci * COMPACT_CHUNK;
+                let s1 = (s0 + COMPACT_CHUNK).min(n);
+                let mut pos = 0usize;
+                for r in s0..s1 {
+                    if sec_state[r] != STATE_DEAD {
+                        out_chunk[pos] = src_ref[r];
+                        pos += 1;
+                    }
+                }
+                debug_assert_eq!(pos, out_chunk.len());
+            },
+        );
+    } else {
+        let mut pos = 0usize;
+        for (&st, &v) in sec_state.iter().zip(&src) {
+            if st != STATE_DEAD {
+                tail[pos] = v;
+                pos += 1;
+            }
+        }
+        debug_assert_eq!(pos, live_len);
+    }
+    drop(src);
+}
+
 fn merge_shared_tiles(
     mut first: TileArena,
     mut second: TileArena,
@@ -2546,19 +2950,34 @@ fn merge_shared_tiles(
                 && (first.rect.x1 == second.rect.x0 || second.rect.x1 == first.rect.x0))
     );
 
-    if first.unreclaimed_dead_blossoms > 0 {
-        first.repair_dead_uf_parents();
-    }
-    if second.unreclaimed_dead_blossoms > 0 {
-        second.repair_dead_uf_parents();
-    }
+    first.release_ephemeral_buffers();
+    second.release_ephemeral_buffers();
+    first.tree_slot = Vec::new();
+    second.tree_slot = Vec::new();
+
+    let ((mut first_chunks, mut first_live), (mut second_chunks, mut second_live)) = exec_join(
+        executor,
+        max_workers,
+        || {
+            if first.unreclaimed_dead_blossoms > 0 {
+                first.repair_dead_uf_parents();
+                first.uf_stack = Vec::new();
+            }
+            compute_live_chunk_offsets(&first.state)
+        },
+        || {
+            if second.unreclaimed_dead_blossoms > 0 {
+                second.repair_dead_uf_parents();
+                second.uf_stack = Vec::new();
+            }
+            compute_live_chunk_offsets(&second.state)
+        },
+    );
 
     let mut first_n = first.state.len();
     let mut second_n = second.state.len();
-    let mut first_dead = first.count_dead_regions();
-    let mut second_dead = second.count_dead_regions();
-    let mut first_live = first_n - first_dead;
-    let mut second_live = second_n - second_dead;
+    let mut first_dead = first_n - first_live;
+    let mut second_dead = second_n - second_live;
 
     if second_live > first_live || (second_live == first_live && first_dead > 0 && second_dead == 0)
     {
@@ -2566,6 +2985,7 @@ fn merge_shared_tiles(
         std::mem::swap(&mut first_n, &mut second_n);
         std::mem::swap(&mut first_dead, &mut second_dead);
         std::mem::swap(&mut first_live, &mut second_live);
+        std::mem::swap(&mut first_chunks, &mut second_chunks);
     }
 
     let new_r_len = first_live + second_live;
@@ -2579,117 +2999,192 @@ fn merge_shared_tiles(
             .iter()
             .filter(|pt| pt.root != NONE_U32)
             .count();
-    let seam_headroom = paused_total.saturating_mul(2).max(256);
+    let seam_headroom = paused_total
+        .saturating_mul(4)
+        .max((new_r_len / 256).min(131_072))
+        .max(1_024);
     let span_headroom = seam_headroom;
     let pool_headroom = seam_headroom.saturating_mul(6);
 
-    let (sec_live_blossoms, sec_live_pool) = if second_dead == 0 {
-        (
-            second.compact_blossom_spans.len(),
-            second.blossom_children_pool.len(),
+    let r_off = first_live as u32;
+    let sec_live_blossoms = second.live_blossoms;
+    let sec_live_pool = second.live_pool_entries;
+
+    let (first_map_opt, second_map_opt) = if first_dead > 0 && second_live > 0 {
+        let first_ref = &first;
+        let second_ref = &second;
+        let fc_ref = &first_chunks;
+        let sc_ref = &second_chunks;
+        exec_join(
+            executor,
+            max_workers,
+            || {
+                let fmap = build_compact_map_exec(
+                    &first_ref.state,
+                    fc_ref,
+                    0,
+                    executor,
+                    max_workers,
+                );
+                remap_global_nodes_with_map(raw, first_ref, &fmap, executor, max_workers);
+                Some(fmap)
+            },
+            || {
+                if second_dead == 0 {
+                    remap_global_nodes_inplace(raw, second_ref, r_off, executor, max_workers);
+                    None
+                } else {
+                    let smap = build_compact_map_exec(
+                        &second_ref.state,
+                        sc_ref,
+                        r_off,
+                        executor,
+                        max_workers,
+                    );
+                    remap_global_nodes_with_map(raw, second_ref, &smap, executor, max_workers);
+                    Some(smap)
+                }
+            },
         )
+    } else if first_dead > 0 {
+        let fmap = build_compact_map_exec(&first.state, &first_chunks, 0, executor, max_workers);
+        remap_global_nodes_with_map(raw, &first, &fmap, executor, max_workers);
+        (Some(fmap), None)
+    } else if second_live > 0 {
+        if second_dead == 0 {
+            remap_global_nodes_inplace(raw, &second, r_off, executor, max_workers);
+            (None, None)
+        } else {
+            let smap =
+                build_compact_map_exec(&second.state, &second_chunks, r_off, executor, max_workers);
+            remap_global_nodes_with_map(raw, &second, &smap, executor, max_workers);
+            (None, Some(smap))
+        }
     } else {
-        let mut lb = 0usize;
-        let mut lp = 0usize;
-        for r in 0..second_n {
-            if second.state[r] != STATE_DEAD && second.is_blossom(r as u32) {
-                lb += 1;
-                lp += second.blossom_span_of(r as u32).1 as usize;
-            }
-        }
-        (lb, lp)
+        (None, None)
     };
+    drop(first_chunks);
 
-    if first_dead > 0 {
-        let mut first_map = vec![NONE_U32; first_n];
-        let mut next_id = 0u32;
-        let mut first_live_blossoms = 0usize;
-        let mut first_live_pool = 0usize;
-        for (r, slot) in first_map.iter_mut().enumerate() {
-            if first.state[r] != STATE_DEAD {
-                *slot = next_id;
-                next_id += 1;
-                if first.is_blossom(r as u32) {
-                    first_live_blossoms += 1;
-                    first_live_pool += first.blossom_span_of(r as u32).1 as usize;
+    if let Some(first_map) = first_map_opt {
+        let first_state = std::mem::take(&mut first.state);
+        {
+            let old_cp = std::mem::take(&mut first.blossom_children_pool);
+            let mut new_children =
+                Vec::with_capacity(first.live_pool_entries + sec_live_pool + pool_headroom);
+            for (r, &st) in first_state.iter().enumerate() {
+                if st == STATE_DEAD {
+                    continue;
+                }
+                let ln = first.leaf_node[r];
+                if (ln & BLOSSOM_TAG) != 0 {
+                    let (os, ol) = first.compact_blossom_spans[(ln & !BLOSSOM_TAG) as usize];
+                    let s = os as usize;
+                    let l = ol as usize;
+                    for &c in &old_cp[s..s + l] {
+                        let nc = first_map[c as usize];
+                        debug_assert_ne!(nc, NONE_U32);
+                        new_children.push(nc);
+                    }
                 }
             }
+            debug_assert_eq!(new_children.len(), first.live_pool_entries);
+            drop(old_cp);
+            first.blossom_children_pool = new_children;
         }
-        debug_assert_eq!(next_id as usize, first_live);
-
-        remap_global_nodes_with_map(raw, &first, &first_map, executor, max_workers);
-
-        let mut new_spans =
-            Vec::with_capacity(first_live_blossoms + sec_live_blossoms + span_headroom);
-        let mut new_children =
-            Vec::with_capacity(first_live_pool + sec_live_pool + pool_headroom);
-        let mut new_edges = Vec::with_capacity(first_live_pool + sec_live_pool + pool_headroom);
-
-        let mut dst = 0usize;
-        for r in 0..first_n {
-            if first.state[r] == STATE_DEAD {
-                continue;
-            }
-            let ln = first.leaf_node[r];
-            if (ln & BLOSSOM_TAG) == 0 {
-                first.leaf_node[dst] = ln;
-            } else {
-                let (os, ol) = first.compact_blossom_spans[(ln & !BLOSSOM_TAG) as usize];
-                let new_start = new_children.len() as u32;
-                let s = os as usize;
-                let l = ol as usize;
-                for i in 0..l {
-                    let c = first.blossom_children_pool[s + i];
-                    let (ea, eb) = first.blossom_edges_pool[s + i];
-                    let nc = first_map[c as usize];
-                    let nea = first_map[ea as usize];
-                    let neb = first_map[eb as usize];
-                    debug_assert_ne!(nc, NONE_U32);
-                    debug_assert_ne!(nea, NONE_U32);
-                    debug_assert_ne!(neb, NONE_U32);
-                    new_children.push(nc);
-                    new_edges.push((nea, neb));
+        {
+            let old_ep = std::mem::take(&mut first.blossom_edges_pool);
+            let old_spans = std::mem::take(&mut first.compact_blossom_spans);
+            let mut new_edges =
+                Vec::with_capacity(first.live_pool_entries + sec_live_pool + pool_headroom);
+            let mut new_spans =
+                Vec::with_capacity(first.live_blossoms + sec_live_blossoms + span_headroom);
+            let mut dst = 0usize;
+            for (r, &st) in first_state.iter().enumerate() {
+                if st == STATE_DEAD {
+                    continue;
                 }
-                let span_idx = new_spans.len() as u32;
-                new_spans.push((new_start, ol));
-                first.leaf_node[dst] = BLOSSOM_TAG | span_idx;
+                let ln = first.leaf_node[r];
+                if (ln & BLOSSOM_TAG) == 0 {
+                    first.leaf_node[dst] = ln;
+                } else {
+                    let (os, ol) = old_spans[(ln & !BLOSSOM_TAG) as usize];
+                    let new_start = new_edges.len() as u32;
+                    let s = os as usize;
+                    let l = ol as usize;
+                    for &(ea, eb) in &old_ep[s..s + l] {
+                        let nea = first_map[ea as usize];
+                        let neb = first_map[eb as usize];
+                        debug_assert_ne!(nea, NONE_U32);
+                        debug_assert_ne!(neb, NONE_U32);
+                        new_edges.push((nea, neb));
+                    }
+                    let span_idx = new_spans.len() as u32;
+                    new_spans.push((new_start, ol));
+                    first.leaf_node[dst] = BLOSSOM_TAG | span_idx;
+                }
+                dst += 1;
             }
-            first.parent_blossom[dst] = remap_opt_map(first.parent_blossom[r], &first_map);
-            first.uf_parent[dst] = remap_opt_map(first.uf_parent[r], &first_map);
-            first.uf_offset[dst] = first.uf_offset[r];
-            first.state[dst] = first.state[r];
-            first.radius_offset[dst] = first.radius_offset[r];
-            first.owned_head[dst] = first.owned_head[r];
-            first.match_region[dst] = remap_match_map(first.match_region[r], &first_map);
-            first.match_my_leaf[dst] = remap_opt_map(first.match_my_leaf[r], &first_map);
-            first.match_peer_leaf[dst] = remap_opt_map(first.match_peer_leaf[r], &first_map);
-            dst += 1;
+            debug_assert_eq!(dst, first_live);
+            debug_assert_eq!(new_edges.len(), first.live_pool_entries);
+            debug_assert_eq!(new_spans.len(), first.live_blossoms);
+            drop(old_ep);
+            drop(old_spans);
+            first.leaf_node.truncate(first_live);
+            first.blossom_edges_pool = new_edges;
+            first.compact_blossom_spans = new_spans;
         }
-        debug_assert_eq!(dst, first_live);
 
-        first.leaf_node.truncate(first_live);
-        first.parent_blossom.truncate(first_live);
-        first.uf_parent.truncate(first_live);
-        first.uf_offset.truncate(first_live);
-        first.state.truncate(first_live);
-        first.radius_offset.truncate(first_live);
-        first.owned_head.truncate(first_live);
-        first.match_region.truncate(first_live);
-        first.match_my_leaf.truncate(first_live);
-        first.match_peer_leaf.truncate(first_live);
-        first.compact_blossom_spans = new_spans;
-        first.blossom_children_pool = new_children;
-        first.blossom_edges_pool = new_edges;
+        compact_inplace_remap_opt(
+            &mut first.parent_blossom,
+            &first_state,
+            &first_map,
+            first_live,
+            true,
+        );
+        compact_inplace_remap_opt(
+            &mut first.uf_parent,
+            &first_state,
+            &first_map,
+            first_live,
+            true,
+        );
+        compact_inplace_copy(&mut first.uf_offset, &first_state, first_live);
+        compact_inplace_copy(&mut first.radius_offset, &first_state, first_live);
+        compact_inplace_copy(&mut first.owned_head, &first_state, first_live);
+        compact_inplace_remap_match(
+            &mut first.match_region,
+            &first_state,
+            &first_map,
+            first_live,
+        );
+        compact_inplace_remap_opt(
+            &mut first.match_my_leaf,
+            &first_state,
+            &first_map,
+            first_live,
+            true,
+        );
+        compact_inplace_remap_opt(
+            &mut first.match_peer_leaf,
+            &first_state,
+            &first_map,
+            first_live,
+            true,
+        );
+        first.state = first_state;
+        compact_inplace_state(&mut first.state, first_live);
 
         remap_paused_trees_with_map(&mut first.paused_trees, &first_map);
         drop(first_map);
     }
 
-    let r_off = first_live as u32;
     first.rect = merged_rect;
+    first.tw_div = MagicDiv::new(merged_rect.width());
     first.num_nodes = merged_rect.num_nodes() as usize;
     first.num_defects += second.num_defects;
     first.owned_count += second.owned_count;
+    first.live_blossoms += sec_live_blossoms;
+    first.live_pool_entries += sec_live_pool;
 
     if second_live == 0 {
         first.leaf_node.reserve_exact(seam_headroom);
@@ -2706,11 +3201,232 @@ fn merge_shared_tiles(
         first.blossom_children_pool.reserve_exact(pool_headroom);
         first.blossom_edges_pool.reserve_exact(pool_headroom);
         merge_paused_trees(&mut first, Vec::new(), r_off);
-    } else if second_dead == 0 {
+    } else if let Some(second_map) = second_map_opt {
+        let sec_state = std::mem::take(&mut second.state);
+        {
+            let sec_ln = std::mem::take(&mut second.leaf_node);
+            let sec_spans = std::mem::take(&mut second.compact_blossom_spans);
+            {
+                let sec_cp = std::mem::take(&mut second.blossom_children_pool);
+                first
+                    .blossom_children_pool
+                    .reserve_exact(sec_live_pool + pool_headroom);
+                for (r, &st) in sec_state.iter().enumerate() {
+                    if st == STATE_DEAD {
+                        continue;
+                    }
+                    let ln = sec_ln[r];
+                    if (ln & BLOSSOM_TAG) != 0 {
+                        let (os, ol) = sec_spans[(ln & !BLOSSOM_TAG) as usize];
+                        let s = os as usize;
+                        let l = ol as usize;
+                        for &c in &sec_cp[s..s + l] {
+                            let nc = second_map[c as usize];
+                            debug_assert_ne!(nc, NONE_U32);
+                            first.blossom_children_pool.push(nc);
+                        }
+                    }
+                }
+                drop(sec_cp);
+            }
+            {
+                let sec_ep = std::mem::take(&mut second.blossom_edges_pool);
+                first.leaf_node.reserve_exact(second_live + seam_headroom);
+                first
+                    .compact_blossom_spans
+                    .reserve_exact(sec_live_blossoms + span_headroom);
+                first
+                    .blossom_edges_pool
+                    .reserve_exact(sec_live_pool + pool_headroom);
+                for (r, &st) in sec_state.iter().enumerate() {
+                    if st == STATE_DEAD {
+                        continue;
+                    }
+                    let ln = sec_ln[r];
+                    if (ln & BLOSSOM_TAG) == 0 {
+                        first.leaf_node.push(ln);
+                    } else {
+                        let (os, ol) = sec_spans[(ln & !BLOSSOM_TAG) as usize];
+                        let new_start = first.blossom_edges_pool.len() as u32;
+                        let s = os as usize;
+                        let l = ol as usize;
+                        for &(ea, eb) in &sec_ep[s..s + l] {
+                            let nea = second_map[ea as usize];
+                            let neb = second_map[eb as usize];
+                            debug_assert_ne!(nea, NONE_U32);
+                            debug_assert_ne!(neb, NONE_U32);
+                            first.blossom_edges_pool.push((nea, neb));
+                        }
+                        let span_idx = first.compact_blossom_spans.len() as u32;
+                        first.compact_blossom_spans.push((new_start, ol));
+                        first.leaf_node.push(BLOSSOM_TAG | span_idx);
+                    }
+                }
+                debug_assert_eq!(
+                    first.blossom_children_pool.len(),
+                    first.blossom_edges_pool.len()
+                );
+                drop(sec_ep);
+            }
+            drop(sec_spans);
+            drop(sec_ln);
+        }
+
+        let smap_ref = second_map.as_slice();
+        extend_compact_map_exec(
+            &mut first.parent_blossom,
+            std::mem::take(&mut second.parent_blossom),
+            &sec_state,
+            &second_chunks,
+            second_live,
+            seam_headroom,
+            executor,
+            max_workers,
+            |v| {
+                let mapped = remap_opt_map(v, smap_ref);
+                debug_assert!(v == NONE_U32 || mapped != NONE_U32);
+                mapped
+            },
+        );
+        extend_compact_map_exec(
+            &mut first.uf_parent,
+            std::mem::take(&mut second.uf_parent),
+            &sec_state,
+            &second_chunks,
+            second_live,
+            seam_headroom,
+            executor,
+            max_workers,
+            |v| {
+                let mapped = remap_opt_map(v, smap_ref);
+                debug_assert!(v == NONE_U32 || mapped != NONE_U32);
+                mapped
+            },
+        );
+        extend_compact_copy_exec(
+            &mut first.uf_offset,
+            std::mem::take(&mut second.uf_offset),
+            &sec_state,
+            &second_chunks,
+            second_live,
+            seam_headroom,
+            0i32,
+            executor,
+            max_workers,
+        );
+        extend_compact_copy_exec(
+            &mut first.radius_offset,
+            std::mem::take(&mut second.radius_offset),
+            &sec_state,
+            &second_chunks,
+            second_live,
+            seam_headroom,
+            0i32,
+            executor,
+            max_workers,
+        );
+        extend_compact_copy_exec(
+            &mut first.owned_head,
+            std::mem::take(&mut second.owned_head),
+            &sec_state,
+            &second_chunks,
+            second_live,
+            seam_headroom,
+            NONE_U32,
+            executor,
+            max_workers,
+        );
+        extend_compact_map_exec(
+            &mut first.match_region,
+            std::mem::take(&mut second.match_region),
+            &sec_state,
+            &second_chunks,
+            second_live,
+            seam_headroom,
+            executor,
+            max_workers,
+            |v| remap_match_map(v, smap_ref),
+        );
+        extend_compact_map_exec(
+            &mut first.match_my_leaf,
+            std::mem::take(&mut second.match_my_leaf),
+            &sec_state,
+            &second_chunks,
+            second_live,
+            seam_headroom,
+            executor,
+            max_workers,
+            |v| {
+                let mapped = remap_opt_map(v, smap_ref);
+                debug_assert!(v == NONE_U32 || mapped != NONE_U32);
+                mapped
+            },
+        );
+        extend_compact_map_exec(
+            &mut first.match_peer_leaf,
+            std::mem::take(&mut second.match_peer_leaf),
+            &sec_state,
+            &second_chunks,
+            second_live,
+            seam_headroom,
+            executor,
+            max_workers,
+            |v| {
+                let mapped = remap_opt_map(v, smap_ref);
+                debug_assert!(v == NONE_U32 || mapped != NONE_U32);
+                mapped
+            },
+        );
+        {
+            let old_len = first.state.len();
+            first.state.reserve_exact(second_live + seam_headroom);
+            first.state.resize(old_len + second_live, STATE_FROZEN);
+            let tail = &mut first.state[old_len..];
+            if second_n >= 32_768 && max_workers > 0 {
+                let num_chunks = second_chunks.len() - 1;
+                let st_ref = sec_state.as_slice();
+                par_compact_chunks_rec(
+                    executor,
+                    max_workers,
+                    0,
+                    num_chunks,
+                    &second_chunks,
+                    tail,
+                    &|ci, out_chunk| {
+                        let s0 = ci * COMPACT_CHUNK;
+                        let s1 = (s0 + COMPACT_CHUNK).min(second_n);
+                        let mut pos = 0usize;
+                        for &st in &st_ref[s0..s1] {
+                            if st != STATE_DEAD {
+                                out_chunk[pos] = st;
+                                pos += 1;
+                            }
+                        }
+                        debug_assert_eq!(pos, out_chunk.len());
+                    },
+                );
+            } else {
+                let mut pos = 0usize;
+                for &st in &sec_state {
+                    if st != STATE_DEAD {
+                        tail[pos] = st;
+                        pos += 1;
+                    }
+                }
+                debug_assert_eq!(pos, second_live);
+            }
+            drop(sec_state);
+        }
+
+        merge_paused_trees_mapped(
+            &mut first,
+            std::mem::take(&mut second.paused_trees),
+            &second_map,
+        );
+        drop(second_map);
+    } else {
         let pool_off = first.blossom_children_pool.len() as u32;
         let span_off = first.compact_blossom_spans.len() as u32;
-
-        remap_global_nodes_inplace(raw, &second, r_off, executor, max_workers);
 
         {
             let sec_ln = std::mem::take(&mut second.leaf_node);
@@ -2814,164 +3530,8 @@ fn merge_shared_tiles(
         }
 
         merge_paused_trees(&mut first, std::mem::take(&mut second.paused_trees), r_off);
-    } else {
-        let mut second_map = vec![NONE_U32; second_n];
-        let mut next_id = r_off;
-        for (r, slot) in second_map.iter_mut().enumerate() {
-            if second.state[r] != STATE_DEAD {
-                *slot = next_id;
-                next_id += 1;
-            }
-        }
-        debug_assert_eq!((next_id - r_off) as usize, second_live);
-
-        remap_global_nodes_with_map(raw, &second, &second_map, executor, max_workers);
-
-        let sec_state = std::mem::take(&mut second.state);
-        {
-            let sec_ln = std::mem::take(&mut second.leaf_node);
-            let sec_spans = std::mem::take(&mut second.compact_blossom_spans);
-            let sec_cp = std::mem::take(&mut second.blossom_children_pool);
-            let sec_ep = std::mem::take(&mut second.blossom_edges_pool);
-            first.leaf_node.reserve_exact(second_live + seam_headroom);
-            first
-                .compact_blossom_spans
-                .reserve_exact(sec_live_blossoms + span_headroom);
-            first
-                .blossom_children_pool
-                .reserve_exact(sec_live_pool + pool_headroom);
-            first
-                .blossom_edges_pool
-                .reserve_exact(sec_live_pool + pool_headroom);
-            for (r, &st) in sec_state.iter().enumerate() {
-                if st == STATE_DEAD {
-                    continue;
-                }
-                let ln = sec_ln[r];
-                if (ln & BLOSSOM_TAG) == 0 {
-                    first.leaf_node.push(ln);
-                } else {
-                    let (os, ol) = sec_spans[(ln & !BLOSSOM_TAG) as usize];
-                    let new_start = first.blossom_children_pool.len() as u32;
-                    let s = os as usize;
-                    let l = ol as usize;
-                    for i in 0..l {
-                        let c = sec_cp[s + i];
-                        let (ea, eb) = sec_ep[s + i];
-                        let nc = second_map[c as usize];
-                        let nea = second_map[ea as usize];
-                        let neb = second_map[eb as usize];
-                        debug_assert_ne!(nc, NONE_U32);
-                        debug_assert_ne!(nea, NONE_U32);
-                        debug_assert_ne!(neb, NONE_U32);
-                        first.blossom_children_pool.push(nc);
-                        first.blossom_edges_pool.push((nea, neb));
-                    }
-                    let span_idx = first.compact_blossom_spans.len() as u32;
-                    first.compact_blossom_spans.push((new_start, ol));
-                    first.leaf_node.push(BLOSSOM_TAG | span_idx);
-                }
-            }
-        }
-        {
-            let sec_pb = std::mem::take(&mut second.parent_blossom);
-            first
-                .parent_blossom
-                .reserve_exact(second_live + seam_headroom);
-            for (&st, &v) in sec_state.iter().zip(&sec_pb) {
-                if st != STATE_DEAD {
-                    first.parent_blossom.push(remap_opt_map(v, &second_map));
-                }
-            }
-        }
-        {
-            let sec_up = std::mem::take(&mut second.uf_parent);
-            first.uf_parent.reserve_exact(second_live + seam_headroom);
-            for (&st, &v) in sec_state.iter().zip(&sec_up) {
-                if st != STATE_DEAD {
-                    first.uf_parent.push(remap_opt_map(v, &second_map));
-                }
-            }
-        }
-        {
-            let sec_uo = std::mem::take(&mut second.uf_offset);
-            first.uf_offset.reserve_exact(second_live + seam_headroom);
-            for (&st, &v) in sec_state.iter().zip(&sec_uo) {
-                if st != STATE_DEAD {
-                    first.uf_offset.push(v);
-                }
-            }
-        }
-        {
-            let sec_ro = std::mem::take(&mut second.radius_offset);
-            first
-                .radius_offset
-                .reserve_exact(second_live + seam_headroom);
-            for (&st, &v) in sec_state.iter().zip(&sec_ro) {
-                if st != STATE_DEAD {
-                    first.radius_offset.push(v);
-                }
-            }
-        }
-        {
-            let sec_oh = std::mem::take(&mut second.owned_head);
-            first.owned_head.reserve_exact(second_live + seam_headroom);
-            for (&st, &v) in sec_state.iter().zip(&sec_oh) {
-                if st != STATE_DEAD {
-                    first.owned_head.push(v);
-                }
-            }
-        }
-        {
-            let sec_mr = std::mem::take(&mut second.match_region);
-            first
-                .match_region
-                .reserve_exact(second_live + seam_headroom);
-            for (&st, &v) in sec_state.iter().zip(&sec_mr) {
-                if st != STATE_DEAD {
-                    first.match_region.push(remap_match_map(v, &second_map));
-                }
-            }
-        }
-        {
-            let sec_ml = std::mem::take(&mut second.match_my_leaf);
-            first
-                .match_my_leaf
-                .reserve_exact(second_live + seam_headroom);
-            for (&st, &v) in sec_state.iter().zip(&sec_ml) {
-                if st != STATE_DEAD {
-                    first.match_my_leaf.push(remap_opt_map(v, &second_map));
-                }
-            }
-        }
-        {
-            let sec_pl = std::mem::take(&mut second.match_peer_leaf);
-            first
-                .match_peer_leaf
-                .reserve_exact(second_live + seam_headroom);
-            for (&st, &v) in sec_state.iter().zip(&sec_pl) {
-                if st != STATE_DEAD {
-                    first.match_peer_leaf.push(remap_opt_map(v, &second_map));
-                }
-            }
-        }
-        {
-            first.state.reserve_exact(second_live + seam_headroom);
-            for &st in &sec_state {
-                if st != STATE_DEAD {
-                    first.state.push(st);
-                }
-            }
-            drop(sec_state);
-        }
-
-        merge_paused_trees_mapped(
-            &mut first,
-            std::mem::take(&mut second.paused_trees),
-            &second_map,
-        );
-        drop(second_map);
     }
+    drop(second_chunks);
 
     let target_reg_cap = new_r_len + seam_headroom;
     shrink_vec_if_oversized(&mut first.leaf_node, target_reg_cap);
@@ -2990,13 +3550,9 @@ fn merge_shared_tiles(
     shrink_vec_if_oversized(&mut first.blossom_children_pool, target_pool_cap);
     shrink_vec_if_oversized(&mut first.blossom_edges_pool, target_pool_cap);
 
-    first.tree_slot.clear();
-    first.tree_slot.reserve_exact(target_reg_cap);
-    first.tree_slot.resize(new_r_len, NONE_U32);
-    shrink_vec_if_oversized(&mut first.tree_slot, target_reg_cap);
-    first.tree_slots.clear();
-    first.free_tree_slots.clear();
-    first.free_blossom_ids.clear();
+    let mut fresh_tree_slot = Vec::with_capacity(target_reg_cap);
+    fresh_tree_slot.resize(new_r_len, NONE_U32);
+    first.tree_slot = fresh_tree_slot;
     first.unreclaimed_dead_blossoms = 0;
     first.unreclaimed_dead_pool_entries = 0;
     first.shrink_gen_counter = first.shrink_gen_counter.max(second.shrink_gen_counter);
@@ -3012,12 +3568,6 @@ fn merge_shared_tiles(
         .tile_merge_rounds
         .max(second.stats.tile_merge_rounds)
         + 1;
-
-    first.tree_root_region.clear();
-    first.tree_head.clear();
-    first.edge_queue.clear();
-    first.shrink_queue.clear();
-    first.seam_queue.clear();
 
     first
 }
@@ -3268,13 +3818,18 @@ pub(crate) fn merge_tiles_y(mut top: TileArena, mut bot: TileArena) -> TileArena
             .iter()
             .filter(|pt| pt.root != NONE_U32)
             .count();
-    let seam_headroom = paused_total.saturating_mul(2).max(256);
+    let seam_headroom = paused_total
+        .saturating_mul(4)
+        .max((new_r_len / 256).min(131_072))
+        .max(1_024);
     let span_headroom = seam_headroom;
     let pool_headroom = seam_headroom.saturating_mul(6);
 
     top.rect.y1 = bot.rect.y1;
     top.num_nodes += bot_nodes;
     top.num_defects += bot.num_defects;
+    top.live_blossoms += bot.live_blossoms;
+    top.live_pool_entries += bot.live_pool_entries;
 
     extend_remap_reg(&mut top.owner, std::mem::take(&mut bot.owner), r_off, 0);
     extend_remap_reg(
@@ -3419,13 +3974,9 @@ pub(crate) fn merge_tiles_y(mut top: TileArena, mut bot: TileArena) -> TileArena
     shrink_vec_if_oversized(&mut top.blossom_children_pool, target_pool_cap);
     shrink_vec_if_oversized(&mut top.blossom_edges_pool, target_pool_cap);
 
-    top.tree_slot.clear();
-    top.tree_slot.reserve_exact(target_reg_cap);
-    top.tree_slot.resize(new_r_len, NONE_U32);
-    shrink_vec_if_oversized(&mut top.tree_slot, target_reg_cap);
-    top.tree_slots.clear();
-    top.free_tree_slots.clear();
-    top.free_blossom_ids.clear();
+    let mut fresh_tree_slot = Vec::with_capacity(target_reg_cap);
+    fresh_tree_slot.resize(new_r_len, NONE_U32);
+    top.tree_slot = fresh_tree_slot;
     top.unreclaimed_dead_blossoms = 0;
     top.unreclaimed_dead_pool_entries = 0;
     top.shrink_gen_counter = top.shrink_gen_counter.max(bot.shrink_gen_counter);
@@ -3437,12 +3988,6 @@ pub(crate) fn merge_tiles_y(mut top: TileArena, mut bot: TileArena) -> TileArena
     top.stats.blossoms_expanded += bot.stats.blossoms_expanded;
     top.stats.augmentations += bot.stats.augmentations;
     top.stats.tile_merge_rounds = top.stats.tile_merge_rounds.max(bot.stats.tile_merge_rounds) + 1;
-
-    top.tree_root_region.clear();
-    top.tree_head.clear();
-    top.edge_queue.clear();
-    top.shrink_queue.clear();
-    top.seam_queue.clear();
 
     top
 }
@@ -3573,7 +4118,10 @@ pub(crate) fn merge_tiles_x(mut left: TileArena, mut right: TileArena) -> TileAr
             .iter()
             .filter(|pt| pt.root != NONE_U32)
             .count();
-    let seam_headroom = paused_total.saturating_mul(2).max(256);
+    let seam_headroom = paused_total
+        .saturating_mul(4)
+        .max((new_r_len / 256).min(131_072))
+        .max(1_024);
     let span_headroom = seam_headroom;
     let pool_headroom = seam_headroom.saturating_mul(6);
 
@@ -3581,6 +4129,8 @@ pub(crate) fn merge_tiles_x(mut left: TileArena, mut right: TileArena) -> TileAr
     left.tw_div = MagicDiv::new(tw);
     left.num_nodes = (tw * th) as usize;
     left.num_defects += right.num_defects;
+    left.live_blossoms += right.live_blossoms;
+    left.live_pool_entries += right.live_pool_entries;
 
     {
         let old_l = std::mem::take(&mut left.owner);
@@ -3741,13 +4291,9 @@ pub(crate) fn merge_tiles_x(mut left: TileArena, mut right: TileArena) -> TileAr
     shrink_vec_if_oversized(&mut left.blossom_children_pool, target_pool_cap);
     shrink_vec_if_oversized(&mut left.blossom_edges_pool, target_pool_cap);
 
-    left.tree_slot.clear();
-    left.tree_slot.reserve_exact(target_reg_cap);
-    left.tree_slot.resize(new_r_len, NONE_U32);
-    shrink_vec_if_oversized(&mut left.tree_slot, target_reg_cap);
-    left.tree_slots.clear();
-    left.free_tree_slots.clear();
-    left.free_blossom_ids.clear();
+    let mut fresh_tree_slot = Vec::with_capacity(target_reg_cap);
+    fresh_tree_slot.resize(new_r_len, NONE_U32);
+    left.tree_slot = fresh_tree_slot;
     left.unreclaimed_dead_blossoms = 0;
     left.unreclaimed_dead_pool_entries = 0;
     left.shrink_gen_counter = left.shrink_gen_counter.max(right.shrink_gen_counter);
@@ -3763,12 +4309,6 @@ pub(crate) fn merge_tiles_x(mut left: TileArena, mut right: TileArena) -> TileAr
         .tile_merge_rounds
         .max(right.stats.tile_merge_rounds)
         + 1;
-
-    left.tree_root_region.clear();
-    left.tree_head.clear();
-    left.edge_queue.clear();
-    left.shrink_queue.clear();
-    left.seam_queue.clear();
 
     left
 }
@@ -3816,6 +4356,7 @@ fn resume_merged_arena_with_backing<
     arena.seam_queue.advance_to(start_time);
 
     let to_resume = std::mem::take(&mut arena.paused_trees);
+    arena.reserve_trees(to_resume.len());
     let mut plus_regions: Vec<u32> = Vec::with_capacity(to_resume.len());
     let mut minus_regions: Vec<u32> = Vec::new();
     let mut unmatched_trees = 0u32;
@@ -3841,9 +4382,7 @@ fn resume_merged_arena_with_backing<
                     && arena.tree_slot[mi] == NONE_U32
             });
 
-        let tid = arena.tree_root_region.len() as u32;
-        arena.tree_root_region.push(pt.root);
-        arena.tree_head.push(NONE_U32);
+        let tid = arena.register_tree(pt.root);
 
         if can_restore_full {
             for m in pt.members {
@@ -3899,7 +4438,9 @@ fn resume_merged_arena_with_backing<
         allow_wrap_y,
         start_time,
         unmatched_trees,
-    )
+    )?;
+    arena.release_ephemeral_buffers();
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4794,11 +5335,10 @@ fn freeze_tree_with_backing<
     while cur != NONE_U32 {
         let ci = cur as usize;
         let slot = arena.tree_slot[ci];
-        let next = if slot < PAUSED_TAG {
-            arena.tree_slots[slot as usize].tree_next
-        } else {
-            NONE_U32
-        };
+        if slot >= PAUSED_TAG || arena.tree_slots[slot as usize].in_tree_list != tid {
+            break;
+        }
+        let next = arena.tree_slots[slot as usize].tree_next;
         if arena.parent_blossom[ci] == NONE_U32 && arena.state[ci] != STATE_DEAD {
             arena.set_region_state(cur, STATE_FROZEN, time);
             arena.requeue_regions.push(cur);
@@ -4857,15 +5397,14 @@ fn pause_tree_with_backing<
     while cur != NONE_U32 {
         let ci = cur as usize;
         let slot = arena.tree_slot[ci];
-        let next = if slot < PAUSED_TAG {
-            arena.tree_slots[slot as usize].tree_next
-        } else {
-            NONE_U32
-        };
+        if slot >= PAUSED_TAG || arena.tree_slots[slot as usize].in_tree_list != tid {
+            break;
+        }
+        let next = arena.tree_slots[slot as usize].tree_next;
         if arena.parent_blossom[ci] == NONE_U32 && arena.state[ci] != STATE_DEAD {
             let was_plus = arena.state[ci] == STATE_PLUS;
             let par_top = arena.tree_parent_top(cur);
-            let (pml, ppl) = if par_top != NONE_U32 && slot < PAUSED_TAG {
+            let (pml, ppl) = if par_top != NONE_U32 {
                 let s = &arena.tree_slots[slot as usize];
                 (s.parent_my_leaf, s.parent_peer_leaf)
             } else {
@@ -5136,6 +5675,8 @@ fn shrink_blossom_with_backing<
         arena.blossom_span[b as usize] = (pool_start, cycle_len as u32);
         b
     };
+    arena.live_blossoms += 1;
+    arena.live_pool_entries += cycle_len;
     let bi = b as usize;
 
     let b_slot = arena.ensure_tree_slot(b);
@@ -5220,6 +5761,8 @@ fn expand_blossom_with_backing<
     if !arena.compact_mode {
         arena.blossom_span[bi] = (0, 0);
     }
+    arena.live_blossoms -= 1;
+    arena.live_pool_entries -= len as usize;
     arena.unreclaimed_dead_blossoms += 1;
     arena.unreclaimed_dead_pool_entries += len as usize;
     let s = start as usize;
@@ -5465,8 +6008,8 @@ fn freeze_expanded_pair_tiled(
     let i2 = c2 as usize;
     let s1 = arena.tree_slot[i1];
     if s1 < PAUSED_TAG {
-        arena.tree_slots[s1 as usize].tree_id = NONE_U32;
-        arena.tree_slots[s1 as usize].tree_parent = NONE_U32;
+        arena.unlink_from_tree_list(c1);
+        arena.release_tree_slot(c1, NONE_U32);
     } else {
         arena.tree_slot[i1] = NONE_U32;
     }
@@ -5477,8 +6020,8 @@ fn freeze_expanded_pair_tiled(
 
     let s2 = arena.tree_slot[i2];
     if s2 < PAUSED_TAG {
-        arena.tree_slots[s2 as usize].tree_id = NONE_U32;
-        arena.tree_slots[s2 as usize].tree_parent = NONE_U32;
+        arena.unlink_from_tree_list(c2);
+        arena.release_tree_slot(c2, NONE_U32);
     } else {
         arena.tree_slot[i2] = NONE_U32;
     }
@@ -6021,27 +6564,6 @@ mod tests {
             root.state.capacity(),
             root.state.len()
         );
-        let live_blossoms = root
-            .state
-            .iter()
-            .enumerate()
-            .filter(|&(r, &s)| s != STATE_DEAD && root.is_blossom(r as u32))
-            .count();
-        println!(
-            "L={} defects={} created={} expanded={} live_blossoms={} state_len={} state_cap={} spans_len={} spans_cap={} pool_len={} pool_cap={} gc_runs={}",
-            l,
-            root.num_defects,
-            root.stats.blossoms_created,
-            root.stats.blossoms_expanded,
-            live_blossoms,
-            root.state.len(),
-            root.state.capacity(),
-            root.compact_blossom_spans.len(),
-            root.compact_blossom_spans.capacity(),
-            root.blossom_children_pool.len(),
-            root.blossom_children_pool.capacity(),
-            root.gc_runs
-        );
     }
 
     #[test]
@@ -6121,11 +6643,16 @@ mod tests {
                 .iter()
                 .filter(|pt| pt.root != NONE_U32)
                 .count();
-        let expected_headroom = paused_total.saturating_mul(2).max(256);
+        let new_r_len = left_live + right_live;
+        let expected_headroom = paused_total
+            .saturating_mul(4)
+            .max((new_r_len / 256).min(131_072))
+            .max(1_024);
 
         let mut merged = merge_shared_tiles(left, right, raw, ParallelExecutor::SpinPool, 1);
         assert_eq!(merged.count_dead_regions(), 0);
-        assert_eq!(merged.state.len(), left_live + right_live);
+        assert_eq!(merged.state.len(), new_r_len);
+        assert_eq!(merged.tw_div.divisor(), merged.rect.width());
         assert!(merged.free_blossom_ids.is_empty());
         assert_eq!(merged.unreclaimed_dead_blossoms, 0);
 
@@ -6168,15 +6695,6 @@ mod tests {
             "unexpected doubling after seam resume: cap={} len={}",
             merged.state.capacity(),
             merged.state.len()
-        );
-        println!(
-            "merge_test left_dead={} right_dead={} post_merge_live={} resumed_len={} resumed_cap={} headroom={}",
-            left_dead,
-            right_dead,
-            left_live + right_live,
-            merged.state.len(),
-            merged.state.capacity(),
-            expected_headroom
         );
 
         let (pairs, total_weight, homology_winding) =
@@ -6236,10 +6754,9 @@ mod tests {
                 arena.owned_count += 1;
             }
             let mut unmatched = 0u32;
+            arena.reserve_trees(arena.num_defects as usize);
             for r in 0..arena.num_defects {
-                let tid = arena.tree_root_region.len() as u32;
-                arena.tree_root_region.push(r);
-                arena.tree_head.push(NONE_U32);
+                let tid = arena.register_tree(r);
                 arena.add_to_tree_list(tid, r);
                 unmatched += 1;
             }
@@ -6364,5 +6881,571 @@ mod tests {
         );
         assert_eq!(arena.leaf_node.capacity(), grown_cap);
         assert_eq!(arena.tree_slot.capacity(), grown_cap);
+    }
+
+    #[test]
+    fn cross_tree_tree_head_unlink_and_gc_does_not_corrupt_or_panic() {
+        let rect = TileRect {
+            x0: 0,
+            x1: 16,
+            y0: 0,
+            y1: 16,
+        };
+        let mut arena = TileArena::new_shared(rect, 64, 16);
+        let a = arena.push_region(0, STATE_PLUS, 0, 0, NONE_U32);
+        let c = arena.push_region(1, STATE_PLUS, 0, 1, NONE_U32);
+        let d = arena.push_region(2, STATE_PLUS, 0, 2, NONE_U32);
+        let e = arena.push_region(3, STATE_PLUS, 0, 3, NONE_U32);
+        arena.num_defects = 4;
+
+        let span_idx = arena.compact_blossom_spans.len() as u32;
+        arena.compact_blossom_spans.push((0, 0));
+        let b = arena.push_region(BLOSSOM_TAG | span_idx, STATE_MINUS, 0, NONE_U32, NONE_U32);
+        arena.live_blossoms = 1;
+
+        let tid1 = arena.register_tree(a);
+        let tid2 = arena.register_tree(d);
+
+        arena.add_to_tree_list(tid1, c);
+        arena.add_to_tree_list(tid1, b);
+        arena.add_to_tree_list(tid1, a);
+
+        arena.add_to_tree_list(tid2, e);
+        arena.add_to_tree_list(tid2, d);
+
+        arena.add_to_tree_list(tid2, b);
+
+        let mut list1 = Vec::new();
+        let mut cur = arena.tree_head[tid1 as usize];
+        while cur != NONE_U32 {
+            list1.push(cur);
+            let slot = arena.tree_slot[cur as usize];
+            cur = arena.tree_slots[slot as usize].tree_next;
+        }
+        assert_eq!(list1, vec![a, c]);
+
+        arena.state[b as usize] = STATE_DEAD;
+        arena.leaf_node[b as usize] = NONE_U32;
+        arena.live_blossoms = 0;
+        arena.unreclaimed_dead_blossoms = 1;
+
+        let slot_a = arena.tree_slot[a as usize] as usize;
+        let saved_next_a = arena.tree_slots[slot_a].tree_next;
+        arena.tree_slots[slot_a].tree_next = b;
+
+        arena.gc_dead_blossoms();
+
+        let slot_a2 = arena.tree_slot[a as usize] as usize;
+        assert_eq!(arena.tree_slots[slot_a2].tree_next, NONE_U32);
+        assert_eq!(saved_next_a, c);
+        assert_eq!(arena.tree_slot[b as usize], NONE_U32);
+
+        let mut list2 = Vec::new();
+        let mut cur2 = arena.tree_head[tid2 as usize];
+        while cur2 != NONE_U32 {
+            list2.push(cur2);
+            let slot = arena.tree_slot[cur2 as usize];
+            cur2 = arena.tree_slots[slot as usize].tree_next;
+        }
+        assert_eq!(list2, vec![d, e]);
+        assert!(arena.free_blossom_ids.contains(&b));
+    }
+
+    #[test]
+    fn tile_arena_non_compact_midloop_gc_triggers_and_verifies_cert() {
+        let l = 192u32;
+        let topo = Topology::TorusGrid2D {
+            width: l,
+            height: l,
+        };
+        let grid = ImplicitGrid::new(topo).expect("grid");
+        let defects_u32 = gen_dense_defects_xorshift(l, l, 0xA10C_0192_0004);
+        let defects: Vec<NodeId> = defects_u32.iter().copied().map(NodeId).collect();
+        let rect = TileRect {
+            x0: 0,
+            x1: l,
+            y0: 0,
+            y1: l,
+        };
+        let mut arena = TileArena::new(rect, 64, defects_u32.len());
+        assert!(!arena.compact_mode);
+        for (idx, &d) in defects_u32.iter().enumerate() {
+            let r = idx as u32;
+            arena.push_region(d, STATE_PLUS, 0, d, NONE_U32);
+            arena.defect_region[d as usize] = r;
+            arena.owner[d as usize] = r;
+            arena.source_leaf[d as usize] = r;
+            arena.num_defects = r + 1;
+            arena.owned_count += 1;
+        }
+        arena.reserve_trees(arena.num_defects as usize);
+        let mut unmatched = 0u32;
+        for r in 0..arena.num_defects {
+            let tid = arena.register_tree(r);
+            arena.add_to_tree_list(tid, r);
+            unmatched += 1;
+        }
+        for r in 0..arena.num_defects {
+            let u = arena.leaf_node[r as usize];
+            schedule_outgoing_vertex_tiled::<true, false, true>(
+                &grid,
+                None,
+                &mut arena,
+                true,
+                true,
+                u,
+                0,
+            );
+        }
+        run_blossom_loop::<true, false, true>(&grid, None, &mut arena, true, true, 0, unmatched)
+            .expect("non-compact loop");
+
+        assert!(arena.gc_runs > 0);
+        assert!(arena.stats.blossoms_expanded > 5_000);
+        assert_eq!(arena.blossom_span.len(), arena.state.len());
+        assert!(
+            arena.state.len()
+                < (arena.num_defects as usize) + (arena.stats.blossoms_created as usize)
+        );
+
+        let (pairs, total_weight, homology_winding) =
+            extract_matching_tiled::<true, true>(&grid, &arena);
+        let dual_obj = compute_dual_objective_2x_tiled(&arena);
+        assert_eq!(dual_obj, (total_weight as i64) * 2);
+        let sol = MatchingSolution {
+            total_weight,
+            dual_objective_2x: dual_obj,
+            pairs,
+            homology_winding,
+            stats: arena.stats,
+        };
+        let cert = build_dual_certificate_tiled(&arena, (l * l) as usize, total_weight, dual_obj);
+        crate::certificate::verify_primal_dual_certificate(
+            &grid,
+            WeightMode::UnitWeight,
+            &defects,
+            None,
+            &sol,
+            &cert,
+        )
+        .expect("valid cert in non-compact mode");
+    }
+
+    #[test]
+    fn small_integer_weight_and_open_boundary_midloop_gc_and_merge_compaction() {
+        let open_l = 256u32;
+        let open_topo = Topology::PlanarGrid2D {
+            width: open_l,
+            height: open_l,
+            boundary_mode: BoundaryMode::OpenBoundaryVirtualNodes,
+        };
+        let open_grid = ImplicitGrid::new(open_topo).expect("open grid");
+        let open_defects_u32 = gen_dense_defects_xorshift(open_l, open_l, 0x0FE4_0192_0005);
+        let open_defects: Vec<NodeId> = open_defects_u32.iter().copied().map(NodeId).collect();
+        let cfg = SolverConfig {
+            parallel_threads: 4,
+            tile_grid: Some((2, 2)),
+            enable_dist1_prematch: false,
+            verify_certificate_debug: true,
+            ..SolverConfig::default()
+        };
+        let open_x_cuts = [0u32, open_l / 2, open_l];
+        let open_y_cuts = [0u32, open_l / 2, open_l];
+        let mut tile_defects = vec![Vec::new(); 4];
+        for &d in &open_defects_u32 {
+            let (gy, gx) = open_grid.divmod_width(d);
+            tile_defects[usize::from(gy >= open_l / 2) * 2 + usize::from(gx >= open_l / 2)].push(d);
+        }
+        let mut global_nodes = GlobalNodeArena::new(open_l, open_l);
+        let open_root = solve_subtree_shared::<false, true, true>(
+            &open_grid,
+            &cfg,
+            None,
+            &open_x_cuts,
+            &open_y_cuts,
+            2,
+            &tile_defects,
+            0,
+            2,
+            0,
+            2,
+            global_nodes.as_raw(),
+            ParallelExecutor::SpinPool,
+            3,
+        )
+        .expect("open subtree");
+        assert!(open_root.gc_runs > 0);
+        let (pairs, total_weight, winding) =
+            extract_matching_tiled::<false, true>(&open_grid, &open_root);
+        let dual_obj = compute_dual_objective_2x_tiled(&open_root);
+        let sol = MatchingSolution {
+            total_weight,
+            dual_objective_2x: dual_obj,
+            pairs,
+            homology_winding: winding,
+            stats: open_root.stats,
+        };
+        let cert = build_dual_certificate_tiled(
+            &open_root,
+            (open_l * open_l) as usize,
+            total_weight,
+            dual_obj,
+        );
+        crate::certificate::verify_primal_dual_certificate(
+            &open_grid,
+            WeightMode::UnitWeight,
+            &open_defects,
+            None,
+            &sol,
+            &cert,
+        )
+        .expect("open cert");
+
+        let l = 256u32;
+        let x_cuts = [0u32, l / 2, l];
+        let y_cuts = [0u32, l];
+        let w_topo = Topology::TorusGrid2D {
+            width: l,
+            height: l,
+        };
+        let w_grid = ImplicitGrid::new(w_topo).expect("weighted grid");
+        let w_defects_u32 = gen_dense_defects_xorshift(l, l, 0x0E16_0192_0006);
+        let w_defects: Vec<NodeId> = w_defects_u32.iter().copied().map(NodeId).collect();
+        let mut ws = 0x9988_7766_5544_3322u64;
+        let n_edges = (l as usize) * (l as usize);
+        let mut horizontal = Vec::with_capacity(n_edges);
+        let mut vertical = Vec::with_capacity(n_edges);
+        for _ in 0..n_edges {
+            ws ^= ws << 13;
+            ws ^= ws >> 7;
+            ws ^= ws << 17;
+            horizontal.push(((ws % 3) as u16) + 1);
+            ws ^= ws << 13;
+            ws ^= ws >> 7;
+            ws ^= ws << 17;
+            vertical.push(((ws % 3) as u16) + 1);
+        }
+        let ew = GridEdgeWeights {
+            horizontal,
+            vertical,
+        };
+        let mut w_tile_defects = vec![Vec::new(); 2];
+        for &d in &w_defects_u32 {
+            let (_gy, gx) = w_grid.divmod_width(d);
+            w_tile_defects[usize::from(gx >= l / 2)].push(d);
+        }
+        let mut w_global = GlobalNodeArena::new(l, l);
+        let w_root = solve_subtree_shared::<true, false, false>(
+            &w_grid,
+            &cfg,
+            Some(&ew),
+            &x_cuts,
+            &y_cuts,
+            2,
+            &w_tile_defects,
+            0,
+            2,
+            0,
+            1,
+            w_global.as_raw(),
+            ParallelExecutor::Rayon,
+            3,
+        )
+        .expect("weighted subtree");
+        assert!(w_root.gc_runs > 0);
+        let (wpairs, wweight, wwinding) =
+            extract_matching_tiled::<true, false>(&w_grid, &w_root);
+        let wdual = compute_dual_objective_2x_tiled(&w_root);
+        let wsol = MatchingSolution {
+            total_weight: wweight,
+            dual_objective_2x: wdual,
+            pairs: wpairs,
+            homology_winding: wwinding,
+            stats: w_root.stats,
+        };
+        let wcert = build_dual_certificate_tiled(&w_root, (l * l) as usize, wweight, wdual);
+        crate::certificate::verify_primal_dual_certificate(
+            &w_grid,
+            WeightMode::SmallIntegerWeight {
+                max_edge_weight: 3,
+            },
+            &w_defects,
+            Some(&ew),
+            &wsol,
+            &wcert,
+        )
+        .expect("weighted cert");
+    }
+
+    #[test]
+    fn asymmetric_merge_shared_tiles_branches_and_shrink_oversized() {
+        let mut big: Vec<u32> = Vec::with_capacity(200_000);
+        big.resize(20_000, 7);
+        shrink_vec_if_oversized(&mut big, 22_000);
+        assert!(big.capacity() < 100_000);
+        assert!(big.capacity() >= 22_000);
+
+        let mut modest: Vec<u32> = Vec::with_capacity(25_000);
+        modest.resize(20_000, 7);
+        let cap_before = modest.capacity();
+        shrink_vec_if_oversized(&mut modest, 22_000);
+        assert_eq!(modest.capacity(), cap_before);
+
+        let n_par = 50_003usize;
+        let mut par_state = Vec::with_capacity(n_par);
+        for i in 0..n_par {
+            par_state.push(if (i % 5) == 0 { STATE_DEAD } else { STATE_FROZEN });
+        }
+        let (chunks, live) = compute_live_chunk_offsets(&par_state);
+        for exec in [ParallelExecutor::SpinPool, ParallelExecutor::Rayon] {
+            let map = build_compact_map_exec(&par_state, &chunks, 100, exec, 3);
+            let mut expected = 100u32;
+            for (&st, &m) in par_state.iter().zip(&map) {
+                if st == STATE_DEAD {
+                    assert_eq!(m, NONE_U32);
+                } else {
+                    assert_eq!(m, expected);
+                    expected += 1;
+                }
+            }
+            assert_eq!((expected - 100) as usize, live);
+            let mut dst = vec![999u32; 7];
+            let src: Vec<u32> = (0..(n_par as u32)).collect();
+            extend_compact_map_exec(&mut dst, src, &par_state, &chunks, live, 64, exec, 3, |v| {
+                v * 2 + 1
+            });
+            assert_eq!(dst.len(), 7 + live);
+            let mut k = 7usize;
+            for (i, &st) in par_state.iter().enumerate() {
+                if st != STATE_DEAD {
+                    assert_eq!(dst[k], (i as u32) * 2 + 1);
+                    k += 1;
+                }
+            }
+        }
+
+        let w = 128u32;
+        let h = 64u32;
+        let topo = Topology::PlanarGrid2D {
+            width: w,
+            height: h,
+            boundary_mode: BoundaryMode::Free,
+        };
+        let grid = ImplicitGrid::new(topo).expect("grid");
+        let cfg = SolverConfig {
+            parallel_threads: 2,
+            tile_grid: Some((2, 1)),
+            enable_dist1_prematch: false,
+            verify_certificate_debug: true,
+            ..SolverConfig::default()
+        };
+        let left_rect = TileRect {
+            x0: 0,
+            x1: 64,
+            y0: 0,
+            y1: 64,
+        };
+        let right_rect = TileRect {
+            x0: 64,
+            x1: 128,
+            y0: 0,
+            y1: 64,
+        };
+        let dense_all = gen_dense_defects_xorshift(w, h, 0xA5A5_1280_0007);
+        let mut left_defs: Vec<u32> = dense_all
+            .iter()
+            .copied()
+            .filter(|&d| (d % w) < 64)
+            .collect();
+        if (left_defs.len() & 1) != 0 {
+            left_defs.pop();
+        }
+
+        {
+            let mut global = GlobalNodeArena::new(w, h);
+            let raw = global.as_raw();
+            let left = solve_leaf_tile_shared::<false, false, true>(
+                &grid,
+                &cfg,
+                None,
+                left_rect,
+                &left_defs,
+                raw,
+            )
+            .expect("left");
+            assert!(left.count_dead_regions() > 0);
+            let right_empty = TileArena::new_shared(right_rect, 64, 0);
+            let mut merged = merge_shared_tiles(left, right_empty, raw, ParallelExecutor::SpinPool, 1);
+            assert_eq!(merged.count_dead_regions(), 0);
+            assert_eq!(merged.tw_div.divisor(), w);
+            let mut backing = SharedGlobalBacking::new(raw, merged.rect);
+            resume_merged_arena_with_backing::<false, false, true, _>(
+                &grid,
+                None,
+                &mut merged,
+                &mut backing,
+            )
+            .expect("resume empty right");
+            let defects: Vec<NodeId> = left_defs.iter().copied().map(NodeId).collect();
+            let (pairs, total_weight, winding) =
+                extract_matching_tiled::<false, true>(&grid, &merged);
+            let dual_obj = compute_dual_objective_2x_tiled(&merged);
+            let sol = MatchingSolution {
+                total_weight,
+                dual_objective_2x: dual_obj,
+                pairs,
+                homology_winding: winding,
+                stats: merged.stats,
+            };
+            let cert =
+                build_dual_certificate_tiled(&merged, (w * h) as usize, total_weight, dual_obj);
+            crate::certificate::verify_primal_dual_certificate(
+                &grid,
+                WeightMode::UnitWeight,
+                &defects,
+                None,
+                &sol,
+                &cert,
+            )
+            .expect("cert empty right");
+        }
+
+        {
+            let right_sparse = vec![10 * w + 70, 10 * w + 72, 20 * w + 80, 20 * w + 82];
+            let mut all_defs = left_defs.clone();
+            all_defs.extend_from_slice(&right_sparse);
+            let mut global = GlobalNodeArena::new(w, h);
+            let raw = global.as_raw();
+            let left = solve_leaf_tile_shared::<false, false, true>(
+                &grid,
+                &cfg,
+                None,
+                left_rect,
+                &left_defs,
+                raw,
+            )
+            .expect("left dense");
+            let right = solve_leaf_tile_shared::<false, false, true>(
+                &grid,
+                &cfg,
+                None,
+                right_rect,
+                &right_sparse,
+                raw,
+            )
+            .expect("right sparse");
+            assert!(left.count_dead_regions() > 0);
+            assert_eq!(right.count_dead_regions(), 0);
+            let mut merged = merge_shared_tiles(left, right, raw, ParallelExecutor::SpinPool, 1);
+            assert_eq!(merged.count_dead_regions(), 0);
+            let mut backing = SharedGlobalBacking::new(raw, merged.rect);
+            resume_merged_arena_with_backing::<false, false, true, _>(
+                &grid,
+                None,
+                &mut merged,
+                &mut backing,
+            )
+            .expect("resume first_dead_only");
+            let defects: Vec<NodeId> = all_defs.iter().copied().map(NodeId).collect();
+            let (pairs, total_weight, winding) =
+                extract_matching_tiled::<false, true>(&grid, &merged);
+            let dual_obj = compute_dual_objective_2x_tiled(&merged);
+            let sol = MatchingSolution {
+                total_weight,
+                dual_objective_2x: dual_obj,
+                pairs,
+                homology_winding: winding,
+                stats: merged.stats,
+            };
+            let cert =
+                build_dual_certificate_tiled(&merged, (w * h) as usize, total_weight, dual_obj);
+            crate::certificate::verify_primal_dual_certificate(
+                &grid,
+                WeightMode::UnitWeight,
+                &defects,
+                None,
+                &sol,
+                &cert,
+            )
+            .expect("cert first_dead_only");
+        }
+
+        {
+            let mut left_sparse = Vec::new();
+            for row in 0..32u32 {
+                for col in 0..16u32 {
+                    let x = col * 4;
+                    let y = row * 2;
+                    left_sparse.push(y * w + x);
+                    left_sparse.push(y * w + x + 1);
+                }
+            }
+            let right_small_dense: Vec<u32> = dense_all
+                .iter()
+                .copied()
+                .filter(|&d| (d % w) >= 64 && (d % w) < 96 && (d / w) < 28)
+                .collect();
+            let mut right_trimmed = right_small_dense;
+            if (right_trimmed.len() & 1) != 0 {
+                right_trimmed.pop();
+            }
+            let mut all_defs = left_sparse.clone();
+            all_defs.extend_from_slice(&right_trimmed);
+            let mut global = GlobalNodeArena::new(w, h);
+            let raw = global.as_raw();
+            let left = solve_leaf_tile_shared::<false, false, true>(
+                &grid,
+                &cfg,
+                None,
+                left_rect,
+                &left_sparse,
+                raw,
+            )
+            .expect("left clean");
+            let right = solve_leaf_tile_shared::<false, false, true>(
+                &grid,
+                &cfg,
+                None,
+                right_rect,
+                &right_trimmed,
+                raw,
+            )
+            .expect("right dead");
+            assert_eq!(left.count_dead_regions(), 0);
+            assert!(right.count_dead_regions() > 0);
+            assert!(left.state.len() > right.state.len() - right.count_dead_regions());
+            let mut merged = merge_shared_tiles(left, right, raw, ParallelExecutor::Rayon, 2);
+            assert_eq!(merged.count_dead_regions(), 0);
+            let mut backing = SharedGlobalBacking::new(raw, merged.rect);
+            resume_merged_arena_with_backing::<false, false, true, _>(
+                &grid,
+                None,
+                &mut merged,
+                &mut backing,
+            )
+            .expect("resume second_dead_only");
+            let defects: Vec<NodeId> = all_defs.iter().copied().map(NodeId).collect();
+            let (pairs, total_weight, winding) =
+                extract_matching_tiled::<false, true>(&grid, &merged);
+            let dual_obj = compute_dual_objective_2x_tiled(&merged);
+            let sol = MatchingSolution {
+                total_weight,
+                dual_objective_2x: dual_obj,
+                pairs,
+                homology_winding: winding,
+                stats: merged.stats,
+            };
+            let cert =
+                build_dual_certificate_tiled(&merged, (w * h) as usize, total_weight, dual_obj);
+            crate::certificate::verify_primal_dual_certificate(
+                &grid,
+                WeightMode::UnitWeight,
+                &defects,
+                None,
+                &sol,
+                &cert,
+            )
+            .expect("cert second_dead_only");
+        }
     }
 }

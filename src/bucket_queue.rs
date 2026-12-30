@@ -37,6 +37,16 @@ impl<T> CircularBucketQueue<T> {
         self.current_time = 0;
     }
 
+    pub fn clear_and_release(&mut self) {
+        for bucket in &mut self.ring {
+            *bucket = Vec::new();
+        }
+        self.overflow = Vec::new();
+        self.count = 0;
+        self.ring_count = 0;
+        self.current_time = 0;
+    }
+
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.count == 0

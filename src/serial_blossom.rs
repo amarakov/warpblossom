@@ -193,6 +193,7 @@ fn solve_serial_typed<const IS_TORUS: bool, const OPEN_BOUNDARY: bool, const UNI
         return Ok((sol, cert, snap));
     }
 
+    arena.reserve_for_defects(n_def);
     for (idx, &d) in defects.iter().enumerate() {
         if d.0 >= n_nodes {
             arena.clear_previous_solve();
@@ -224,12 +225,26 @@ fn solve_serial_typed<const IS_TORUS: bool, const OPEN_BOUNDARY: bool, const UNI
         stats.dist1_prematched_pairs = prematch_distance_1::<IS_TORUS>(grid, arena);
     }
 
+    let mut unmatched_count = 0usize;
+    for r in 0..n_def {
+        if arena.match_region[r] == NONE_U32 {
+            unmatched_count += 1;
+        }
+    }
+    if arena.tree_root_region.capacity() < unmatched_count {
+        arena.tree_root_region.reserve_exact(unmatched_count);
+    }
+    if arena.tree_head.capacity() < unmatched_count {
+        arena.tree_head.reserve_exact(unmatched_count);
+    }
+    if arena.active_tree_ids.capacity() < unmatched_count {
+        arena.active_tree_ids.reserve_exact(unmatched_count);
+    }
+
     let mut unmatched_trees = 0u32;
     for r in 0..(n_def as u32) {
         if arena.match_region[r as usize] == NONE_U32 {
-            let tid = arena.tree_root_region.len() as u32;
-            arena.tree_root_region.push(r);
-            arena.tree_head.push(NONE_U32);
+            let tid = arena.register_tree(r);
             arena.tree_id[r as usize] = tid;
             arena.add_to_tree_list(tid, r);
             unmatched_trees += 1;
@@ -854,6 +869,9 @@ fn freeze_tree<const IS_TORUS: bool, const OPEN_BOUNDARY: bool, const UNIT_WEIGH
 
     while cur != NONE_U32 {
         let ci = cur as usize;
+        if arena.in_tree_list[ci] != tid {
+            break;
+        }
         let next = arena.tree_next[ci];
         arena.tree_next[ci] = NONE_U32;
         arena.in_tree_list[ci] = NONE_U32;
@@ -1043,6 +1061,7 @@ fn shrink_blossom<const IS_TORUS: bool, const OPEN_BOUNDARY: bool, const UNIT_WE
         arena.blossom_edges_pool.push(arena.new_edges[i]);
     }
     arena.blossom_span[bi] = (pool_start, cycle_len as u32);
+    arena.live_pool_entries += cycle_len;
 
     let li = lca as usize;
     arena.tree_parent[bi] = arena.tree_parent_top(lca);
@@ -1108,6 +1127,7 @@ fn expand_blossom<const IS_TORUS: bool, const OPEN_BOUNDARY: bool, const UNIT_WE
 
     let (start, len) = arena.blossom_span[bi];
     arena.blossom_span[bi] = (0, 0);
+    arena.live_pool_entries -= len as usize;
     arena.unreclaimed_dead_blossoms += 1;
     arena.unreclaimed_dead_pool_entries += len as usize;
     let s = start as usize;
@@ -1332,6 +1352,7 @@ fn freeze_expanded_pair(
 ) {
     let i1 = c1 as usize;
     let i2 = c2 as usize;
+    arena.unlink_from_tree_list(c1);
     arena.tree_id[i1] = NONE_U32;
     arena.tree_parent[i1] = NONE_U32;
     arena.match_region[i1] = c2;
@@ -1339,6 +1360,7 @@ fn freeze_expanded_pair(
     arena.match_peer_leaf[i1] = v_leaf;
     arena.set_region_state(c1, STATE_FROZEN, time);
 
+    arena.unlink_from_tree_list(c2);
     arena.tree_id[i2] = NONE_U32;
     arena.tree_parent[i2] = NONE_U32;
     arena.match_region[i2] = c1;

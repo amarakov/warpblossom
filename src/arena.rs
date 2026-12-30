@@ -58,10 +58,12 @@ pub struct SolverArena {
     pub requeue_regions: Vec<u32>,
     pub edge_queue: CircularBucketQueue<u64>,
     pub shrink_queue: CircularBucketQueue<u64>,
-    pub free_blossom_ids: Vec<u32>,
-    pub unreclaimed_dead_blossoms: u32,
-    pub unreclaimed_dead_pool_entries: usize,
-    pub gc_runs: u32,
+    pub(crate) free_blossom_ids: Vec<u32>,
+    pub(crate) active_tree_ids: Vec<u32>,
+    pub(crate) live_pool_entries: usize,
+    pub(crate) unreclaimed_dead_blossoms: u32,
+    pub(crate) unreclaimed_dead_pool_entries: usize,
+    pub(crate) gc_runs: u32,
 }
 
 impl SolverArena {
@@ -106,10 +108,50 @@ impl SolverArena {
             edge_queue: CircularBucketQueue::new(bucket_radix),
             shrink_queue: CircularBucketQueue::new(bucket_radix),
             free_blossom_ids: Vec::new(),
+            active_tree_ids: Vec::new(),
+            live_pool_entries: 0,
             unreclaimed_dead_blossoms: 0,
             unreclaimed_dead_pool_entries: 0,
             gc_runs: 0,
         }
+    }
+
+    #[inline]
+    pub fn gc_runs(&self) -> u32 {
+        self.gc_runs
+    }
+
+    pub fn reserve_for_defects(&mut self, n_def: usize) {
+        let target = n_def.saturating_add((n_def / 8).max(256));
+        if self.state.capacity() < target {
+            let extra = target - self.state.len();
+            self.leaf_node.reserve_exact(extra);
+            self.parent_blossom.reserve_exact(extra);
+            self.state.reserve_exact(extra);
+            self.radius_offset.reserve_exact(extra);
+            self.owned_head.reserve_exact(extra);
+            self.match_region.reserve_exact(extra);
+            self.match_my_leaf.reserve_exact(extra);
+            self.match_peer_leaf.reserve_exact(extra);
+            self.tree_id.reserve_exact(extra);
+            self.tree_parent.reserve_exact(extra);
+            self.parent_my_leaf.reserve_exact(extra);
+            self.parent_peer_leaf.reserve_exact(extra);
+            self.tree_next.reserve_exact(extra);
+            self.in_tree_list.reserve_exact(extra);
+            self.shrink_gen.reserve_exact(extra);
+            self.lca_stamp.reserve_exact(extra);
+            self.blossom_span.reserve_exact(extra);
+        }
+    }
+
+    #[inline]
+    pub fn register_tree(&mut self, root: u32) -> u32 {
+        let tid = self.tree_root_region.len() as u32;
+        self.tree_root_region.push(root);
+        self.tree_head.push(NONE_U32);
+        self.active_tree_ids.push(tid);
+        tid
     }
 
     pub fn clear_previous_solve(&mut self) {
@@ -162,6 +204,8 @@ impl SolverArena {
         self.edge_queue.clear();
         self.shrink_queue.clear();
         self.free_blossom_ids.clear();
+        self.active_tree_ids.clear();
+        self.live_pool_entries = 0;
         self.unreclaimed_dead_blossoms = 0;
         self.unreclaimed_dead_pool_entries = 0;
         self.gc_runs = 0;
@@ -251,10 +295,12 @@ impl SolverArena {
 
     #[inline]
     pub fn should_gc_dead_blossoms(&self) -> bool {
-        let reg_threshold = (self.num_defects / 12).clamp(2_048, 524_288);
-        let pool_threshold = (reg_threshold as usize).saturating_mul(8);
-        self.unreclaimed_dead_blossoms >= reg_threshold
-            || self.unreclaimed_dead_pool_entries >= pool_threshold
+        let reg_threshold = (self.state.len() / 8).max(2_048);
+        let pool_floor = reg_threshold.saturating_mul(4).max(16_384);
+        let pool_trigger = self.unreclaimed_dead_pool_entries >= pool_floor
+            && self.unreclaimed_dead_pool_entries.saturating_mul(2)
+                >= self.blossom_children_pool.len();
+        (self.unreclaimed_dead_blossoms as usize) >= reg_threshold || pool_trigger
     }
 
     pub fn gc_dead_blossoms(&mut self) {
@@ -266,15 +312,29 @@ impl SolverArena {
             return;
         }
 
-        for tid in 0..self.tree_head.len() {
+        let mut write_tid = 0usize;
+        for read_tid in 0..self.active_tree_ids.len() {
+            let tid = self.active_tree_ids[read_tid];
+            let ti = tid as usize;
+            if self.tree_head[ti] == NONE_U32 {
+                continue;
+            }
             let mut prev = NONE_U32;
-            let mut cur = self.tree_head[tid];
+            let mut cur = self.tree_head[ti];
             while cur != NONE_U32 {
                 let ci = cur as usize;
+                if self.in_tree_list[ci] != tid {
+                    if prev == NONE_U32 {
+                        self.tree_head[ti] = NONE_U32;
+                    } else {
+                        self.tree_next[prev as usize] = NONE_U32;
+                    }
+                    break;
+                }
                 let next = self.tree_next[ci];
                 if self.state[ci] == STATE_DEAD {
                     if prev == NONE_U32 {
-                        self.tree_head[tid] = next;
+                        self.tree_head[ti] = next;
                     } else {
                         self.tree_next[prev as usize] = next;
                     }
@@ -287,15 +347,14 @@ impl SolverArena {
                 }
                 cur = next;
             }
-        }
-
-        let mut live_pool_len = 0usize;
-        for r in n_def..n_reg {
-            if self.state[r] != STATE_DEAD {
-                live_pool_len += self.blossom_span[r].1 as usize;
+            if self.tree_head[ti] != NONE_U32 {
+                self.active_tree_ids[write_tid] = tid;
+                write_tid += 1;
             }
         }
+        self.active_tree_ids.truncate(write_tid);
 
+        let live_pool_len = self.live_pool_entries;
         let pool_headroom = (live_pool_len / 8).max(1024);
         let mut new_children = Vec::with_capacity(live_pool_len + pool_headroom);
         let mut new_edges = Vec::with_capacity(live_pool_len + pool_headroom);
@@ -329,6 +388,7 @@ impl SolverArena {
                 self.blossom_span[r] = (new_start, len);
             }
         }
+        debug_assert_eq!(new_children.len(), live_pool_len);
         self.free_blossom_ids.reverse();
 
         self.blossom_children_pool = new_children;
@@ -372,10 +432,50 @@ impl SolverArena {
     }
 
     #[inline]
+    pub fn unlink_from_tree_list(&mut self, r: u32) {
+        let ri = r as usize;
+        let old_tid = self.in_tree_list[ri];
+        if old_tid == NONE_U32 {
+            return;
+        }
+        let ti = old_tid as usize;
+        let mut prev = NONE_U32;
+        let mut cur = self.tree_head[ti];
+        while cur != NONE_U32 {
+            let ci = cur as usize;
+            if self.in_tree_list[ci] != old_tid {
+                if prev == NONE_U32 {
+                    self.tree_head[ti] = NONE_U32;
+                } else {
+                    self.tree_next[prev as usize] = NONE_U32;
+                }
+                break;
+            }
+            let next = self.tree_next[ci];
+            if cur == r {
+                if prev == NONE_U32 {
+                    self.tree_head[ti] = next;
+                } else {
+                    self.tree_next[prev as usize] = next;
+                }
+                break;
+            }
+            prev = cur;
+            cur = next;
+        }
+        self.tree_next[ri] = NONE_U32;
+        self.in_tree_list[ri] = NONE_U32;
+    }
+
+    #[inline]
     pub fn add_to_tree_list(&mut self, tid: u32, r: u32) {
         let ri = r as usize;
-        if self.in_tree_list[ri] == tid {
+        let cur_tid = self.in_tree_list[ri];
+        if cur_tid == tid {
             return;
+        }
+        if cur_tid != NONE_U32 {
+            self.unlink_from_tree_list(r);
         }
         let ti = tid as usize;
         self.tree_next[ri] = self.tree_head[ti];
@@ -503,7 +603,7 @@ mod tests {
             .filter(|&&s| s != STATE_DEAD)
             .count();
         assert!(sol.stats.blossoms_expanded > 8_000);
-        assert!(arena.gc_runs >= 3);
+        assert!(arena.gc_runs >= 2);
         assert!(
             arena.state.len() + (sol.stats.blossoms_expanded as usize) / 2 < naive_len,
             "state.len()={} naive_len={} defects={} created={} expanded={} live={} gc_runs={}",
@@ -521,5 +621,153 @@ mod tests {
             arena.blossom_children_pool.len(),
             sol.stats.blossoms_created
         );
+    }
+
+    #[test]
+    fn solver_arena_cross_tree_tree_head_unlink_and_gc_safety() {
+        let mut arena = SolverArena::new(16, 64);
+        let a = arena.push_region(0, STATE_PLUS, 0, 0, NONE_U32);
+        let c = arena.push_region(1, STATE_PLUS, 0, 1, NONE_U32);
+        let d = arena.push_region(2, STATE_PLUS, 0, 2, NONE_U32);
+        let e = arena.push_region(3, STATE_PLUS, 0, 3, NONE_U32);
+        arena.num_defects = 4;
+        let b = arena.push_region(NONE_U32, STATE_MINUS, 0, NONE_U32, NONE_U32);
+
+        let tid1 = arena.register_tree(a);
+        let tid2 = arena.register_tree(d);
+
+        arena.add_to_tree_list(tid1, c);
+        arena.add_to_tree_list(tid1, b);
+        arena.add_to_tree_list(tid1, a);
+
+        arena.add_to_tree_list(tid2, e);
+        arena.add_to_tree_list(tid2, d);
+
+        arena.add_to_tree_list(tid2, b);
+
+        let mut list1 = Vec::new();
+        let mut cur = arena.tree_head[tid1 as usize];
+        while cur != NONE_U32 {
+            list1.push(cur);
+            cur = arena.tree_next[cur as usize];
+        }
+        assert_eq!(list1, vec![a, c]);
+
+        arena.state[b as usize] = STATE_DEAD;
+        arena.unreclaimed_dead_blossoms = 1;
+        arena.tree_next[a as usize] = b;
+
+        arena.gc_dead_blossoms();
+
+        assert_eq!(arena.tree_next[a as usize], NONE_U32);
+        assert_eq!(arena.in_tree_list[b as usize], NONE_U32);
+
+        let mut list2 = Vec::new();
+        let mut cur2 = arena.tree_head[tid2 as usize];
+        while cur2 != NONE_U32 {
+            list2.push(cur2);
+            cur2 = arena.tree_next[cur2 as usize];
+        }
+        assert_eq!(list2, vec![d, e]);
+        assert!(arena.free_blossom_ids.contains(&b));
+    }
+
+    #[test]
+    fn solver_arena_multi_solve_reuse_and_warm_snapshot_after_gc() {
+        let l = 224u32;
+        let topo = Topology::TorusGrid2D {
+            width: l,
+            height: l,
+        };
+        let grid = ImplicitGrid::new(topo).expect("grid");
+        let gen_defs = |seed: u64| -> Vec<NodeId> {
+            let mut s = seed;
+            let mut out = Vec::new();
+            for u in 0..(l * l) {
+                s ^= s << 13;
+                s ^= s >> 7;
+                s ^= s << 17;
+                if (s & 1) == 0 {
+                    out.push(NodeId(u));
+                }
+            }
+            if (out.len() & 1) != 0 {
+                out.pop();
+            }
+            out
+        };
+        let defs1 = gen_defs(0x1111_2222_3333_4444);
+        let defs2 = gen_defs(0x5555_6666_7777_8888);
+
+        let cfg = SolverConfig {
+            parallel_threads: 1,
+            tile_grid: None,
+            enable_dist1_prematch: false,
+            verify_certificate_debug: true,
+            ..SolverConfig::default()
+        };
+        let mut solver = crate::WarpBlossomSolver::new(topo, WeightMode::UnitWeight, cfg)
+            .expect("serial solver");
+        let (sol1, cert1) = solver
+            .solve_with_certificate(&defs1, None)
+            .expect("solve 1");
+        solver
+            .verify_certificate(&defs1, None, &sol1, &cert1)
+            .expect("cert 1");
+
+        let (sol2, warm2) = solver
+            .solve_with_warm_state(&defs2, None)
+            .expect("solve 2 with warm");
+        let mut defs3 = defs2.clone();
+        for u in 0..32u32 {
+            let n = NodeId(u * l + u);
+            if let Some(pos) = defs3.iter().position(|&d| d == n) {
+                defs3.swap_remove(pos);
+            } else {
+                defs3.push(n);
+            }
+        }
+        if (defs3.len() & 1) != 0 {
+            defs3.pop();
+        }
+        let (sol3_warm, _warm3, cert3) = solver
+            .re_solve_incremental_with_certificate(&warm2, &defs3, None)
+            .expect("incremental warm from serial gc");
+        solver
+            .verify_certificate(&defs3, None, &sol3_warm, &cert3)
+            .expect("cert 3");
+        let (sol3_cold, _) = solver
+            .solve_with_certificate(&defs3, None)
+            .expect("cold 3");
+        assert_eq!(sol3_warm.total_weight, sol3_cold.total_weight);
+        assert_eq!(sol2.dual_objective_2x, (sol2.total_weight as i64) * 2);
+
+        let mut arena = SolverArena::new((l * l) as usize, cfg.bucket_queue_radix);
+        let (s_a, c_a) =
+            solve_serial(&grid, WeightMode::UnitWeight, &cfg, &mut arena, &defs1, None, true)
+                .expect("arena solve 1");
+        assert!(arena.gc_runs() >= 2);
+        verify_primal_dual_certificate(
+            &grid,
+            WeightMode::UnitWeight,
+            &defs1,
+            None,
+            &s_a,
+            &c_a.expect("c_a"),
+        )
+        .expect("verify a");
+        let (s_b, c_b) =
+            solve_serial(&grid, WeightMode::UnitWeight, &cfg, &mut arena, &defs2, None, true)
+                .expect("arena solve 2");
+        assert!(arena.gc_runs() >= 2);
+        verify_primal_dual_certificate(
+            &grid,
+            WeightMode::UnitWeight,
+            &defs2,
+            None,
+            &s_b,
+            &c_b.expect("c_b"),
+        )
+        .expect("verify b");
     }
 }
