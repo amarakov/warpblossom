@@ -1,9 +1,46 @@
+use std::cmp::Ordering;
+use std::collections::BinaryHeap;
+
+pub const BUCKET_RELEASE_CAPACITY: usize = 65_536;
+pub const MAX_BUCKET_RADIX: usize = 1 << 20;
+
+#[inline]
+pub fn normalize_radix(requested_radix: usize) -> usize {
+    requested_radix.clamp(4, MAX_BUCKET_RADIX).next_power_of_two()
+}
+
+#[derive(Clone, Debug)]
+struct OverflowEntry<T>(i32, T);
+
+impl<T> PartialEq for OverflowEntry<T> {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.0 == other.0
+    }
+}
+
+impl<T> Eq for OverflowEntry<T> {}
+
+impl<T> PartialOrd for OverflowEntry<T> {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl<T> Ord for OverflowEntry<T> {
+    #[inline]
+    fn cmp(&self, other: &Self) -> Ordering {
+        other.0.cmp(&self.0)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct CircularBucketQueue<T> {
     ring: Vec<Vec<T>>,
     mask: usize,
     radix: i32,
-    overflow: Vec<(i32, T)>,
+    overflow: BinaryHeap<OverflowEntry<T>>,
     count: usize,
     ring_count: usize,
     current_time: i32,
@@ -11,7 +48,7 @@ pub struct CircularBucketQueue<T> {
 
 impl<T> CircularBucketQueue<T> {
     pub fn new(requested_radix: usize) -> Self {
-        let radix_usize = requested_radix.max(4).next_power_of_two();
+        let radix_usize = normalize_radix(requested_radix);
         let mut ring = Vec::with_capacity(radix_usize);
         for _ in 0..radix_usize {
             ring.push(Vec::new());
@@ -20,7 +57,7 @@ impl<T> CircularBucketQueue<T> {
             ring,
             mask: radix_usize - 1,
             radix: radix_usize as i32,
-            overflow: Vec::new(),
+            overflow: BinaryHeap::new(),
             count: 0,
             ring_count: 0,
             current_time: 0,
@@ -29,9 +66,17 @@ impl<T> CircularBucketQueue<T> {
 
     pub fn clear(&mut self) {
         for bucket in &mut self.ring {
-            bucket.clear();
+            if bucket.capacity() > BUCKET_RELEASE_CAPACITY {
+                *bucket = Vec::new();
+            } else {
+                bucket.clear();
+            }
         }
-        self.overflow.clear();
+        if self.overflow.capacity() > BUCKET_RELEASE_CAPACITY {
+            self.overflow = BinaryHeap::new();
+        } else {
+            self.overflow.clear();
+        }
         self.count = 0;
         self.ring_count = 0;
         self.current_time = 0;
@@ -41,7 +86,7 @@ impl<T> CircularBucketQueue<T> {
         for bucket in &mut self.ring {
             *bucket = Vec::new();
         }
-        self.overflow = Vec::new();
+        self.overflow = BinaryHeap::new();
         self.count = 0;
         self.ring_count = 0;
         self.current_time = 0;
@@ -53,15 +98,40 @@ impl<T> CircularBucketQueue<T> {
     }
 
     #[inline]
+    pub fn len(&self) -> usize {
+        self.count
+    }
+
+    #[inline]
+    pub fn radix(&self) -> usize {
+        self.ring.len()
+    }
+
+    #[inline]
+    pub fn overflow_len(&self) -> usize {
+        self.overflow.len()
+    }
+
+    #[inline]
+    pub fn overflow_capacity(&self) -> usize {
+        self.overflow.capacity()
+    }
+
+    #[inline]
+    pub fn max_bucket_capacity(&self) -> usize {
+        self.ring.iter().map(Vec::capacity).max().unwrap_or(0)
+    }
+
+    #[inline]
     pub fn push(&mut self, time: i32, item: T) {
         debug_assert!(time >= self.current_time);
-        let dt = time - self.current_time;
-        if dt < self.radix {
+        let dt = i64::from(time) - i64::from(self.current_time);
+        if dt < i64::from(self.radix) {
             let slot = (time as usize) & self.mask;
             self.ring[slot].push(item);
             self.ring_count += 1;
         } else {
-            self.overflow.push((time, item));
+            self.overflow.push(OverflowEntry(time, item));
         }
         self.count += 1;
     }
@@ -74,7 +144,11 @@ impl<T> CircularBucketQueue<T> {
     #[inline]
     pub fn pop_at(&mut self, time: i32) -> Option<T> {
         let slot = (time as usize) & self.mask;
-        let item = self.ring[slot].pop()?;
+        let bucket = &mut self.ring[slot];
+        let item = bucket.pop()?;
+        if bucket.is_empty() && bucket.capacity() > BUCKET_RELEASE_CAPACITY {
+            *bucket = Vec::new();
+        }
         self.count -= 1;
         self.ring_count -= 1;
         Some(item)
@@ -86,17 +160,21 @@ impl<T> CircularBucketQueue<T> {
         }
         self.current_time = new_time;
         if !self.overflow.is_empty() {
-            let limit = new_time + self.radix;
-            let mut i = 0;
-            while i < self.overflow.len() {
-                if self.overflow[i].0 < limit {
-                    let (t, item) = self.overflow.swap_remove(i);
-                    let slot = (t as usize) & self.mask;
-                    self.ring[slot].push(item);
-                    self.ring_count += 1;
+            let limit = i64::from(new_time) + i64::from(self.radix);
+            while let Some(entry) = self.overflow.peek() {
+                if i64::from(entry.0) < limit {
+                    if let Some(OverflowEntry(t, item)) = self.overflow.pop() {
+                        debug_assert!(t >= new_time);
+                        let slot = (t as usize) & self.mask;
+                        self.ring[slot].push(item);
+                        self.ring_count += 1;
+                    }
                 } else {
-                    i += 1;
+                    break;
                 }
+            }
+            if self.overflow.is_empty() && self.overflow.capacity() > BUCKET_RELEASE_CAPACITY {
+                self.overflow = BinaryHeap::new();
             }
         }
     }
@@ -108,22 +186,15 @@ impl<T> CircularBucketQueue<T> {
         if self.ring_count > 0 {
             let max_scan = self.radix;
             for dt in 0..max_scan {
-                let t = from_time + dt;
-                if !self.ring[(t as usize) & self.mask].is_empty() {
-                    return Some(t);
+                if let Some(t) = from_time.checked_add(dt) {
+                    if !self.ring[(t as usize) & self.mask].is_empty() {
+                        return Some(t);
+                    }
+                } else {
+                    break;
                 }
             }
         }
-        let mut min_t = i32::MAX;
-        for &(t, _) in &self.overflow {
-            if t < min_t {
-                min_t = t;
-            }
-        }
-        if min_t == i32::MAX {
-            None
-        } else {
-            Some(min_t)
-        }
+        self.overflow.peek().map(|entry| entry.0)
     }
 }

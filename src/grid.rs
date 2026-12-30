@@ -8,6 +8,7 @@ pub const DIR_RIGHT: u8 = 1;
 pub const DIR_UP: u8 = 2;
 pub const DIR_DOWN: u8 = 3;
 pub const DIR_BOUNDARY: u8 = 4;
+pub(crate) const MAX_EDGE_EVENT_NODES: u32 = 1u32 << 29;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct MagicDiv {
@@ -68,7 +69,7 @@ impl ImplicitGrid {
             return Err(WarpError::InvalidDimensions);
         }
         let num_nodes_u64 = u64::from(width) * u64::from(height);
-        if num_nodes_u64 > (u32::MAX as u64) / 4 {
+        if num_nodes_u64 > u64::from(MAX_EDGE_EVENT_NODES) {
             return Err(WarpError::InvalidDimensions);
         }
         Ok(Self {

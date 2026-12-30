@@ -3,7 +3,10 @@ use crate::arena::{
     STATE_PLUS,
 };
 use crate::bucket_queue::CircularBucketQueue;
-use crate::grid::{ImplicitGrid, MagicDiv, DIR_BOUNDARY, DIR_DOWN, DIR_LEFT, DIR_RIGHT, DIR_UP};
+use crate::grid::{
+    ImplicitGrid, MagicDiv, DIR_BOUNDARY, DIR_DOWN, DIR_LEFT, DIR_RIGHT, DIR_UP,
+    MAX_EDGE_EVENT_NODES,
+};
 use crate::spin_pool::SpinPool;
 use crate::traits::{DualGridMetric, MwpmBackend};
 use crate::types::{
@@ -64,9 +67,9 @@ impl GlobalNodeArena {
             width,
             height,
             num_nodes,
-            owner: UnsafeCell::new(vec![NONE_U32; num_nodes]),
-            source_leaf: UnsafeCell::new(vec![NONE_U32; num_nodes]),
-            vert_next: UnsafeCell::new(vec![NONE_U32; num_nodes]),
+            owner: UnsafeCell::new(vec![0u32; num_nodes]),
+            source_leaf: UnsafeCell::new(vec![0u32; num_nodes]),
+            vert_next: UnsafeCell::new(vec![0u32; num_nodes]),
             frozen_excess: UnsafeCell::new(vec![0i32; num_nodes]),
         }
     }
@@ -85,9 +88,13 @@ impl GlobalNodeArena {
         }
     }
 
-    pub(crate) fn into_vecs(self) -> (Vec<u32>, Vec<u32>, Vec<u32>, Vec<i32>) {
+    pub(crate) fn into_decoded_vecs(self) -> (Vec<u32>, Vec<u32>, Vec<u32>, Vec<i32>) {
+        let mut owner = self.owner.into_inner();
+        for o in &mut owner {
+            *o = o.wrapping_sub(1);
+        }
         (
-            self.owner.into_inner(),
+            owner,
             self.source_leaf.into_inner(),
             self.vert_next.into_inner(),
             self.frozen_excess.into_inner(),
@@ -139,7 +146,7 @@ impl GlobalNodeRaw<'_> {
                 unsafe {
                     let o_ptr = self.owner.add(idx);
                     let o = *o_ptr;
-                    if o != NONE_U32 {
+                    if o != 0 {
                         *o_ptr = o + r_off;
                         let sl_ptr = self.source_leaf.add(idx);
                         debug_assert_ne!(*sl_ptr, NONE_U32);
@@ -168,10 +175,10 @@ impl GlobalNodeRaw<'_> {
                 unsafe {
                     let o_ptr = self.owner.add(idx);
                     let o = *o_ptr;
-                    if o != NONE_U32 {
-                        let new_o = map[o as usize];
+                    if o != 0 {
+                        let new_o = map[(o - 1) as usize];
                         debug_assert_ne!(new_o, NONE_U32);
-                        *o_ptr = new_o;
+                        *o_ptr = new_o + 1;
                         let sl_ptr = self.source_leaf.add(idx);
                         let sl = *sl_ptr;
                         debug_assert_ne!(sl, NONE_U32);
@@ -302,14 +309,15 @@ impl NodeBacking for SharedGlobalBacking<'_> {
     #[inline]
     fn owner(&self, _arena: &TileArena, u: u32) -> u32 {
         self.raw.debug_assert_in_rect(self.rect, u);
-        unsafe { *self.raw.owner.add(u as usize) }
+        unsafe { *self.raw.owner.add(u as usize) }.wrapping_sub(1)
     }
 
     #[inline]
     fn set_owner(&mut self, _arena: &mut TileArena, u: u32, val: u32) {
         self.raw.debug_assert_in_rect(self.rect, u);
+        debug_assert!(val == NONE_U32 || val < u32::MAX - 1);
         unsafe {
-            *self.raw.owner.add(u as usize) = val;
+            *self.raw.owner.add(u as usize) = val.wrapping_add(1);
         }
     }
 
@@ -402,8 +410,31 @@ impl TileRect {
     }
 }
 
+const NO_TREE_SLOT: u32 = 0;
 const PAUSED_TAG: u32 = 0x8000_0000;
+const SINGLETON_TREE_TAG: u32 = u32::MAX - 1;
 const BLOSSOM_TAG: u32 = 0x8000_0000;
+
+#[inline]
+const fn is_real_tree_slot(slot: u32) -> bool {
+    slot != NO_TREE_SLOT && slot < PAUSED_TAG
+}
+
+#[inline]
+const fn real_tree_slot_index(slot: u32) -> usize {
+    debug_assert!(is_real_tree_slot(slot));
+    (slot - 1) as usize
+}
+
+#[inline]
+const fn is_paused_tree_slot(slot: u32) -> bool {
+    slot >= PAUSED_TAG && slot < SINGLETON_TREE_TAG
+}
+
+#[inline]
+const fn is_no_tree_slot(slot: u32) -> bool {
+    slot == NO_TREE_SLOT || slot == NONE_U32
+}
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct TreeNodeSlot {
@@ -469,13 +500,14 @@ const fn opposite_dir(dir: u8) -> u8 {
 }
 
 #[inline]
-const fn pack_edge_event(u: u32, dir: u8) -> u64 {
-    ((u as u64) << 3) | (dir as u64)
+pub(crate) const fn pack_edge_event(u: u32, dir: u8) -> u32 {
+    debug_assert!(u < MAX_EDGE_EVENT_NODES && dir <= DIR_BOUNDARY);
+    (u << 3) | (dir as u32)
 }
 
 #[inline]
-const fn unpack_edge_event(packed: u64) -> (u32, u8) {
-    ((packed >> 3) as u32, (packed & 7) as u8)
+pub(crate) const fn unpack_edge_event(packed: u32) -> (u32, u8) {
+    (packed >> 3, (packed & 7) as u8)
 }
 
 #[inline]
@@ -727,9 +759,11 @@ pub(crate) struct TileArena {
     pub(crate) new_children: Vec<u32>,
     pub(crate) new_edges: Vec<(u32, u32)>,
     pub(crate) requeue_regions: Vec<u32>,
-    pub(crate) edge_queue: CircularBucketQueue<u64>,
+    pub(crate) rebase_stack: Vec<(u32, u32)>,
+    pub(crate) peak_tree_slots: u32,
+    pub(crate) edge_queue: CircularBucketQueue<u32>,
     pub(crate) shrink_queue: CircularBucketQueue<u64>,
-    pub(crate) seam_queue: CircularBucketQueue<u64>,
+    pub(crate) seam_queue: CircularBucketQueue<u32>,
     pub(crate) stats: SolveStats,
 }
 
@@ -786,6 +820,8 @@ impl TileArena {
             new_children: Vec::new(),
             new_edges: Vec::new(),
             requeue_regions: Vec::new(),
+            rebase_stack: Vec::new(),
+            peak_tree_slots: 0,
             edge_queue: CircularBucketQueue::new(q_radix),
             shrink_queue: CircularBucketQueue::new(q_radix),
             seam_queue: CircularBucketQueue::new(q_radix),
@@ -793,10 +829,21 @@ impl TileArena {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn new_shared(rect: TileRect, bucket_radix: usize, defect_cap: usize) -> Self {
+        Self::new_shared_for_mode(rect, bucket_radix, defect_cap, true)
+    }
+
+    pub(crate) fn new_shared_for_mode(
+        rect: TileRect,
+        bucket_radix: usize,
+        defect_cap: usize,
+        unit_weight: bool,
+    ) -> Self {
         let num_nodes = rect.num_nodes() as usize;
         let reg_cap = defect_cap.saturating_add(defect_cap / 8);
         let q_radix = bucket_radix.max(256);
+        let edge_radix = if unit_weight { 4 } else { q_radix };
         Self {
             rect,
             tw_div: MagicDiv::new(rect.width()),
@@ -845,9 +892,11 @@ impl TileArena {
             new_children: Vec::new(),
             new_edges: Vec::new(),
             requeue_regions: Vec::new(),
-            edge_queue: CircularBucketQueue::new(q_radix),
+            rebase_stack: Vec::new(),
+            peak_tree_slots: 0,
+            edge_queue: CircularBucketQueue::new(edge_radix),
             shrink_queue: CircularBucketQueue::new(q_radix),
-            seam_queue: CircularBucketQueue::new(q_radix),
+            seam_queue: CircularBucketQueue::new(edge_radix),
             stats: SolveStats::default(),
         }
     }
@@ -871,9 +920,13 @@ impl TileArena {
     fn ensure_tree_slot_len(&mut self) {
         let n = self.state.len();
         if self.tree_slot.len() < n {
-            let add = n - self.tree_slot.len();
-            ensure_bounded_push_cap(&mut self.tree_slot, add);
-            self.tree_slot.resize(n, NONE_U32);
+            if self.tree_slot.is_empty() && self.tree_slot.capacity() == 0 {
+                self.tree_slot = vec![NO_TREE_SLOT; n];
+            } else {
+                let add = n - self.tree_slot.len();
+                ensure_bounded_push_cap(&mut self.tree_slot, add);
+                self.tree_slot.resize(n, NO_TREE_SLOT);
+            }
         }
     }
 
@@ -881,10 +934,10 @@ impl TileArena {
     fn ensure_tree_slot(&mut self, r: u32) -> usize {
         let ri = r as usize;
         let cur = self.tree_slot[ri];
-        if cur < PAUSED_TAG {
-            return cur as usize;
+        if is_real_tree_slot(cur) {
+            return real_tree_slot_index(cur);
         }
-        if cur != NONE_U32 {
+        if is_paused_tree_slot(cur) {
             let pidx = (cur & !PAUSED_TAG) as usize;
             if pidx < self.paused_trees.len() {
                 self.paused_trees[pidx].intact = false;
@@ -897,18 +950,52 @@ impl TileArena {
             ensure_bounded_push_cap(&mut self.tree_slots, 1);
             let new_idx = self.tree_slots.len() as u32;
             self.tree_slots.push(TreeNodeSlot::empty());
+            self.peak_tree_slots = self.peak_tree_slots.max(self.tree_slots.len() as u32);
             new_idx
         };
-        self.tree_slot[ri] = idx;
+        debug_assert!(idx + 1 < PAUSED_TAG);
+        self.tree_slot[ri] = idx + 1;
         idx as usize
+    }
+
+    #[inline]
+    fn is_singleton_tree(&self, r: u32) -> bool {
+        self.tree_slot[r as usize] == SINGLETON_TREE_TAG
+    }
+
+    #[inline]
+    fn same_active_tree(&self, r1: u32, r2: u32) -> bool {
+        debug_assert_ne!(r1, r2);
+        let s1 = self.tree_slot[r1 as usize];
+        let s2 = self.tree_slot[r2 as usize];
+        is_real_tree_slot(s1)
+            && is_real_tree_slot(s2)
+            && self.tree_slots[real_tree_slot_index(s1)].tree_id
+                == self.tree_slots[real_tree_slot_index(s2)].tree_id
+    }
+
+    #[inline]
+    fn ensure_real_tree_for_plus(&mut self, r: u32) -> u32 {
+        let slot = self.tree_slot[r as usize];
+        if slot == SINGLETON_TREE_TAG {
+            debug_assert_eq!(self.state[r as usize], STATE_PLUS);
+            debug_assert_eq!(self.match_region[r as usize], NONE_U32);
+            debug_assert_eq!(self.parent_blossom[r as usize], NONE_U32);
+            let tid = self.register_tree(r);
+            self.tree_slot[r as usize] = NO_TREE_SLOT;
+            self.add_to_tree_list(tid, r);
+            tid
+        } else {
+            self.tree_slots[real_tree_slot_index(slot)].tree_id
+        }
     }
 
     #[inline]
     fn release_tree_slot(&mut self, r: u32, new_tag: u32) {
         let ri = r as usize;
         let cur = self.tree_slot[ri];
-        if cur < PAUSED_TAG {
-            self.free_tree_slots.push(cur);
+        if is_real_tree_slot(cur) {
+            self.free_tree_slots.push(cur - 1);
         }
         self.tree_slot[ri] = new_tag;
     }
@@ -916,22 +1003,19 @@ impl TileArena {
     #[inline]
     fn tree_id_of(&self, r: u32) -> u32 {
         let slot = self.tree_slot[r as usize];
-        debug_assert!(slot < PAUSED_TAG);
-        self.tree_slots[slot as usize].tree_id
+        self.tree_slots[real_tree_slot_index(slot)].tree_id
     }
 
     #[inline]
     fn parent_my_leaf_of(&self, r: u32) -> u32 {
         let slot = self.tree_slot[r as usize];
-        debug_assert!(slot < PAUSED_TAG);
-        self.tree_slots[slot as usize].parent_my_leaf
+        self.tree_slots[real_tree_slot_index(slot)].parent_my_leaf
     }
 
     #[inline]
     fn parent_peer_leaf_of(&self, r: u32) -> u32 {
         let slot = self.tree_slot[r as usize];
-        debug_assert!(slot < PAUSED_TAG);
-        self.tree_slots[slot as usize].parent_peer_leaf
+        self.tree_slots[real_tree_slot_index(slot)].parent_peer_leaf
     }
 
     #[inline]
@@ -1001,7 +1085,7 @@ impl TileArena {
         self.match_region.push(NONE_U32);
         self.match_my_leaf.push(NONE_U32);
         self.match_peer_leaf.push(NONE_U32);
-        self.tree_slot.push(NONE_U32);
+        self.tree_slot.push(NO_TREE_SLOT);
         if init_tree_id != NONE_U32 {
             let slot = self.ensure_tree_slot(id);
             self.tree_slots[slot].tree_id = init_tree_id;
@@ -1026,7 +1110,7 @@ impl TileArena {
             let i = id as usize;
             debug_assert_eq!(self.state[i], STATE_DEAD);
             debug_assert_eq!(self.owned_head[i], NONE_U32);
-            debug_assert_eq!(self.tree_slot[i], NONE_U32);
+            debug_assert!(is_no_tree_slot(self.tree_slot[i]));
             self.leaf_node[i] = leaf;
             self.parent_blossom[i] = NONE_U32;
             self.uf_parent[i] = NONE_U32;
@@ -1037,7 +1121,7 @@ impl TileArena {
             self.match_region[i] = NONE_U32;
             self.match_my_leaf[i] = NONE_U32;
             self.match_peer_leaf[i] = NONE_U32;
-            self.tree_slot[i] = NONE_U32;
+            self.tree_slot[i] = NO_TREE_SLOT;
             if init_tree_id != NONE_U32 {
                 let slot = self.ensure_tree_slot(id);
                 self.tree_slots[slot].tree_id = init_tree_id;
@@ -1070,6 +1154,7 @@ impl TileArena {
     }
 
     pub(crate) fn release_ephemeral_buffers(&mut self) {
+        self.peak_tree_slots = self.peak_tree_slots.max(self.tree_slots.len() as u32);
         self.tree_slots = Vec::new();
         self.free_tree_slots = Vec::new();
         self.free_blossom_ids = Vec::new();
@@ -1083,9 +1168,21 @@ impl TileArena {
         self.new_children = Vec::new();
         self.new_edges = Vec::new();
         self.requeue_regions = Vec::new();
+        self.rebase_stack = Vec::new();
         self.edge_queue.clear_and_release();
         self.shrink_queue.clear_and_release();
         self.seam_queue.clear_and_release();
+    }
+
+    pub(crate) fn release_solver_only_buffers(&mut self, keep_owned_head: bool) {
+        self.release_ephemeral_buffers();
+        self.uf_parent = Vec::new();
+        self.uf_offset = Vec::new();
+        self.tree_slot = Vec::new();
+        self.paused_trees = Vec::new();
+        if !keep_owned_head {
+            self.owned_head = Vec::new();
+        }
     }
 
     #[inline]
@@ -1140,7 +1237,9 @@ impl TileArena {
             while cur != NONE_U32 {
                 let ci = cur as usize;
                 let slot = self.tree_slot[ci];
-                if slot >= PAUSED_TAG || self.tree_slots[slot as usize].in_tree_list != tid {
+                if !is_real_tree_slot(slot)
+                    || self.tree_slots[real_tree_slot_index(slot)].in_tree_list != tid
+                {
                     if prev_slot == NONE_U32 {
                         self.tree_head[ti] = NONE_U32;
                     } else {
@@ -1148,7 +1247,8 @@ impl TileArena {
                     }
                     break;
                 }
-                let next = self.tree_slots[slot as usize].tree_next;
+                let si = real_tree_slot_index(slot);
+                let next = self.tree_slots[si].tree_next;
                 if self.state[ci] == STATE_DEAD {
                     if prev_slot == NONE_U32 {
                         self.tree_head[ti] = next;
@@ -1157,16 +1257,16 @@ impl TileArena {
                     }
                     if next != NONE_U32 {
                         let n_slot = self.tree_slot[next as usize];
-                        if n_slot < PAUSED_TAG
-                            && self.tree_slots[n_slot as usize].in_tree_list == tid
+                        if is_real_tree_slot(n_slot)
+                            && self.tree_slots[real_tree_slot_index(n_slot)].in_tree_list == tid
                         {
-                            self.tree_slots[n_slot as usize].tree_prev = prev_reg;
+                            self.tree_slots[real_tree_slot_index(n_slot)].tree_prev = prev_reg;
                         }
                     }
-                    self.release_tree_slot(cur, NONE_U32);
+                    self.release_tree_slot(cur, NO_TREE_SLOT);
                 } else {
                     prev_reg = cur;
-                    prev_slot = slot;
+                    prev_slot = si as u32;
                 }
                 cur = next;
             }
@@ -1187,10 +1287,13 @@ impl TileArena {
                 || self.parent_blossom[ri] != NONE_U32;
             let expected_tag = PAUSED_TAG | (pidx as u32);
             if root_invalid {
+                if ri < self.tree_slot.len() && self.tree_slot[ri] == expected_tag {
+                    self.tree_slot[ri] = NO_TREE_SLOT;
+                }
                 for m in pt.members.drain(..) {
                     let mi = m.region as usize;
                     if mi < self.tree_slot.len() && self.tree_slot[mi] == expected_tag {
-                        self.tree_slot[mi] = NONE_U32;
+                        self.tree_slot[mi] = NO_TREE_SLOT;
                     }
                 }
                 pt.root = NONE_U32;
@@ -1210,7 +1313,7 @@ impl TileArena {
                     for m in pt.members.drain(..) {
                         let mi = m.region as usize;
                         if mi < self.tree_slot.len() && self.tree_slot[mi] == expected_tag {
-                            self.tree_slot[mi] = NONE_U32;
+                            self.tree_slot[mi] = NO_TREE_SLOT;
                         }
                     }
                 }
@@ -1235,11 +1338,11 @@ impl TileArena {
         for r in 0..n_reg {
             if self.state[r] == STATE_DEAD {
                 debug_assert_eq!(self.owned_head[r], NONE_U32);
-                if self.tree_slot[r] < PAUSED_TAG {
+                if is_real_tree_slot(self.tree_slot[r]) {
                     self.unlink_from_tree_list(r as u32);
-                    self.release_tree_slot(r as u32, NONE_U32);
+                    self.release_tree_slot(r as u32, NO_TREE_SLOT);
                 } else {
-                    self.tree_slot[r] = NONE_U32;
+                    self.tree_slot[r] = NO_TREE_SLOT;
                 }
                 self.leaf_node[r] = NONE_U32;
                 self.parent_blossom[r] = NONE_U32;
@@ -1508,9 +1611,9 @@ impl TileArena {
             _ => cur_r,
         };
         let slot = self.tree_slot[ri];
-        if slot < PAUSED_TAG {
+        if is_real_tree_slot(slot) {
             let gen = self.next_shrink_gen();
-            self.tree_slots[slot as usize].shrink_gen = gen;
+            self.tree_slots[real_tree_slot_index(slot)].shrink_gen = gen;
         }
     }
 
@@ -1518,10 +1621,10 @@ impl TileArena {
     fn unlink_from_tree_list(&mut self, r: u32) {
         let ri = r as usize;
         let slot = self.tree_slot[ri];
-        if slot >= PAUSED_TAG {
+        if !is_real_tree_slot(slot) {
             return;
         }
-        let si = slot as usize;
+        let si = real_tree_slot_index(slot);
         let old_tid = self.tree_slots[si].in_tree_list;
         if old_tid == NONE_U32 {
             return;
@@ -1535,14 +1638,18 @@ impl TileArena {
             }
         } else {
             let p_slot = self.tree_slot[prev as usize];
-            if p_slot < PAUSED_TAG && self.tree_slots[p_slot as usize].in_tree_list == old_tid {
-                self.tree_slots[p_slot as usize].tree_next = next;
+            if is_real_tree_slot(p_slot)
+                && self.tree_slots[real_tree_slot_index(p_slot)].in_tree_list == old_tid
+            {
+                self.tree_slots[real_tree_slot_index(p_slot)].tree_next = next;
             }
         }
         if next != NONE_U32 {
             let n_slot = self.tree_slot[next as usize];
-            if n_slot < PAUSED_TAG && self.tree_slots[n_slot as usize].in_tree_list == old_tid {
-                self.tree_slots[n_slot as usize].tree_prev = prev;
+            if is_real_tree_slot(n_slot)
+                && self.tree_slots[real_tree_slot_index(n_slot)].in_tree_list == old_tid
+            {
+                self.tree_slots[real_tree_slot_index(n_slot)].tree_prev = prev;
             }
         }
         self.tree_slots[si].tree_prev = NONE_U32;
@@ -1569,8 +1676,10 @@ impl TileArena {
         self.tree_slots[slot].in_tree_list = tid;
         if old_head != NONE_U32 {
             let oh_slot = self.tree_slot[old_head as usize];
-            if oh_slot < PAUSED_TAG && self.tree_slots[oh_slot as usize].in_tree_list == tid {
-                self.tree_slots[oh_slot as usize].tree_prev = r;
+            if is_real_tree_slot(oh_slot)
+                && self.tree_slots[real_tree_slot_index(oh_slot)].in_tree_list == tid
+            {
+                self.tree_slots[real_tree_slot_index(oh_slot)].tree_prev = r;
             }
         }
         self.tree_head[ti] = r;
@@ -1592,14 +1701,15 @@ impl TileArena {
     #[inline]
     fn tree_parent_top(&mut self, r: u32) -> u32 {
         let slot = self.tree_slot[r as usize];
-        if slot >= PAUSED_TAG {
+        if !is_real_tree_slot(slot) {
             return NONE_U32;
         }
-        let p = self.tree_slots[slot as usize].tree_parent;
+        let si = real_tree_slot_index(slot);
+        let p = self.tree_slots[si].tree_parent;
         if p == NONE_U32 {
             return NONE_U32;
         }
-        let peer_leaf = self.tree_slots[slot as usize].parent_peer_leaf;
+        let peer_leaf = self.tree_slots[si].parent_peer_leaf;
         self.find_top_and_offset(peer_leaf).0
     }
 
@@ -1670,10 +1780,11 @@ fn choose_tile_grid_for_mode(
     (tx, ty)
 }
 
-pub fn should_use_parallel(grid: &ImplicitGrid, config: &SolverConfig, defect_count: usize) -> bool {
-    if defect_count == 0 {
-        return false;
-    }
+pub fn should_use_parallel(
+    grid: &ImplicitGrid,
+    config: &SolverConfig,
+    _defect_count: usize,
+) -> bool {
     let (tx, ty) = choose_tile_grid(grid.width(), grid.height(), config);
     tx * ty > 1
 }
@@ -1761,6 +1872,9 @@ fn solve_parallel_inner_with_executor(
     executor: ParallelExecutor,
     thread_pool: Option<&rayon::ThreadPool>,
 ) -> Result<(MatchingSolution, Option<DualCertificate>, Option<WarmArenaSnapshot>), WarpError> {
+    if grid.num_nodes() > MAX_EDGE_EVENT_NODES {
+        return Err(WarpError::InvalidDimensions);
+    }
     grid.validate_edge_weights(weight_mode, edge_weights)?;
     let is_torus = grid.is_torus();
     let open_boundary = grid.has_open_boundary();
@@ -1832,6 +1946,52 @@ fn solve_parallel_inner_with_executor(
     run()
 }
 
+enum TileDefectTree {
+    Leaf(Vec<u32>),
+    Split {
+        first: Box<TileDefectTree>,
+        second: Box<TileDefectTree>,
+    },
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_tile_defect_tree(
+    x_cuts: &[u32],
+    y_cuts: &[u32],
+    tx_total: usize,
+    tile_defects: &mut [Vec<u32>],
+    ix0: usize,
+    ix1: usize,
+    iy0: usize,
+    iy1: usize,
+) -> TileDefectTree {
+    let nx = ix1 - ix0;
+    let ny = iy1 - iy0;
+    if nx == 1 && ny == 1 {
+        return TileDefectTree::Leaf(std::mem::take(&mut tile_defects[iy0 * tx_total + ix0]));
+    }
+    let rect_w = x_cuts[ix1] - x_cuts[ix0];
+    let rect_h = y_cuts[iy1] - y_cuts[iy0];
+    let split_y = ny > 1 && (nx == 1 || rect_h >= rect_w);
+    if split_y {
+        let im = iy0 + ny / 2;
+        let first = build_tile_defect_tree(x_cuts, y_cuts, tx_total, tile_defects, ix0, ix1, iy0, im);
+        let second = build_tile_defect_tree(x_cuts, y_cuts, tx_total, tile_defects, ix0, ix1, im, iy1);
+        TileDefectTree::Split {
+            first: Box::new(first),
+            second: Box::new(second),
+        }
+    } else {
+        let im = ix0 + nx / 2;
+        let first = build_tile_defect_tree(x_cuts, y_cuts, tx_total, tile_defects, ix0, im, iy0, iy1);
+        let second = build_tile_defect_tree(x_cuts, y_cuts, tx_total, tile_defects, im, ix1, iy0, iy1);
+        TileDefectTree::Split {
+            first: Box::new(first),
+            second: Box::new(second),
+        }
+    }
+}
+
 fn solve_parallel_typed<
     const IS_TORUS: bool,
     const OPEN_BOUNDARY: bool,
@@ -1879,7 +2039,11 @@ fn solve_parallel_typed<
             None
         };
         let snap = if build_warm_snapshot {
-            Some(WarmArenaSnapshot::empty(w, h, edge_weights))
+            Some(WarmArenaSnapshot::empty(
+                w,
+                h,
+                if UNIT_WEIGHT { None } else { edge_weights },
+            ))
         } else {
             None
         };
@@ -1900,8 +2064,9 @@ fn solve_parallel_typed<
 
     let num_tiles = tx_usize * ty_usize;
     let avg_per_tile = defects.len().div_ceil(num_tiles);
+    let tile_cap = avg_per_tile.saturating_add((avg_per_tile / 64).max(64));
     let mut tile_defects: Vec<Vec<u32>> = (0..num_tiles)
-        .map(|_| Vec::with_capacity(avg_per_tile + 16))
+        .map(|_| Vec::with_capacity(tile_cap))
         .collect();
 
     let w_u64 = u64::from(w);
@@ -1925,16 +2090,27 @@ fn solve_parallel_typed<
         tile_defects[iy * tx_usize + ix].push(d.0);
     }
 
+    let defect_tree = build_tile_defect_tree(
+        &x_cuts,
+        &y_cuts,
+        tx_usize,
+        &mut tile_defects,
+        0,
+        tx_usize,
+        0,
+        ty_usize,
+    );
+    drop(tile_defects);
+
     let mut global_nodes = GlobalNodeArena::new(w, h);
     let max_workers = config.parallel_threads.saturating_sub(1);
-    let mut root_arena = solve_subtree_shared::<IS_TORUS, OPEN_BOUNDARY, UNIT_WEIGHT>(
+    let mut root_arena = solve_subtree_shared_owned::<IS_TORUS, OPEN_BOUNDARY, UNIT_WEIGHT>(
         grid,
         config,
         edge_weights,
         &x_cuts,
         &y_cuts,
-        tx_usize,
-        &tile_defects,
+        defect_tree,
         0,
         tx_usize,
         0,
@@ -1947,6 +2123,43 @@ fn solve_parallel_typed<
     debug_assert_eq!(root_arena.rect, TileRect { x0: 0, x1: w, y0: 0, y1: h });
     debug_assert!(root_arena.paused_trees.is_empty());
 
+    if !build_warm_snapshot {
+        drop(global_nodes);
+        root_arena.release_solver_only_buffers(false);
+        let (pairs, total_weight, homology_winding) =
+            extract_matching_tiled::<IS_TORUS, UNIT_WEIGHT>(grid, &root_arena);
+        let dual_objective_2x = compute_dual_objective_2x_tiled(&root_arena);
+        let mut stats = root_arena.stats;
+        stats.num_nodes = n_nodes;
+        stats.num_defects = defects.len() as u32;
+        stats.elapsed_ns = start_instant.elapsed().as_nanos() as u64;
+
+        let sol = MatchingSolution {
+            total_weight,
+            dual_objective_2x,
+            pairs,
+            homology_winding,
+            stats,
+        };
+
+        let cert = if build_certificate {
+            root_arena.match_region = Vec::new();
+            root_arena.match_my_leaf = Vec::new();
+            root_arena.match_peer_leaf = Vec::new();
+            root_arena.blossom_edges_pool = Vec::new();
+            Some(build_dual_certificate_tiled(
+                &root_arena,
+                n_nodes as usize,
+                total_weight,
+                dual_objective_2x,
+            ))
+        } else {
+            None
+        };
+        return Ok((sol, cert, None));
+    }
+
+    root_arena.release_solver_only_buffers(true);
     let (pairs, total_weight, homology_winding) =
         extract_matching_tiled::<IS_TORUS, UNIT_WEIGHT>(grid, &root_arena);
     let dual_objective_2x = compute_dual_objective_2x_tiled(&root_arena);
@@ -1963,21 +2176,6 @@ fn solve_parallel_typed<
         stats,
     };
 
-    if !build_warm_snapshot {
-        drop(global_nodes);
-        let cert = if build_certificate {
-            Some(build_dual_certificate_tiled(
-                &root_arena,
-                n_nodes as usize,
-                total_weight,
-                dual_objective_2x,
-            ))
-        } else {
-            None
-        };
-        return Ok((sol, cert, None));
-    }
-
     let cert = if build_certificate {
         Some(build_dual_certificate_tiled(
             &root_arena,
@@ -1989,7 +2187,7 @@ fn solve_parallel_typed<
         None
     };
 
-    let (owner, source_leaf, vert_next, frozen_excess) = global_nodes.into_vecs();
+    let (owner, source_leaf, vert_next, frozen_excess) = global_nodes.into_decoded_vecs();
     root_arena.owner = owner;
     root_arena.source_leaf = source_leaf;
     root_arena.vert_next = vert_next;
@@ -2003,6 +2201,157 @@ fn solve_parallel_typed<
     Ok((sol, cert, snap))
 }
 
+#[allow(clippy::too_many_arguments)]
+fn solve_subtree_shared_owned<
+    const IS_TORUS: bool,
+    const OPEN_BOUNDARY: bool,
+    const UNIT_WEIGHT: bool,
+>(
+    grid: &ImplicitGrid,
+    config: &SolverConfig,
+    edge_weights: Option<&GridEdgeWeights>,
+    x_cuts: &[u32],
+    y_cuts: &[u32],
+    defect_tree: TileDefectTree,
+    ix0: usize,
+    ix1: usize,
+    iy0: usize,
+    iy1: usize,
+    global_nodes: GlobalNodeRaw<'_>,
+    executor: ParallelExecutor,
+    max_workers: usize,
+) -> Result<TileArena, WarpError> {
+    let nx = ix1 - ix0;
+    let ny = iy1 - iy0;
+
+    match defect_tree {
+        TileDefectTree::Leaf(global_defects) => {
+            debug_assert_eq!(nx, 1);
+            debug_assert_eq!(ny, 1);
+            let rect = TileRect {
+                x0: x_cuts[ix0],
+                x1: x_cuts[ix1],
+                y0: y_cuts[iy0],
+                y1: y_cuts[iy1],
+            };
+            solve_leaf_tile_shared_owned::<IS_TORUS, OPEN_BOUNDARY, UNIT_WEIGHT>(
+                grid,
+                config,
+                edge_weights,
+                rect,
+                global_defects,
+                global_nodes,
+            )
+        }
+        TileDefectTree::Split { first, second } => {
+            let rect_w = x_cuts[ix1] - x_cuts[ix0];
+            let rect_h = y_cuts[iy1] - y_cuts[iy0];
+            let split_y = ny > 1 && (nx == 1 || rect_h >= rect_w);
+
+            let (first_res, second_res) = if split_y {
+                let im = iy0 + ny / 2;
+                exec_join(
+                    executor,
+                    max_workers,
+                    || {
+                        solve_subtree_shared_owned::<IS_TORUS, OPEN_BOUNDARY, UNIT_WEIGHT>(
+                            grid,
+                            config,
+                            edge_weights,
+                            x_cuts,
+                            y_cuts,
+                            *first,
+                            ix0,
+                            ix1,
+                            iy0,
+                            im,
+                            global_nodes,
+                            executor,
+                            max_workers,
+                        )
+                    },
+                    || {
+                        solve_subtree_shared_owned::<IS_TORUS, OPEN_BOUNDARY, UNIT_WEIGHT>(
+                            grid,
+                            config,
+                            edge_weights,
+                            x_cuts,
+                            y_cuts,
+                            *second,
+                            ix0,
+                            ix1,
+                            im,
+                            iy1,
+                            global_nodes,
+                            executor,
+                            max_workers,
+                        )
+                    },
+                )
+            } else {
+                let im = ix0 + nx / 2;
+                exec_join(
+                    executor,
+                    max_workers,
+                    || {
+                        solve_subtree_shared_owned::<IS_TORUS, OPEN_BOUNDARY, UNIT_WEIGHT>(
+                            grid,
+                            config,
+                            edge_weights,
+                            x_cuts,
+                            y_cuts,
+                            *first,
+                            ix0,
+                            im,
+                            iy0,
+                            iy1,
+                            global_nodes,
+                            executor,
+                            max_workers,
+                        )
+                    },
+                    || {
+                        solve_subtree_shared_owned::<IS_TORUS, OPEN_BOUNDARY, UNIT_WEIGHT>(
+                            grid,
+                            config,
+                            edge_weights,
+                            x_cuts,
+                            y_cuts,
+                            *second,
+                            im,
+                            ix1,
+                            iy0,
+                            iy1,
+                            global_nodes,
+                            executor,
+                            max_workers,
+                        )
+                    },
+                )
+            };
+
+            let mut merged = merge_shared_tiles(
+                first_res?,
+                second_res?,
+                global_nodes,
+                executor,
+                max_workers,
+            );
+
+            let mut backing = SharedGlobalBacking::new(global_nodes, merged.rect);
+            resume_merged_arena_with_backing::<IS_TORUS, OPEN_BOUNDARY, UNIT_WEIGHT, _>(
+                grid,
+                edge_weights,
+                &mut merged,
+                &mut backing,
+            )?;
+
+            Ok(merged)
+        }
+    }
+}
+
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn solve_subtree_shared<
     const IS_TORUS: bool,
@@ -2024,136 +2373,27 @@ fn solve_subtree_shared<
     executor: ParallelExecutor,
     max_workers: usize,
 ) -> Result<TileArena, WarpError> {
-    let nx = ix1 - ix0;
-    let ny = iy1 - iy0;
-
-    if nx == 1 && ny == 1 {
-        let rect = TileRect {
-            x0: x_cuts[ix0],
-            x1: x_cuts[ix1],
-            y0: y_cuts[iy0],
-            y1: y_cuts[iy1],
-        };
-        let global_defects = &tile_defects[iy0 * tx_total + ix0];
-        return solve_leaf_tile_shared::<IS_TORUS, OPEN_BOUNDARY, UNIT_WEIGHT>(
-            grid,
-            config,
-            edge_weights,
-            rect,
-            global_defects,
-            global_nodes,
-        );
-    }
-
-    let rect_w = x_cuts[ix1] - x_cuts[ix0];
-    let rect_h = y_cuts[iy1] - y_cuts[iy0];
-    let split_y = ny > 1 && (nx == 1 || rect_h >= rect_w);
-
-    let (first_res, second_res) = if split_y {
-        let im = iy0 + ny / 2;
-        exec_join(
-            executor,
-            max_workers,
-            || {
-                solve_subtree_shared::<IS_TORUS, OPEN_BOUNDARY, UNIT_WEIGHT>(
-                    grid,
-                    config,
-                    edge_weights,
-                    x_cuts,
-                    y_cuts,
-                    tx_total,
-                    tile_defects,
-                    ix0,
-                    ix1,
-                    iy0,
-                    im,
-                    global_nodes,
-                    executor,
-                    max_workers,
-                )
-            },
-            || {
-                solve_subtree_shared::<IS_TORUS, OPEN_BOUNDARY, UNIT_WEIGHT>(
-                    grid,
-                    config,
-                    edge_weights,
-                    x_cuts,
-                    y_cuts,
-                    tx_total,
-                    tile_defects,
-                    ix0,
-                    ix1,
-                    im,
-                    iy1,
-                    global_nodes,
-                    executor,
-                    max_workers,
-                )
-            },
-        )
-    } else {
-        let im = ix0 + nx / 2;
-        exec_join(
-            executor,
-            max_workers,
-            || {
-                solve_subtree_shared::<IS_TORUS, OPEN_BOUNDARY, UNIT_WEIGHT>(
-                    grid,
-                    config,
-                    edge_weights,
-                    x_cuts,
-                    y_cuts,
-                    tx_total,
-                    tile_defects,
-                    ix0,
-                    im,
-                    iy0,
-                    iy1,
-                    global_nodes,
-                    executor,
-                    max_workers,
-                )
-            },
-            || {
-                solve_subtree_shared::<IS_TORUS, OPEN_BOUNDARY, UNIT_WEIGHT>(
-                    grid,
-                    config,
-                    edge_weights,
-                    x_cuts,
-                    y_cuts,
-                    tx_total,
-                    tile_defects,
-                    im,
-                    ix1,
-                    iy0,
-                    iy1,
-                    global_nodes,
-                    executor,
-                    max_workers,
-                )
-            },
-        )
-    };
-
-    let mut merged = merge_shared_tiles(
-        first_res?,
-        second_res?,
+    let mut cloned = tile_defects.to_vec();
+    let tree = build_tile_defect_tree(x_cuts, y_cuts, tx_total, &mut cloned, ix0, ix1, iy0, iy1);
+    drop(cloned);
+    solve_subtree_shared_owned::<IS_TORUS, OPEN_BOUNDARY, UNIT_WEIGHT>(
+        grid,
+        config,
+        edge_weights,
+        x_cuts,
+        y_cuts,
+        tree,
+        ix0,
+        ix1,
+        iy0,
+        iy1,
         global_nodes,
         executor,
         max_workers,
-    );
-
-    let mut backing = SharedGlobalBacking::new(global_nodes, merged.rect);
-    resume_merged_arena_with_backing::<IS_TORUS, OPEN_BOUNDARY, UNIT_WEIGHT, _>(
-        grid,
-        edge_weights,
-        &mut merged,
-        &mut backing,
-    )?;
-
-    Ok(merged)
+    )
 }
 
+#[cfg(test)]
 fn solve_leaf_tile_shared<
     const IS_TORUS: bool,
     const OPEN_BOUNDARY: bool,
@@ -2166,7 +2406,34 @@ fn solve_leaf_tile_shared<
     global_defects: &[u32],
     global_nodes: GlobalNodeRaw<'_>,
 ) -> Result<TileArena, WarpError> {
-    let mut arena = TileArena::new_shared(rect, config.bucket_queue_radix, global_defects.len());
+    solve_leaf_tile_shared_owned::<IS_TORUS, OPEN_BOUNDARY, UNIT_WEIGHT>(
+        grid,
+        config,
+        edge_weights,
+        rect,
+        global_defects.to_vec(),
+        global_nodes,
+    )
+}
+
+fn solve_leaf_tile_shared_owned<
+    const IS_TORUS: bool,
+    const OPEN_BOUNDARY: bool,
+    const UNIT_WEIGHT: bool,
+>(
+    grid: &ImplicitGrid,
+    config: &SolverConfig,
+    edge_weights: Option<&GridEdgeWeights>,
+    rect: TileRect,
+    global_defects: Vec<u32>,
+    global_nodes: GlobalNodeRaw<'_>,
+) -> Result<TileArena, WarpError> {
+    let mut arena = TileArena::new_shared_for_mode(
+        rect,
+        config.bucket_queue_radix,
+        global_defects.len(),
+        UNIT_WEIGHT,
+    );
     if global_defects.is_empty() {
         return Ok(arena);
     }
@@ -2182,10 +2449,11 @@ fn solve_leaf_tile_shared<
         backing.set_owner(&mut arena, d_global, r);
         backing.set_source_leaf(&mut arena, d_global, r);
         backing.set_vert_next(&mut arena, d_global, NONE_U32);
-        backing.set_frozen_excess(&mut arena, d_global, 0);
+        debug_assert_eq!(backing.frozen_excess(&arena, d_global), 0);
         arena.num_defects = r + 1;
         arena.owned_count += 1;
     }
+    drop(global_defects);
 
     if UNIT_WEIGHT && config.enable_dist1_prematch {
         arena.stats.dist1_prematched_pairs =
@@ -2193,19 +2461,10 @@ fn solve_leaf_tile_shared<
     }
 
     let n_def = arena.num_defects;
-    let mut unmatched_count = 0usize;
-    for r in 0..n_def {
-        if arena.match_region[r as usize] == NONE_U32 {
-            unmatched_count += 1;
-        }
-    }
-    arena.reserve_trees(unmatched_count);
-
     let mut unmatched_trees = 0u32;
     for r in 0..n_def {
         if arena.match_region[r as usize] == NONE_U32 {
-            let tid = arena.register_tree(r);
-            arena.add_to_tree_list(tid, r);
+            arena.tree_slot[r as usize] = SINGLETON_TREE_TAG;
             unmatched_trees += 1;
         }
     }
@@ -2548,7 +2807,7 @@ fn remap_global_nodes_inplace(
                 raw.debug_assert_in_rect(rect, v);
                 unsafe {
                     let o_ptr = raw.owner.add(v as usize);
-                    debug_assert_ne!(*o_ptr, NONE_U32);
+                    debug_assert_ne!(*o_ptr, 0);
                     *o_ptr += r_off;
                     let sl_ptr = raw.source_leaf.add(v as usize);
                     debug_assert_ne!(*sl_ptr, NONE_U32);
@@ -2604,10 +2863,10 @@ fn remap_global_nodes_with_map(
                 unsafe {
                     let o_ptr = raw.owner.add(v as usize);
                     let o = *o_ptr;
-                    debug_assert_ne!(o, NONE_U32);
-                    let new_o = map[o as usize];
+                    debug_assert_ne!(o, 0);
+                    let new_o = map[(o - 1) as usize];
                     debug_assert_ne!(new_o, NONE_U32);
-                    *o_ptr = new_o;
+                    *o_ptr = new_o + 1;
                     let sl_ptr = raw.source_leaf.add(v as usize);
                     let sl = *sl_ptr;
                     debug_assert_ne!(sl, NONE_U32);
@@ -3566,14 +3825,17 @@ fn merge_shared_tiles(
     shrink_vec_if_oversized(&mut first.blossom_children_pool, target_pool_cap);
     shrink_vec_if_oversized(&mut first.blossom_edges_pool, target_pool_cap);
 
-    let mut fresh_tree_slot = Vec::with_capacity(target_reg_cap);
-    fresh_tree_slot.resize(new_r_len, NONE_U32);
-    first.tree_slot = fresh_tree_slot;
+    if !first.paused_trees.is_empty() {
+        let mut fresh_tree_slot = vec![NO_TREE_SLOT; target_reg_cap];
+        fresh_tree_slot.truncate(new_r_len);
+        first.tree_slot = fresh_tree_slot;
+    }
     first.unreclaimed_dead_blossoms = 0;
     first.unreclaimed_dead_pool_entries = 0;
     first.shrink_gen_counter = first.shrink_gen_counter.max(second.shrink_gen_counter);
     first.lca_epoch = first.lca_epoch.max(second.lca_epoch);
     first.gc_runs += second.gc_runs;
+    first.peak_tree_slots = first.peak_tree_slots.max(second.peak_tree_slots);
 
     first.stats.dist1_prematched_pairs += second.stats.dist1_prematched_pairs;
     first.stats.blossoms_created += second.stats.blossoms_created;
@@ -3990,14 +4252,17 @@ pub(crate) fn merge_tiles_y(mut top: TileArena, mut bot: TileArena) -> TileArena
     shrink_vec_if_oversized(&mut top.blossom_children_pool, target_pool_cap);
     shrink_vec_if_oversized(&mut top.blossom_edges_pool, target_pool_cap);
 
-    let mut fresh_tree_slot = Vec::with_capacity(target_reg_cap);
-    fresh_tree_slot.resize(new_r_len, NONE_U32);
-    top.tree_slot = fresh_tree_slot;
+    if !top.paused_trees.is_empty() {
+        let mut fresh_tree_slot = vec![NO_TREE_SLOT; target_reg_cap];
+        fresh_tree_slot.truncate(new_r_len);
+        top.tree_slot = fresh_tree_slot;
+    }
     top.unreclaimed_dead_blossoms = 0;
     top.unreclaimed_dead_pool_entries = 0;
     top.shrink_gen_counter = top.shrink_gen_counter.max(bot.shrink_gen_counter);
     top.lca_epoch = top.lca_epoch.max(bot.lca_epoch);
     top.gc_runs += bot.gc_runs;
+    top.peak_tree_slots = top.peak_tree_slots.max(bot.peak_tree_slots);
 
     top.stats.dist1_prematched_pairs += bot.stats.dist1_prematched_pairs;
     top.stats.blossoms_created += bot.stats.blossoms_created;
@@ -4307,14 +4572,17 @@ pub(crate) fn merge_tiles_x(mut left: TileArena, mut right: TileArena) -> TileAr
     shrink_vec_if_oversized(&mut left.blossom_children_pool, target_pool_cap);
     shrink_vec_if_oversized(&mut left.blossom_edges_pool, target_pool_cap);
 
-    let mut fresh_tree_slot = Vec::with_capacity(target_reg_cap);
-    fresh_tree_slot.resize(new_r_len, NONE_U32);
-    left.tree_slot = fresh_tree_slot;
+    if !left.paused_trees.is_empty() {
+        let mut fresh_tree_slot = vec![NO_TREE_SLOT; target_reg_cap];
+        fresh_tree_slot.truncate(new_r_len);
+        left.tree_slot = fresh_tree_slot;
+    }
     left.unreclaimed_dead_blossoms = 0;
     left.unreclaimed_dead_pool_entries = 0;
     left.shrink_gen_counter = left.shrink_gen_counter.max(right.shrink_gen_counter);
     left.lca_epoch = left.lca_epoch.max(right.lca_epoch);
     left.gc_runs += right.gc_runs;
+    left.peak_tree_slots = left.peak_tree_slots.max(right.peak_tree_slots);
 
     left.stats.dist1_prematched_pairs += right.stats.dist1_prematched_pairs;
     left.stats.blossoms_created += right.stats.blossoms_created;
@@ -4338,6 +4606,9 @@ pub(crate) fn resume_merged_arena<
     edge_weights: Option<&GridEdgeWeights>,
     arena: &mut TileArena,
 ) -> Result<(), WarpError> {
+    if grid.num_nodes() > MAX_EDGE_EVENT_NODES {
+        return Err(WarpError::InvalidDimensions);
+    }
     let mut backing = LocalNodeBacking;
     resume_merged_arena_with_backing::<IS_TORUS, OPEN_BOUNDARY, UNIT_WEIGHT, _>(
         grid,
@@ -4362,6 +4633,15 @@ fn resume_merged_arena_with_backing<
         return Ok(());
     }
 
+    if UNIT_WEIGHT {
+        if arena.edge_queue.is_empty() && arena.edge_queue.radix() != 4 {
+            arena.edge_queue = CircularBucketQueue::new(4);
+        }
+        if arena.seam_queue.is_empty() && arena.seam_queue.radix() != 4 {
+            arena.seam_queue = CircularBucketQueue::new(4);
+        }
+    }
+
     arena.ensure_tree_slot_len();
     let allow_wrap_x = IS_TORUS && arena.rect.x0 == 0 && arena.rect.x1 == grid.width();
     let allow_wrap_y = IS_TORUS && arena.rect.y0 == 0 && arena.rect.y1 == grid.height();
@@ -4372,7 +4652,11 @@ fn resume_merged_arena_with_backing<
     arena.seam_queue.advance_to(start_time);
 
     let to_resume = std::mem::take(&mut arena.paused_trees);
-    arena.reserve_trees(to_resume.len());
+    let multi_count = to_resume
+        .iter()
+        .filter(|pt| pt.intact && pt.members.len() > 1)
+        .count();
+    arena.reserve_trees(multi_count);
     let mut plus_regions: Vec<u32> = Vec::with_capacity(to_resume.len());
     let mut minus_regions: Vec<u32> = Vec::new();
     let mut unmatched_trees = 0u32;
@@ -4385,22 +4669,21 @@ fn resume_merged_arena_with_backing<
         if arena.match_region[ri] != NONE_U32
             || arena.parent_blossom[ri] != NONE_U32
             || arena.state[ri] != STATE_FROZEN
-            || arena.tree_slot[ri] != NONE_U32
+            || !is_no_tree_slot(arena.tree_slot[ri])
         {
             continue;
         }
         let can_restore_full = pt.intact
-            && !pt.members.is_empty()
+            && pt.members.len() > 1
             && pt.members.iter().all(|m| {
                 let mi = m.region as usize;
                 arena.parent_blossom[mi] == NONE_U32
                     && arena.state[mi] == STATE_FROZEN
-                    && arena.tree_slot[mi] == NONE_U32
+                    && is_no_tree_slot(arena.tree_slot[mi])
             });
 
-        let tid = arena.register_tree(pt.root);
-
         if can_restore_full {
+            let tid = arena.register_tree(pt.root);
             for m in pt.members {
                 let slot = arena.ensure_tree_slot(m.region);
                 arena.tree_slots[slot].tree_id = tid;
@@ -4417,7 +4700,7 @@ fn resume_merged_arena_with_backing<
                 }
             }
         } else {
-            arena.add_to_tree_list(tid, pt.root);
+            arena.tree_slot[ri] = SINGLETON_TREE_TAG;
             arena.set_region_state(pt.root, STATE_PLUS, start_time);
             plus_regions.push(pt.root);
         }
@@ -4473,6 +4756,9 @@ pub(crate) fn run_blossom_loop<
     start_time: i32,
     unmatched_trees: u32,
 ) -> Result<(), WarpError> {
+    if grid.num_nodes() > MAX_EDGE_EVENT_NODES {
+        return Err(WarpError::InvalidDimensions);
+    }
     let mut backing = LocalNodeBacking;
     run_blossom_loop_with_backing::<IS_TORUS, OPEN_BOUNDARY, UNIT_WEIGHT, _>(
         grid,
@@ -4826,8 +5112,7 @@ fn schedule_shrink_event_with_backing<S: NodeBacking>(
     };
     debug_assert!(dt >= 0);
     let slot = arena.tree_slot[ri];
-    debug_assert!(slot < PAUSED_TAG);
-    let gen = arena.tree_slots[slot as usize].shrink_gen;
+    let gen = arena.tree_slots[real_tree_slot_index(slot)].shrink_gen;
     arena.shrink_queue.push(time + dt, pack_shrink_event(r, gen));
 }
 
@@ -4856,9 +5141,12 @@ fn handle_shrink_event_with_backing<
         return;
     }
     let slot = arena.tree_slot[ri];
-    if slot >= PAUSED_TAG || arena.tree_slots[slot as usize].shrink_gen != gen {
+    if !is_real_tree_slot(slot)
+        || arena.tree_slots[real_tree_slot_index(slot)].shrink_gen != gen
+    {
         return;
     }
+    let si = real_tree_slot_index(slot);
 
     let head = arena.owned_head[ri];
     if head != NONE_U32 && head != arena.leaf_node[ri] {
@@ -4908,7 +5196,7 @@ fn handle_shrink_event_with_backing<
         }
 
         let next_gen = arena.next_shrink_gen();
-        arena.tree_slots[slot as usize].shrink_gen = next_gen;
+        arena.tree_slots[si].shrink_gen = next_gen;
         schedule_shrink_event_with_backing(arena, backing, r, time);
         return;
     }
@@ -4961,7 +5249,7 @@ fn handle_seam_event_with_backing<
     backing: &S,
     allow_wrap_x: bool,
     allow_wrap_y: bool,
-    packed: u64,
+    packed: u32,
     time: i32,
     unmatched_trees: &mut u32,
 ) {
@@ -4979,19 +5267,31 @@ fn handle_seam_event_with_backing<
     }
     debug_assert_eq!(ex_u, cap);
 
-    let tid = arena.tree_id_of(ru);
-    debug_assert!(arena.tree_root_region[tid as usize] != NONE_U32);
-
-    pause_tree_with_backing::<IS_TORUS, OPEN_BOUNDARY, UNIT_WEIGHT, S>(
-        grid,
-        edge_weights,
-        arena,
-        backing,
-        allow_wrap_x,
-        allow_wrap_y,
-        tid,
-        time,
-    );
+    if arena.is_singleton_tree(ru) {
+        pause_singleton_with_backing::<IS_TORUS, OPEN_BOUNDARY, UNIT_WEIGHT, S>(
+            grid,
+            edge_weights,
+            arena,
+            backing,
+            allow_wrap_x,
+            allow_wrap_y,
+            ru,
+            time,
+        );
+    } else {
+        let tid = arena.tree_id_of(ru);
+        debug_assert!(arena.tree_root_region[tid as usize] != NONE_U32);
+        pause_tree_with_backing::<IS_TORUS, OPEN_BOUNDARY, UNIT_WEIGHT, S>(
+            grid,
+            edge_weights,
+            arena,
+            backing,
+            allow_wrap_x,
+            allow_wrap_y,
+            tid,
+            time,
+        );
+    }
     *unmatched_trees -= 1;
 }
 
@@ -5008,7 +5308,7 @@ fn handle_edge_event_with_backing<
     backing: &mut S,
     allow_wrap_x: bool,
     allow_wrap_y: bool,
-    packed: u64,
+    packed: u32,
     time: i32,
     unmatched_trees: &mut u32,
 ) {
@@ -5150,41 +5450,37 @@ fn handle_edge_event_with_backing<
                 time,
             );
         }
+    } else if !arena.same_active_tree(ru, rv) {
+        augment_two_trees_with_backing::<IS_TORUS, OPEN_BOUNDARY, UNIT_WEIGHT, S>(
+            grid,
+            edge_weights,
+            arena,
+            backing,
+            allow_wrap_x,
+            allow_wrap_y,
+            ru,
+            leaf_u,
+            rv,
+            leaf_v,
+            time,
+        );
+        *unmatched_trees -= 2;
+        arena.stats.augmentations += 1;
     } else {
-        let tid_u = arena.tree_id_of(ru);
-        let tid_v = arena.tree_id_of(rv);
-        if tid_u != tid_v {
-            augment_two_trees_with_backing::<IS_TORUS, OPEN_BOUNDARY, UNIT_WEIGHT, S>(
-                grid,
-                edge_weights,
-                arena,
-                backing,
-                allow_wrap_x,
-                allow_wrap_y,
-                ru,
-                leaf_u,
-                rv,
-                leaf_v,
-                time,
-            );
-            *unmatched_trees -= 2;
-            arena.stats.augmentations += 1;
-        } else {
-            shrink_blossom_with_backing::<IS_TORUS, OPEN_BOUNDARY, UNIT_WEIGHT, S>(
-                grid,
-                edge_weights,
-                arena,
-                backing,
-                allow_wrap_x,
-                allow_wrap_y,
-                ru,
-                rv,
-                leaf_u,
-                leaf_v,
-                time,
-            );
-            arena.stats.blossoms_created += 1;
-        }
+        shrink_blossom_with_backing::<IS_TORUS, OPEN_BOUNDARY, UNIT_WEIGHT, S>(
+            grid,
+            edge_weights,
+            arena,
+            backing,
+            allow_wrap_x,
+            allow_wrap_y,
+            ru,
+            rv,
+            leaf_u,
+            leaf_v,
+            time,
+        );
+        arena.stats.blossoms_created += 1;
     }
 }
 
@@ -5207,7 +5503,7 @@ fn grow_tree_with_backing<
     frozen_leaf: u32,
     time: i32,
 ) {
-    let tid = arena.tree_id_of(plus_r);
+    let tid = arena.ensure_real_tree_for_plus(plus_r);
     let fi = frozen_r as usize;
     let mate_r = arena.match_region[fi];
     debug_assert!(mate_r != NONE_U32 && mate_r != BOUNDARY_SENTINEL);
@@ -5243,11 +5539,19 @@ fn grow_tree_with_backing<
     );
 }
 
+#[inline]
 fn rebase_blossom_tiled(arena: &mut TileArena, root_b: u32, root_leaf: u32) {
-    let mut stack: Vec<(u32, u32)> = Vec::new();
-    stack.push((root_b, root_leaf));
+    if !arena.is_blossom(root_b) {
+        return;
+    }
+    rebase_blossom_tiled_slow(arena, root_b, root_leaf);
+}
 
-    while let Some((b, new_base_leaf)) = stack.pop() {
+fn rebase_blossom_tiled_slow(arena: &mut TileArena, root_b: u32, root_leaf: u32) {
+    arena.rebase_stack.clear();
+    arena.rebase_stack.push((root_b, root_leaf));
+
+    while let Some((b, new_base_leaf)) = arena.rebase_stack.pop() {
         if !arena.is_blossom(b) {
             continue;
         }
@@ -5272,17 +5576,17 @@ fn rebase_blossom_tiled(arena: &mut TileArena, root_b: u32, root_leaf: u32) {
                 let c2 = arena.blossom_children_pool[s + i + 1];
                 let (u_leaf, v_leaf) = arena.blossom_edges_pool[s + i];
                 if arena.is_blossom(c1) {
-                    stack.push((c1, u_leaf));
+                    arena.rebase_stack.push((c1, u_leaf));
                 }
                 if arena.is_blossom(c2) {
-                    stack.push((c2, v_leaf));
+                    arena.rebase_stack.push((c2, v_leaf));
                 }
                 i += 2;
             }
         }
         let base_c = arena.blossom_children_pool[s];
         if arena.is_blossom(base_c) {
-            stack.push((base_c, new_base_leaf));
+            arena.rebase_stack.push((base_c, new_base_leaf));
         }
     }
 }
@@ -5351,15 +5655,17 @@ fn freeze_tree_with_backing<
     while cur != NONE_U32 {
         let ci = cur as usize;
         let slot = arena.tree_slot[ci];
-        if slot >= PAUSED_TAG || arena.tree_slots[slot as usize].in_tree_list != tid {
+        if !is_real_tree_slot(slot)
+            || arena.tree_slots[real_tree_slot_index(slot)].in_tree_list != tid
+        {
             break;
         }
-        let next = arena.tree_slots[slot as usize].tree_next;
+        let next = arena.tree_slots[real_tree_slot_index(slot)].tree_next;
         if arena.parent_blossom[ci] == NONE_U32 && arena.state[ci] != STATE_DEAD {
             arena.set_region_state(cur, STATE_FROZEN, time);
             arena.requeue_regions.push(cur);
         }
-        arena.release_tree_slot(cur, NONE_U32);
+        arena.release_tree_slot(cur, NO_TREE_SLOT);
         cur = next;
     }
 
@@ -5413,15 +5719,18 @@ fn pause_tree_with_backing<
     while cur != NONE_U32 {
         let ci = cur as usize;
         let slot = arena.tree_slot[ci];
-        if slot >= PAUSED_TAG || arena.tree_slots[slot as usize].in_tree_list != tid {
+        if !is_real_tree_slot(slot)
+            || arena.tree_slots[real_tree_slot_index(slot)].in_tree_list != tid
+        {
             break;
         }
-        let next = arena.tree_slots[slot as usize].tree_next;
+        let si = real_tree_slot_index(slot);
+        let next = arena.tree_slots[si].tree_next;
         if arena.parent_blossom[ci] == NONE_U32 && arena.state[ci] != STATE_DEAD {
             let was_plus = arena.state[ci] == STATE_PLUS;
             let par_top = arena.tree_parent_top(cur);
             let (pml, ppl) = if par_top != NONE_U32 {
-                let s = &arena.tree_slots[slot as usize];
+                let s = &arena.tree_slots[si];
                 (s.parent_my_leaf, s.parent_peer_leaf)
             } else {
                 (NONE_U32, NONE_U32)
@@ -5437,7 +5746,7 @@ fn pause_tree_with_backing<
             arena.release_tree_slot(cur, paused_tag);
             arena.requeue_regions.push(cur);
         } else {
-            arena.release_tree_slot(cur, NONE_U32);
+            arena.release_tree_slot(cur, NO_TREE_SLOT);
         }
         cur = next;
     }
@@ -5470,6 +5779,75 @@ fn pause_tree_with_backing<
 }
 
 #[allow(clippy::too_many_arguments)]
+fn freeze_singleton_with_backing<
+    const IS_TORUS: bool,
+    const OPEN_BOUNDARY: bool,
+    const UNIT_WEIGHT: bool,
+    S: NodeBacking,
+>(
+    grid: &ImplicitGrid,
+    edge_weights: Option<&GridEdgeWeights>,
+    arena: &mut TileArena,
+    backing: &S,
+    allow_wrap_x: bool,
+    allow_wrap_y: bool,
+    r: u32,
+    time: i32,
+) {
+    debug_assert_eq!(arena.tree_slot[r as usize], SINGLETON_TREE_TAG);
+    arena.set_region_state(r, STATE_FROZEN, time);
+    arena.tree_slot[r as usize] = NO_TREE_SLOT;
+    notify_plus_neighbors_of_frozen_region_with_backing::<IS_TORUS, OPEN_BOUNDARY, UNIT_WEIGHT, S>(
+        grid,
+        edge_weights,
+        arena,
+        backing,
+        allow_wrap_x,
+        allow_wrap_y,
+        r,
+        time,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pause_singleton_with_backing<
+    const IS_TORUS: bool,
+    const OPEN_BOUNDARY: bool,
+    const UNIT_WEIGHT: bool,
+    S: NodeBacking,
+>(
+    grid: &ImplicitGrid,
+    edge_weights: Option<&GridEdgeWeights>,
+    arena: &mut TileArena,
+    backing: &S,
+    allow_wrap_x: bool,
+    allow_wrap_y: bool,
+    r: u32,
+    time: i32,
+) {
+    debug_assert_eq!(arena.tree_slot[r as usize], SINGLETON_TREE_TAG);
+    let paused_idx = arena.paused_trees.len() as u32;
+    let paused_tag = PAUSED_TAG | paused_idx;
+    arena.set_region_state(r, STATE_FROZEN, time);
+    arena.tree_slot[r as usize] = paused_tag;
+    arena.paused_trees.push(PausedTree {
+        root: r,
+        intact: false,
+        members: Vec::new(),
+    });
+    notify_plus_neighbors_of_frozen_region_with_backing::<IS_TORUS, OPEN_BOUNDARY, UNIT_WEIGHT, S>(
+        grid,
+        edge_weights,
+        arena,
+        backing,
+        allow_wrap_x,
+        allow_wrap_y,
+        r,
+        time,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
 fn augment_two_trees_with_backing<
     const IS_TORUS: bool,
     const OPEN_BOUNDARY: bool,
@@ -5488,30 +5866,116 @@ fn augment_two_trees_with_backing<
     leaf2: u32,
     time: i32,
 ) {
-    let tid1 = arena.tree_id_of(r1);
-    let tid2 = arena.tree_id_of(r2);
+    let s1 = arena.tree_slot[r1 as usize];
+    let s2 = arena.tree_slot[r2 as usize];
+    if s1 == SINGLETON_TREE_TAG && s2 == SINGLETON_TREE_TAG {
+        let i1 = r1 as usize;
+        let i2 = r2 as usize;
+        debug_assert_eq!(arena.match_region[i1], NONE_U32);
+        debug_assert_eq!(arena.match_region[i2], NONE_U32);
+        arena.match_region[i1] = r2;
+        arena.match_my_leaf[i1] = leaf1;
+        arena.match_peer_leaf[i1] = leaf2;
+        rebase_blossom_tiled(arena, r1, leaf1);
+        arena.match_region[i2] = r1;
+        arena.match_my_leaf[i2] = leaf2;
+        arena.match_peer_leaf[i2] = leaf1;
+        rebase_blossom_tiled(arena, r2, leaf2);
+        arena.set_region_state(r1, STATE_FROZEN, time);
+        arena.tree_slot[i1] = NO_TREE_SLOT;
+        arena.set_region_state(r2, STATE_FROZEN, time);
+        arena.tree_slot[i2] = NO_TREE_SLOT;
+        notify_plus_neighbors_of_frozen_region_with_backing::<
+            IS_TORUS,
+            OPEN_BOUNDARY,
+            UNIT_WEIGHT,
+            S,
+        >(
+            grid,
+            edge_weights,
+            arena,
+            backing,
+            allow_wrap_x,
+            allow_wrap_y,
+            r1,
+            time,
+        );
+        notify_plus_neighbors_of_frozen_region_with_backing::<
+            IS_TORUS,
+            OPEN_BOUNDARY,
+            UNIT_WEIGHT,
+            S,
+        >(
+            grid,
+            edge_weights,
+            arena,
+            backing,
+            allow_wrap_x,
+            allow_wrap_y,
+            r2,
+            time,
+        );
+        return;
+    }
+
+    let tid1 = if s1 == SINGLETON_TREE_TAG {
+        NONE_U32
+    } else {
+        arena.tree_slots[real_tree_slot_index(s1)].tree_id
+    };
+    let tid2 = if s2 == SINGLETON_TREE_TAG {
+        NONE_U32
+    } else {
+        arena.tree_slots[real_tree_slot_index(s2)].tree_id
+    };
     augment_tree_path_tiled(arena, r1, r2, leaf1, leaf2);
     augment_tree_path_tiled(arena, r2, r1, leaf2, leaf1);
-    freeze_tree_with_backing::<IS_TORUS, OPEN_BOUNDARY, UNIT_WEIGHT, S>(
-        grid,
-        edge_weights,
-        arena,
-        backing,
-        allow_wrap_x,
-        allow_wrap_y,
-        tid1,
-        time,
-    );
-    freeze_tree_with_backing::<IS_TORUS, OPEN_BOUNDARY, UNIT_WEIGHT, S>(
-        grid,
-        edge_weights,
-        arena,
-        backing,
-        allow_wrap_x,
-        allow_wrap_y,
-        tid2,
-        time,
-    );
+    if tid1 == NONE_U32 {
+        freeze_singleton_with_backing::<IS_TORUS, OPEN_BOUNDARY, UNIT_WEIGHT, S>(
+            grid,
+            edge_weights,
+            arena,
+            backing,
+            allow_wrap_x,
+            allow_wrap_y,
+            r1,
+            time,
+        );
+    } else {
+        freeze_tree_with_backing::<IS_TORUS, OPEN_BOUNDARY, UNIT_WEIGHT, S>(
+            grid,
+            edge_weights,
+            arena,
+            backing,
+            allow_wrap_x,
+            allow_wrap_y,
+            tid1,
+            time,
+        );
+    }
+    if tid2 == NONE_U32 {
+        freeze_singleton_with_backing::<IS_TORUS, OPEN_BOUNDARY, UNIT_WEIGHT, S>(
+            grid,
+            edge_weights,
+            arena,
+            backing,
+            allow_wrap_x,
+            allow_wrap_y,
+            r2,
+            time,
+        );
+    } else {
+        freeze_tree_with_backing::<IS_TORUS, OPEN_BOUNDARY, UNIT_WEIGHT, S>(
+            grid,
+            edge_weights,
+            arena,
+            backing,
+            allow_wrap_x,
+            allow_wrap_y,
+            tid2,
+            time,
+        );
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5531,6 +5995,26 @@ fn augment_to_boundary_with_backing<
     leaf1: u32,
     time: i32,
 ) {
+    let s1 = arena.tree_slot[r1 as usize];
+    if s1 == SINGLETON_TREE_TAG {
+        let i1 = r1 as usize;
+        debug_assert_eq!(arena.match_region[i1], NONE_U32);
+        arena.match_region[i1] = BOUNDARY_SENTINEL;
+        arena.match_my_leaf[i1] = leaf1;
+        arena.match_peer_leaf[i1] = NONE_U32;
+        rebase_blossom_tiled(arena, r1, leaf1);
+        freeze_singleton_with_backing::<IS_TORUS, OPEN_BOUNDARY, UNIT_WEIGHT, S>(
+            grid,
+            edge_weights,
+            arena,
+            backing,
+            allow_wrap_x,
+            allow_wrap_y,
+            r1,
+            time,
+        );
+        return;
+    }
     let tid1 = arena.tree_id_of(r1);
     augment_tree_path_tiled(arena, r1, BOUNDARY_SENTINEL, leaf1, NONE_U32);
     freeze_tree_with_backing::<IS_TORUS, OPEN_BOUNDARY, UNIT_WEIGHT, S>(
@@ -5564,12 +6048,40 @@ fn augment_into_frozen_endpoint_with_backing<
     leaf_v: u32,
     time: i32,
 ) {
-    let tid1 = arena.tree_id_of(r1);
+    let s1 = arena.tree_slot[r1 as usize];
     let vi = rv as usize;
+    let sv = arena.tree_slot[vi];
+    if is_paused_tree_slot(sv) {
+        let pidx = (sv & !PAUSED_TAG) as usize;
+        if pidx < arena.paused_trees.len() {
+            arena.paused_trees[pidx].intact = false;
+        }
+        arena.tree_slot[vi] = NO_TREE_SLOT;
+    }
     arena.match_region[vi] = r1;
     arena.match_my_leaf[vi] = leaf_v;
     arena.match_peer_leaf[vi] = leaf1;
     rebase_blossom_tiled(arena, rv, leaf_v);
+    if s1 == SINGLETON_TREE_TAG {
+        let i1 = r1 as usize;
+        debug_assert_eq!(arena.match_region[i1], NONE_U32);
+        arena.match_region[i1] = rv;
+        arena.match_my_leaf[i1] = leaf1;
+        arena.match_peer_leaf[i1] = leaf_v;
+        rebase_blossom_tiled(arena, r1, leaf1);
+        freeze_singleton_with_backing::<IS_TORUS, OPEN_BOUNDARY, UNIT_WEIGHT, S>(
+            grid,
+            edge_weights,
+            arena,
+            backing,
+            allow_wrap_x,
+            allow_wrap_y,
+            r1,
+            time,
+        );
+        return;
+    }
+    let tid1 = arena.tree_id_of(r1);
     augment_tree_path_tiled(arena, r1, rv, leaf1, leaf_v);
     freeze_tree_with_backing::<IS_TORUS, OPEN_BOUNDARY, UNIT_WEIGHT, S>(
         grid,
@@ -5609,15 +6121,13 @@ fn shrink_blossom_with_backing<
     let mut cur = r1;
     while cur != NONE_U32 {
         let slot = arena.tree_slot[cur as usize];
-        debug_assert!(slot < PAUSED_TAG);
-        arena.tree_slots[slot as usize].lca_stamp = epoch;
+        arena.tree_slots[real_tree_slot_index(slot)].lca_stamp = epoch;
         cur = arena.tree_parent_top(cur);
     }
     let mut lca = r2;
     loop {
         let slot = arena.tree_slot[lca as usize];
-        debug_assert!(slot < PAUSED_TAG);
-        if arena.tree_slots[slot as usize].lca_stamp == epoch {
+        if arena.tree_slots[real_tree_slot_index(slot)].lca_stamp == epoch {
             break;
         }
         lca = arena.tree_parent_top(lca);
@@ -5772,7 +6282,7 @@ fn expand_blossom_with_backing<
     debug_assert_eq!(arena.owned_head[bi], NONE_U32);
     arena.set_region_state(b, STATE_DEAD, time);
     arena.unlink_from_tree_list(b);
-    arena.release_tree_slot(b, NONE_U32);
+    arena.release_tree_slot(b, NO_TREE_SLOT);
 
     let (start, len) = arena.blossom_span_of(b);
     arena.leaf_node[bi] = NONE_U32;
@@ -5813,8 +6323,8 @@ fn expand_blossom_with_backing<
     arena.tree_slots[mate_slot].tree_parent = c0;
     arena.match_region[mi] = c0;
 
-    let mut requeue_plus: Vec<u32> = Vec::new();
-    let mut requeue_frozen: Vec<u32> = Vec::new();
+    arena.path_a.clear();
+    arena.path_b.clear();
 
     if j == 0 {
         let c0i = c0 as usize;
@@ -5836,8 +6346,8 @@ fn expand_blossom_with_backing<
             let c2 = arena.blossom_children_pool[s + i + 1];
             let (u_leaf, v_leaf) = arena.blossom_edges_pool[s + i];
             freeze_expanded_pair_tiled(arena, c1, c2, u_leaf, v_leaf, time);
-            requeue_frozen.push(c1);
-            requeue_frozen.push(c2);
+            arena.path_b.push(c1);
+            arena.path_b.push(c2);
             i += 2;
         }
     } else if (j & 1) == 0 {
@@ -5880,7 +6390,7 @@ fn expand_blossom_with_backing<
             arena.match_peer_leaf[pci] = m_leaf;
             arena.set_region_state(plus_c, STATE_PLUS, time);
             arena.add_to_tree_list(tid, plus_c);
-            requeue_plus.push(plus_c);
+            arena.path_a.push(plus_c);
 
             k -= 2;
         }
@@ -5906,8 +6416,8 @@ fn expand_blossom_with_backing<
             let c2 = arena.blossom_children_pool[s + i + 1];
             let (u_leaf, v_leaf) = arena.blossom_edges_pool[s + i];
             freeze_expanded_pair_tiled(arena, c1, c2, u_leaf, v_leaf, time);
-            requeue_frozen.push(c1);
-            requeue_frozen.push(c2);
+            arena.path_b.push(c1);
+            arena.path_b.push(c2);
             i += 2;
         }
     } else {
@@ -5950,7 +6460,7 @@ fn expand_blossom_with_backing<
             arena.match_peer_leaf[pci] = m_leaf;
             arena.set_region_state(plus_c, STATE_PLUS, time);
             arena.add_to_tree_list(tid, plus_c);
-            requeue_plus.push(plus_c);
+            arena.path_a.push(plus_c);
 
             k += 2;
         }
@@ -5976,13 +6486,15 @@ fn expand_blossom_with_backing<
             let c2 = arena.blossom_children_pool[s + i + 1];
             let (u_leaf, v_leaf) = arena.blossom_edges_pool[s + i];
             freeze_expanded_pair_tiled(arena, c1, c2, u_leaf, v_leaf, time);
-            requeue_frozen.push(c1);
-            requeue_frozen.push(c2);
+            arena.path_b.push(c1);
+            arena.path_b.push(c2);
             i += 2;
         }
     }
 
-    for r in requeue_plus {
+    let n_plus = arena.path_a.len();
+    for idx in 0..n_plus {
+        let r = arena.path_a[idx];
         schedule_region_as_plus_with_backing::<IS_TORUS, OPEN_BOUNDARY, UNIT_WEIGHT, S>(
             grid,
             edge_weights,
@@ -5994,7 +6506,9 @@ fn expand_blossom_with_backing<
             time,
         );
     }
-    for r in requeue_frozen {
+    let n_frozen = arena.path_b.len();
+    for idx in 0..n_frozen {
+        let r = arena.path_b[idx];
         notify_plus_neighbors_of_frozen_region_with_backing::<
             IS_TORUS,
             OPEN_BOUNDARY,
@@ -6025,11 +6539,11 @@ fn freeze_expanded_pair_tiled(
     let i1 = c1 as usize;
     let i2 = c2 as usize;
     let s1 = arena.tree_slot[i1];
-    if s1 < PAUSED_TAG {
+    if is_real_tree_slot(s1) {
         arena.unlink_from_tree_list(c1);
-        arena.release_tree_slot(c1, NONE_U32);
+        arena.release_tree_slot(c1, NO_TREE_SLOT);
     } else {
-        arena.tree_slot[i1] = NONE_U32;
+        arena.tree_slot[i1] = NO_TREE_SLOT;
     }
     arena.match_region[i1] = c2;
     arena.match_my_leaf[i1] = u_leaf;
@@ -6037,11 +6551,11 @@ fn freeze_expanded_pair_tiled(
     arena.set_region_state(c1, STATE_FROZEN, time);
 
     let s2 = arena.tree_slot[i2];
-    if s2 < PAUSED_TAG {
+    if is_real_tree_slot(s2) {
         arena.unlink_from_tree_list(c2);
-        arena.release_tree_slot(c2, NONE_U32);
+        arena.release_tree_slot(c2, NO_TREE_SLOT);
     } else {
-        arena.tree_slot[i2] = NONE_U32;
+        arena.tree_slot[i2] = NO_TREE_SLOT;
     }
     arena.match_region[i2] = c1;
     arena.match_my_leaf[i2] = v_leaf;
@@ -6049,9 +6563,30 @@ fn freeze_expanded_pair_tiled(
     arena.set_region_state(c2, STATE_FROZEN, time);
 }
 
-fn leaf_dual_sum_below_lca_tiled(arena: &TileArena, leaf_a: u32, leaf_b: u32) -> i32 {
+#[inline]
+fn leaf_dual_sum_below_lca_tiled(
+    arena: &TileArena,
+    leaf_a: u32,
+    leaf_b: u32,
+    anc_a: &mut Vec<u32>,
+) -> i32 {
+    debug_assert_ne!(leaf_a, leaf_b);
+    let pa = arena.parent_blossom[leaf_a as usize];
+    let pb = arena.parent_blossom[leaf_b as usize];
+    if pa == pb {
+        return arena.radius_offset[leaf_a as usize] + arena.radius_offset[leaf_b as usize];
+    }
+    leaf_dual_sum_below_lca_tiled_slow(arena, leaf_a, leaf_b, anc_a)
+}
+
+fn leaf_dual_sum_below_lca_tiled_slow(
+    arena: &TileArena,
+    leaf_a: u32,
+    leaf_b: u32,
+    anc_a: &mut Vec<u32>,
+) -> i32 {
     let mut sum = 0i32;
-    let mut anc_a: Vec<u32> = Vec::new();
+    anc_a.clear();
     let mut cur = leaf_a;
     while cur != NONE_U32 {
         anc_a.push(cur);
@@ -6067,7 +6602,7 @@ fn leaf_dual_sum_below_lca_tiled(arena: &TileArena, leaf_a: u32, leaf_b: u32) ->
         sum += arena.radius_offset[cur_b as usize];
         cur_b = arena.parent_blossom[cur_b as usize];
     }
-    for &r in &anc_a {
+    for &r in anc_a.iter() {
         if r == lca {
             break;
         }
@@ -6093,6 +6628,7 @@ pub(crate) fn extract_matching_tiled<const IS_TORUS: bool, const UNIT_WEIGHT: bo
     let n_regions = arena.state.len();
     let mut pairs = Vec::with_capacity((arena.num_defects as usize).div_ceil(2));
     let mut unpack_stack: Vec<u32> = Vec::new();
+    let mut anc_scratch: Vec<u32> = Vec::new();
     let mut total_weight = 0u64;
     let mut winding = [false, false];
 
@@ -6125,7 +6661,8 @@ pub(crate) fn extract_matching_tiled<const IS_TORUS: bool, const UNIT_WEIGHT: bo
             let (weight, crossing) = if UNIT_WEIGHT {
                 grid.manhattan_distance(u, v)
             } else {
-                let w = (leaf_dual_sum_below_lca_tiled(arena, lu, lv) / 2) as u32;
+                let w =
+                    (leaf_dual_sum_below_lca_tiled(arena, lu, lv, &mut anc_scratch) / 2) as u32;
                 let (_, c) = grid.manhattan_distance(u, v);
                 (w, c)
             };
@@ -6163,7 +6700,8 @@ pub(crate) fn extract_matching_tiled<const IS_TORUS: bool, const UNIT_WEIGHT: bo
             let (weight, crossing) = if UNIT_WEIGHT {
                 grid.manhattan_distance(u, v)
             } else {
-                let w = (leaf_dual_sum_below_lca_tiled(arena, lu, lv) / 2) as u32;
+                let w =
+                    (leaf_dual_sum_below_lca_tiled(arena, lu, lv, &mut anc_scratch) / 2) as u32;
                 let (_, c) = grid.manhattan_distance(u, v);
                 (w, c)
             };
@@ -6198,9 +6736,14 @@ pub(crate) fn compute_dual_objective_2x_tiled(arena: &TileArena) -> i64 {
     sum
 }
 
-fn collect_blossom_member_defects_tiled(arena: &TileArena, blossom: u32) -> Vec<NodeId> {
+fn collect_blossom_member_defects_tiled(
+    arena: &TileArena,
+    blossom: u32,
+    stack: &mut Vec<u32>,
+) -> Vec<NodeId> {
     let mut members = Vec::new();
-    let mut stack = vec![blossom];
+    stack.clear();
+    stack.push(blossom);
     while let Some(r) = stack.pop() {
         if !arena.is_blossom(r) {
             members.push(NodeId(arena.leaf_node[r as usize]));
@@ -6231,8 +6774,9 @@ pub(crate) fn build_dual_certificate_tiled(
         }
     }
 
-    let mut active_parent = vec![NONE_U32; n_regions];
-    for (r, slot) in active_parent.iter_mut().enumerate() {
+    let mut blossom_duals = Vec::new();
+    let mut member_stack: Vec<u32> = Vec::new();
+    for r in 0..n_regions {
         if !arena.is_blossom(r as u32)
             || arena.state[r] == STATE_DEAD
             || arena.radius_offset[r] <= 0
@@ -6245,23 +6789,13 @@ pub(crate) fn build_dual_certificate_tiled(
         {
             p = arena.parent_blossom[p as usize];
         }
-        *slot = p;
-    }
-
-    let mut blossom_duals = Vec::new();
-    for (r, &p) in active_parent.iter().enumerate() {
-        if !arena.is_blossom(r as u32)
-            || arena.state[r] == STATE_DEAD
-            || arena.radius_offset[r] <= 0
-        {
-            continue;
-        }
         let parent_id = if p == NONE_U32 {
             BlossomId::NONE
         } else {
             BlossomId(p)
         };
-        let member_nodes = collect_blossom_member_defects_tiled(arena, r as u32);
+        let member_nodes =
+            collect_blossom_member_defects_tiled(arena, r as u32, &mut member_stack);
         blossom_duals.push(BlossomDualEntry {
             blossom_id: BlossomId(r as u32),
             z_2x: arena.radius_offset[r] as u32,
@@ -6937,8 +7471,8 @@ mod tests {
         let mut cur = arena.tree_head[tid1 as usize];
         while cur != NONE_U32 {
             list1.push(cur);
-            let slot = arena.tree_slot[cur as usize];
-            cur = arena.tree_slots[slot as usize].tree_next;
+            let slot = real_tree_slot_index(arena.tree_slot[cur as usize]);
+            cur = arena.tree_slots[slot].tree_next;
         }
         assert_eq!(list1, vec![a, c]);
 
@@ -6947,28 +7481,28 @@ mod tests {
         arena.live_blossoms = 0;
         arena.unreclaimed_dead_blossoms = 1;
 
-        let slot_a = arena.tree_slot[a as usize] as usize;
+        let slot_a = real_tree_slot_index(arena.tree_slot[a as usize]);
         let saved_next_a = arena.tree_slots[slot_a].tree_next;
         arena.tree_slots[slot_a].tree_next = b;
 
         arena.gc_dead_blossoms();
 
-        let slot_a2 = arena.tree_slot[a as usize] as usize;
+        let slot_a2 = real_tree_slot_index(arena.tree_slot[a as usize]);
         assert_eq!(arena.tree_slots[slot_a2].tree_next, NONE_U32);
         assert_eq!(saved_next_a, c);
-        assert_eq!(arena.tree_slot[b as usize], NONE_U32);
+        assert!(is_no_tree_slot(arena.tree_slot[b as usize]));
 
         let mut list2 = Vec::new();
         let mut cur2 = arena.tree_head[tid2 as usize];
         while cur2 != NONE_U32 {
             list2.push(cur2);
-            let slot = arena.tree_slot[cur2 as usize];
-            cur2 = arena.tree_slots[slot as usize].tree_next;
+            let slot = real_tree_slot_index(arena.tree_slot[cur2 as usize]);
+            cur2 = arena.tree_slots[slot].tree_next;
         }
         assert_eq!(list2, vec![d, e]);
         assert!(arena.free_blossom_ids.contains(&b));
-        let slot_d = arena.tree_slot[d as usize] as usize;
-        let slot_e = arena.tree_slot[e as usize] as usize;
+        let slot_d = real_tree_slot_index(arena.tree_slot[d as usize]);
+        let slot_e = real_tree_slot_index(arena.tree_slot[e as usize]);
         assert_eq!(arena.tree_slots[slot_d].tree_prev, NONE_U32);
         assert_eq!(arena.tree_slots[slot_d].tree_next, e);
         assert_eq!(arena.tree_slots[slot_e].tree_prev, d);
@@ -6986,10 +7520,10 @@ mod tests {
 
         arena.unlink_from_tree_list(n1);
         assert_eq!(arena.tree_head[tid3 as usize], n0);
-        let s0 = arena.tree_slot[n0 as usize] as usize;
-        let s1 = arena.tree_slot[n1 as usize] as usize;
-        let s2 = arena.tree_slot[n2 as usize] as usize;
-        let s3 = arena.tree_slot[n3 as usize] as usize;
+        let s0 = real_tree_slot_index(arena.tree_slot[n0 as usize]);
+        let s1 = real_tree_slot_index(arena.tree_slot[n1 as usize]);
+        let s2 = real_tree_slot_index(arena.tree_slot[n2 as usize]);
+        let s3 = real_tree_slot_index(arena.tree_slot[n3 as usize]);
         assert_eq!(arena.tree_slots[s0].tree_prev, NONE_U32);
         assert_eq!(arena.tree_slots[s0].tree_next, n2);
         assert_eq!(arena.tree_slots[s2].tree_prev, n0);
@@ -7116,19 +7650,19 @@ mod tests {
         );
 
         assert_eq!(arena.state[b as usize], STATE_DEAD);
-        assert_eq!(arena.tree_slot[b as usize], NONE_U32);
+        assert!(is_no_tree_slot(arena.tree_slot[b as usize]));
         assert_eq!(arena.state[c1 as usize], STATE_FROZEN);
         assert_eq!(arena.state[c2 as usize], STATE_FROZEN);
-        assert_eq!(arena.tree_slot[c1 as usize], NONE_U32);
-        assert_eq!(arena.tree_slot[c2 as usize], NONE_U32);
+        assert!(is_no_tree_slot(arena.tree_slot[c1 as usize]));
+        assert!(is_no_tree_slot(arena.tree_slot[c2 as usize]));
 
         let mut forward = Vec::new();
         let mut cur = arena.tree_head[tid as usize];
         let mut prev = NONE_U32;
         while cur != NONE_U32 {
             let slot = arena.tree_slot[cur as usize];
-            assert!(slot < PAUSED_TAG);
-            let s = &arena.tree_slots[slot as usize];
+            assert!(is_real_tree_slot(slot));
+            let s = &arena.tree_slots[real_tree_slot_index(slot)];
             assert_eq!(s.in_tree_list, tid);
             assert_eq!(s.tree_prev, prev);
             forward.push(cur);
@@ -7147,7 +7681,7 @@ mod tests {
         while cur_back != NONE_U32 {
             backward.push(cur_back);
             let slot = arena.tree_slot[cur_back as usize];
-            cur_back = arena.tree_slots[slot as usize].tree_prev;
+            cur_back = arena.tree_slots[real_tree_slot_index(slot)].tree_prev;
         }
         backward.reverse();
         assert_eq!(backward, forward);
@@ -7648,6 +8182,473 @@ mod tests {
                 &cert,
             )
             .expect("cert second_dead_only");
+        }
+    }
+
+    #[test]
+    fn pack_edge_event_u32_boundary_and_max_node_roundtrip() {
+        let max_u = MAX_EDGE_EVENT_NODES - 1;
+        let nodes = [0u32, 1, 7, 1024, 100_000_000, max_u];
+        let dirs = [DIR_LEFT, DIR_RIGHT, DIR_UP, DIR_DOWN, DIR_BOUNDARY];
+        for &u in &nodes {
+            for &dir in &dirs {
+                let packed: u32 = pack_edge_event(u, dir);
+                let (unpacked_u, unpacked_dir) = unpack_edge_event(packed);
+                assert_eq!(unpacked_u, u);
+                assert_eq!(unpacked_dir, dir);
+            }
+        }
+    }
+
+    #[test]
+    fn global_node_arena_zero_init_and_r_plus_one_encoding_including_region_zero() {
+        let mut g = GlobalNodeArena::new(16, 16);
+        assert!(g.owner.get_mut().iter().all(|&x| x == 0));
+        assert!(g.source_leaf.get_mut().iter().all(|&x| x == 0));
+        assert!(g.vert_next.get_mut().iter().all(|&x| x == 0));
+        assert!(g.frozen_excess.get_mut().iter().all(|&x| x == 0));
+
+        let rect = TileRect {
+            x0: 0,
+            x1: 16,
+            y0: 0,
+            y1: 16,
+        };
+        let mut dummy = TileArena::new_shared_for_mode(rect, 64, 4, true);
+        {
+            let mut backing = SharedGlobalBacking::new(g.as_raw(), rect);
+            assert_eq!(backing.owner(&dummy, 0), NONE_U32);
+            assert_eq!(backing.owner(&dummy, 255), NONE_U32);
+
+            backing.set_owner(&mut dummy, 0, 0);
+            backing.set_source_leaf(&mut dummy, 0, 0);
+            backing.set_vert_next(&mut dummy, 0, NONE_U32);
+            assert_eq!(backing.owner(&dummy, 0), 0);
+
+            backing.set_owner(&mut dummy, 17, 42);
+            backing.set_source_leaf(&mut dummy, 17, 5);
+            backing.set_vert_next(&mut dummy, 17, NONE_U32);
+            assert_eq!(backing.owner(&dummy, 17), 42);
+
+            backing.set_owner(&mut dummy, 17, NONE_U32);
+            assert_eq!(backing.owner(&dummy, 17), NONE_U32);
+        }
+
+        assert_eq!(g.owner.get_mut()[0], 1);
+        assert_eq!(g.owner.get_mut()[17], 0);
+        assert_eq!(g.owner.get_mut()[255], 0);
+
+        let (decoded_owner, _, _, _) = g.into_decoded_vecs();
+        assert_eq!(decoded_owner[0], 0);
+        assert_eq!(decoded_owner[17], NONE_U32);
+        assert_eq!(decoded_owner[255], NONE_U32);
+    }
+
+    #[test]
+    fn tile_arena_unit_weight_uses_radix_4_and_weighted_keeps_256() {
+        let rect = TileRect {
+            x0: 0,
+            x1: 32,
+            y0: 0,
+            y1: 32,
+        };
+        let unit = TileArena::new_shared_for_mode(rect, 64, 16, true);
+        assert_eq!(unit.edge_queue.radix(), 4);
+        assert_eq!(unit.seam_queue.radix(), 4);
+        assert_eq!(unit.shrink_queue.radix(), 256);
+
+        let weighted = TileArena::new_shared_for_mode(rect, 64, 16, false);
+        assert_eq!(weighted.edge_queue.radix(), 256);
+        assert_eq!(weighted.seam_queue.radix(), 256);
+        assert_eq!(weighted.shrink_queue.radix(), 256);
+    }
+
+    #[test]
+    fn lazy_singleton_trees_allocate_zero_slots_on_direct_pairing_and_pause_resume() {
+        let w = 64u32;
+        let h = 64u32;
+        let topo = Topology::PlanarGrid2D {
+            width: w,
+            height: h,
+            boundary_mode: BoundaryMode::Free,
+        };
+        let grid = ImplicitGrid::new(topo).expect("grid");
+        let cfg = SolverConfig {
+            parallel_threads: 2,
+            tile_grid: Some((2, 1)),
+            enable_dist1_prematch: false,
+            verify_certificate_debug: true,
+            ..SolverConfig::default()
+        };
+
+        let mut left_defs = Vec::new();
+        for row in 0..8u32 {
+            let y = row * 8 + 3;
+            left_defs.push(y * w + 4);
+            left_defs.push(y * w + 6);
+            left_defs.push(y * w + 16);
+            left_defs.push(y * w + 18);
+        }
+        left_defs.push(32 * w + 31);
+
+        let mut right_defs = Vec::new();
+        for row in 0..8u32 {
+            let y = row * 8 + 3;
+            right_defs.push(y * w + 40);
+            right_defs.push(y * w + 42);
+            right_defs.push(y * w + 52);
+            right_defs.push(y * w + 54);
+        }
+        right_defs.push(32 * w + 32);
+
+        let left_rect = TileRect {
+            x0: 0,
+            x1: 32,
+            y0: 0,
+            y1: 64,
+        };
+        let right_rect = TileRect {
+            x0: 32,
+            x1: 64,
+            y0: 0,
+            y1: 64,
+        };
+
+        let mut global = GlobalNodeArena::new(w, h);
+        let raw = global.as_raw();
+        let left = solve_leaf_tile_shared::<false, false, true>(
+            &grid,
+            &cfg,
+            None,
+            left_rect,
+            &left_defs,
+            raw,
+        )
+        .expect("left");
+        let right = solve_leaf_tile_shared::<false, false, true>(
+            &grid,
+            &cfg,
+            None,
+            right_rect,
+            &right_defs,
+            raw,
+        )
+        .expect("right");
+
+        assert_eq!(left.peak_tree_slots, 0);
+        assert_eq!(right.peak_tree_slots, 0);
+        assert_eq!(left.paused_trees.len(), 1);
+        assert!(!left.paused_trees[0].intact);
+        assert!(left.paused_trees[0].members.is_empty());
+        assert_eq!(right.paused_trees.len(), 1);
+        assert!(!right.paused_trees[0].intact);
+        assert!(right.paused_trees[0].members.is_empty());
+
+        let mut merged = merge_shared_tiles(left, right, raw, ParallelExecutor::SpinPool, 1);
+        let mut backing = SharedGlobalBacking::new(raw, merged.rect);
+        resume_merged_arena_with_backing::<false, false, true, _>(
+            &grid,
+            None,
+            &mut merged,
+            &mut backing,
+        )
+        .expect("resume");
+        assert!(merged.paused_trees.is_empty());
+        assert_eq!(merged.peak_tree_slots, 0);
+
+        let mut all_defs: Vec<NodeId> = left_defs.iter().copied().map(NodeId).collect();
+        all_defs.extend(right_defs.iter().copied().map(NodeId));
+        let (pairs, total_weight, winding) =
+            extract_matching_tiled::<false, true>(&grid, &merged);
+        let dual_obj = compute_dual_objective_2x_tiled(&merged);
+        assert_eq!(dual_obj, (total_weight as i64) * 2);
+        assert_eq!(total_weight, 32 * 2 + 1);
+        let sol = MatchingSolution {
+            total_weight,
+            dual_objective_2x: dual_obj,
+            pairs,
+            homology_winding: winding,
+            stats: merged.stats,
+        };
+        let cert = build_dual_certificate_tiled(&merged, (w * h) as usize, total_weight, dual_obj);
+        crate::certificate::verify_primal_dual_certificate(
+            &grid,
+            WeightMode::UnitWeight,
+            &all_defs,
+            None,
+            &sol,
+            &cert,
+        )
+        .expect("valid cert");
+    }
+
+    #[test]
+    fn lazy_singleton_trees_grow_augment_vs_grown_and_keep_peak_slots_small() {
+        let w = 128u32;
+        let h = 128u32;
+        let topo = Topology::TorusGrid2D {
+            width: w,
+            height: h,
+        };
+        let grid = ImplicitGrid::new(topo).expect("grid");
+        let cfg = SolverConfig {
+            parallel_threads: 4,
+            tile_grid: Some((2, 2)),
+            enable_dist1_prematch: false,
+            verify_certificate_debug: true,
+            ..SolverConfig::default()
+        };
+
+        let mut defects_u32 = Vec::new();
+        for y in (4..124).step_by(4) {
+            for x in (4..124).step_by(6) {
+                defects_u32.push(y * w + x);
+                defects_u32.push(y * w + x + 2);
+            }
+        }
+        defects_u32.push(2 * w + 10);
+        defects_u32.push(2 * w + 14);
+        defects_u32.push(2 * w + 16);
+        defects_u32.push(2 * w + 26);
+
+        let mut tile_defects = vec![Vec::new(); 4];
+        for &d in &defects_u32 {
+            let (gy, gx) = grid.divmod_width(d);
+            tile_defects[usize::from(gy >= 64) * 2 + usize::from(gx >= 64)].push(d);
+        }
+
+        let x_cuts = [0u32, 64, 128];
+        let y_cuts = [0u32, 64, 128];
+        let mut global = GlobalNodeArena::new(w, h);
+        let root = solve_subtree_shared::<true, false, true>(
+            &grid,
+            &cfg,
+            None,
+            &x_cuts,
+            &y_cuts,
+            2,
+            &tile_defects,
+            0,
+            2,
+            0,
+            2,
+            global.as_raw(),
+            ParallelExecutor::SpinPool,
+            3,
+        )
+        .expect("solve");
+
+        assert!(
+            (root.peak_tree_slots as usize) < defects_u32.len() / 4,
+            "peak_tree_slots={} defects={}",
+            root.peak_tree_slots,
+            defects_u32.len()
+        );
+        let defects: Vec<NodeId> = defects_u32.iter().copied().map(NodeId).collect();
+        let (pairs, total_weight, winding) = extract_matching_tiled::<true, true>(&grid, &root);
+        let dual_obj = compute_dual_objective_2x_tiled(&root);
+        assert_eq!(dual_obj, (total_weight as i64) * 2);
+        let sol = MatchingSolution {
+            total_weight,
+            dual_objective_2x: dual_obj,
+            pairs,
+            homology_winding: winding,
+            stats: root.stats,
+        };
+        let cert = build_dual_certificate_tiled(&root, (w * h) as usize, total_weight, dual_obj);
+        crate::certificate::verify_primal_dual_certificate(
+            &grid,
+            WeightMode::UnitWeight,
+            &defects,
+            None,
+            &sol,
+            &cert,
+        )
+        .expect("valid cert");
+    }
+
+    #[test]
+    fn lazy_singleton_boundary_paused_augment_and_release_solver_only_buffers() {
+        let w = 64u32;
+        let h = 64u32;
+        let open_topo = Topology::PlanarGrid2D {
+            width: w,
+            height: h,
+            boundary_mode: BoundaryMode::OpenBoundaryVirtualNodes,
+        };
+        let open_grid = ImplicitGrid::new(open_topo).expect("grid");
+        let cfg = SolverConfig {
+            parallel_threads: 4,
+            tile_grid: Some((2, 2)),
+            enable_dist1_prematch: false,
+            verify_certificate_debug: true,
+            ..SolverConfig::default()
+        };
+
+        let mut open_defs = vec![
+            0u32,
+            w + 63,
+            63 * w + 1,
+            62 * w + 63,
+            10 * w + 31,
+            10 * w + 28,
+            10 * w + 26,
+            10 * w + 22,
+            10 * w + 33,
+            31 * w + 15,
+            32 * w + 15,
+            40 * w + 29,
+            40 * w + 31,
+            40 * w + 34,
+        ];
+        open_defs.sort_unstable();
+        open_defs.dedup();
+        let mut tile_defects = vec![Vec::new(); 4];
+        for &d in &open_defs {
+            let (gy, gx) = open_grid.divmod_width(d);
+            tile_defects[usize::from(gy >= 32) * 2 + usize::from(gx >= 32)].push(d);
+        }
+        let x_cuts = [0u32, 32, 64];
+        let y_cuts = [0u32, 32, 64];
+        let mut global = GlobalNodeArena::new(w, h);
+        let mut root = solve_subtree_shared::<false, true, true>(
+            &open_grid,
+            &cfg,
+            None,
+            &x_cuts,
+            &y_cuts,
+            2,
+            &tile_defects,
+            0,
+            2,
+            0,
+            2,
+            global.as_raw(),
+            ParallelExecutor::SpinPool,
+            3,
+        )
+        .expect("open solve");
+        drop(global);
+
+        root.release_solver_only_buffers(false);
+        assert_eq!(root.uf_parent.capacity(), 0);
+        assert_eq!(root.uf_offset.capacity(), 0);
+        assert_eq!(root.tree_slot.capacity(), 0);
+        assert_eq!(root.owned_head.capacity(), 0);
+        assert_eq!(root.paused_trees.capacity(), 0);
+        assert_eq!(root.tree_slots.capacity(), 0);
+        assert_eq!(root.rebase_stack.capacity(), 0);
+
+        let defects: Vec<NodeId> = open_defs.iter().copied().map(NodeId).collect();
+        let (pairs, total_weight, winding) =
+            extract_matching_tiled::<false, true>(&open_grid, &root);
+        let dual_obj = compute_dual_objective_2x_tiled(&root);
+        assert_eq!(dual_obj, (total_weight as i64) * 2);
+        let sol = MatchingSolution {
+            total_weight,
+            dual_objective_2x: dual_obj,
+            pairs,
+            homology_winding: winding,
+            stats: root.stats,
+        };
+        let cert =
+            build_dual_certificate_tiled(&root, (w * h) as usize, total_weight, dual_obj);
+        crate::certificate::verify_primal_dual_certificate(
+            &open_grid,
+            WeightMode::UnitWeight,
+            &defects,
+            None,
+            &sol,
+            &cert,
+        )
+        .expect("valid open cert after solver-only drops");
+    }
+
+    #[test]
+    fn merge_shared_tiles_skips_tree_slot_when_no_paused_and_zero_inits_when_paused() {
+        let w = 64u32;
+        let h = 32u32;
+        let topo = Topology::PlanarGrid2D {
+            width: w,
+            height: h,
+            boundary_mode: BoundaryMode::Free,
+        };
+        let grid = ImplicitGrid::new(topo).expect("grid");
+        let cfg = SolverConfig {
+            parallel_threads: 2,
+            tile_grid: Some((2, 1)),
+            enable_dist1_prematch: true,
+            verify_certificate_debug: true,
+            ..SolverConfig::default()
+        };
+        let left_rect = TileRect {
+            x0: 0,
+            x1: 32,
+            y0: 0,
+            y1: 32,
+        };
+        let right_rect = TileRect {
+            x0: 32,
+            x1: 64,
+            y0: 0,
+            y1: 32,
+        };
+
+        {
+            let mut global = GlobalNodeArena::new(w, h);
+            let raw = global.as_raw();
+            let left = solve_leaf_tile_shared::<false, false, true>(
+                &grid,
+                &cfg,
+                None,
+                left_rect,
+                &[4 * w + 4, 4 * w + 5, 16 * w + 10, 16 * w + 11],
+                raw,
+            )
+            .expect("left");
+            let right = solve_leaf_tile_shared::<false, false, true>(
+                &grid,
+                &cfg,
+                None,
+                right_rect,
+                &[8 * w + 40, 8 * w + 41, 20 * w + 50, 20 * w + 51],
+                raw,
+            )
+            .expect("right");
+            assert!(left.paused_trees.is_empty());
+            assert!(right.paused_trees.is_empty());
+            let merged = merge_shared_tiles(left, right, raw, ParallelExecutor::SpinPool, 1);
+            assert!(merged.paused_trees.is_empty());
+            assert!(merged.tree_slot.is_empty());
+            assert_eq!(merged.tree_slot.capacity(), 0);
+            assert!(global.frozen_excess.get_mut().iter().all(|&x| x == 0));
+        }
+
+        {
+            let mut global = GlobalNodeArena::new(w, h);
+            let raw = global.as_raw();
+            let left = solve_leaf_tile_shared::<false, false, true>(
+                &grid,
+                &cfg,
+                None,
+                left_rect,
+                &[12 * w + 31],
+                raw,
+            )
+            .expect("left paused");
+            let right = solve_leaf_tile_shared::<false, false, true>(
+                &grid,
+                &cfg,
+                None,
+                right_rect,
+                &[12 * w + 32],
+                raw,
+            )
+            .expect("right paused");
+            let merged = merge_shared_tiles(left, right, raw, ParallelExecutor::SpinPool, 1);
+            assert_eq!(merged.paused_trees.len(), 2);
+            assert_eq!(merged.tree_slot.len(), merged.state.len());
+            assert!(merged.tree_slot.iter().all(|&x| x == NO_TREE_SLOT));
         }
     }
 }
