@@ -483,21 +483,21 @@ fn outer_seam_skip_and_kept_paused_interaction_across_multilevel_merges() {
 #[test]
 fn sparse_owned_head_parallel_remap_spinpool_and_rayon_parity() {
     let mut rng = ChaCha8Rng::seed_from_u64(0x0003_E304_0004);
-    let w = 256u32;
-    let h = 256u32;
+    let w = 512u32;
+    let h = 512u32;
     let n = (w * h) as usize;
 
     let mut defects = Vec::new();
     let mut seen = vec![false; n];
     for (u, used) in seen.iter_mut().enumerate().take(n) {
-        if rng.random::<f64>() < 0.015 {
+        if rng.random::<f64>() < 0.075 {
             *used = true;
             defects.push(NodeId(u as u32));
         }
     }
-    for (cx, cy) in [(64u32, 64u32), (192, 64), (64, 192), (192, 192)] {
-        for dy in 0..14u32 {
-            for dx in 0..14u32 {
+    for (cx, cy) in [(96u32, 96u32), (384, 96), (96, 384), (384, 384)] {
+        for dy in 0..16u32 {
+            for dx in 0..16u32 {
                 if ((dx + dy) & 1) == 0 && rng.random::<f64>() < 0.85 {
                     let u = ((cy + dy) * w + (cx + dx)) as usize;
                     if !seen[u] {
@@ -511,6 +511,7 @@ fn sparse_owned_head_parallel_remap_spinpool_and_rayon_parity() {
     if (defects.len() & 1) != 0 {
         defects.pop();
     }
+    assert!(defects.len() >= 19_000);
 
     for topo in [
         Topology::TorusGrid2D {
@@ -524,7 +525,16 @@ fn sparse_owned_head_parallel_remap_spinpool_and_rayon_parity() {
         },
     ] {
         let ew = gen_weights(&mut rng, topo, 11);
-        for (tg, threads) in [((2, 2), 4), ((3, 2), 6), ((4, 2), 8)] {
+        for (tg, threads) in [((2, 1), 4), ((2, 2), 4), ((3, 2), 6)] {
+            assert_parallel_matches_serial_and_cert(
+                topo,
+                WeightMode::UnitWeight,
+                &defects,
+                None,
+                tg,
+                threads,
+                true,
+            );
             assert_parallel_matches_serial_and_cert(
                 topo,
                 WeightMode::UnitWeight,
@@ -534,17 +544,210 @@ fn sparse_owned_head_parallel_remap_spinpool_and_rayon_parity() {
                 threads,
                 false,
             );
-            assert_parallel_matches_serial_and_cert(
-                topo,
-                WeightMode::SmallIntegerWeight {
-                    max_edge_weight: 11,
-                },
+        }
+        assert_parallel_matches_serial_and_cert(
+            topo,
+            WeightMode::SmallIntegerWeight {
+                max_edge_weight: 11,
+            },
+            &defects,
+            Some(&ew),
+            (2, 1),
+            4,
+            false,
+        );
+    }
+}
+
+#[test]
+fn large_parallel_merge_above_32k_per_half_spinpool_and_rayon_parity() {
+    let mut rng = ChaCha8Rng::seed_from_u64(0x0003_E306_0006);
+    let w = 384u32;
+    let h = 384u32;
+    let n = (w * h) as usize;
+    let topo = Topology::TorusGrid2D {
+        width: w,
+        height: h,
+    };
+    let grid = ImplicitGrid::new(topo).expect("grid");
+    let defects = gen_defects(&mut rng, n, 0.52, true);
+    assert!(defects.len() >= 74_000);
+
+    let serial_cfg = SolverConfig {
+        parallel_threads: 1,
+        enable_dist1_prematch: true,
+        verify_certificate_debug: true,
+        ..SolverConfig::default()
+    };
+    let mut arena = SolverArena::new(grid.num_nodes() as usize, serial_cfg.bucket_queue_radix);
+    let (serial_sol, serial_cert) = solve_serial(
+        &grid,
+        WeightMode::UnitWeight,
+        &serial_cfg,
+        &mut arena,
+        &defects,
+        None,
+        true,
+    )
+    .expect("serial");
+    verify_primal_dual_certificate(
+        &grid,
+        WeightMode::UnitWeight,
+        &defects,
+        None,
+        &serial_sol,
+        serial_cert.as_ref().expect("cert"),
+    )
+    .expect("valid serial cert");
+
+    for &(tg, threads, enable_dist1) in &[
+        ((2, 1), 4, true),
+        ((2, 1), 4, false),
+        ((2, 2), 4, false),
+    ] {
+        for executor in [ParallelExecutor::SpinPool, ParallelExecutor::Rayon] {
+            let par_cfg = SolverConfig {
+                parallel_threads: threads,
+                tile_grid: Some(tg),
+                enable_dist1_prematch: enable_dist1,
+                verify_certificate_debug: true,
+                ..SolverConfig::default()
+            };
+            let (par_sol, par_cert) = solve_parallel_with_executor(
+                &grid,
+                WeightMode::UnitWeight,
+                &par_cfg,
                 &defects,
-                Some(&ew),
-                tg,
-                threads,
-                false,
-            );
+                None,
+                true,
+                executor,
+                None,
+            )
+            .expect("parallel");
+            verify_primal_dual_certificate(
+                &grid,
+                WeightMode::UnitWeight,
+                &defects,
+                None,
+                &par_sol,
+                par_cert.as_ref().expect("cert"),
+            )
+            .expect("valid par cert");
+            assert_eq!(par_sol.total_weight, serial_sol.total_weight);
+            assert_eq!(par_sol.dual_objective_2x, (par_sol.total_weight as i64) * 2);
+        }
+    }
+}
+
+#[test]
+fn warm_start_tiled_above_64x64_with_250_plus_released_defects_parity() {
+    let mut rng = ChaCha8Rng::seed_from_u64(0x0003_E307_0007);
+    let w = 96u32;
+    let h = 96u32;
+    let n = (w * h) as usize;
+
+    for (topo, req_even) in [
+        (
+            Topology::TorusGrid2D {
+                width: w,
+                height: h,
+            },
+            true,
+        ),
+        (
+            Topology::PlanarGrid2D {
+                width: w,
+                height: h,
+                boundary_mode: BoundaryMode::OpenBoundaryVirtualNodes,
+            },
+            false,
+        ),
+    ] {
+        let mut defects1 = gen_defects(&mut rng, n, 0.28, req_even);
+        if !defects1.contains(&NodeId(0)) {
+            defects1.insert(0, NodeId(0));
+            if req_even && (defects1.len() & 1) != 0 {
+                defects1.pop();
+            }
+        }
+        let ew1 = gen_weights(&mut rng, topo, 10);
+
+        let mut defects2 = defects1.clone();
+        defects2.retain(|&d| d.0 != 0 && rng.random::<f64>() > 0.14);
+        let mut used = vec![false; n];
+        for &d in &defects2 {
+            used[d.index()] = true;
+        }
+        let mut added = 0usize;
+        while added < 360 {
+            let pick = rng.random_range(1..n);
+            if !used[pick] {
+                used[pick] = true;
+                defects2.push(NodeId(pick as u32));
+                added += 1;
+            }
+        }
+        if req_even && (defects2.len() & 1) != 0 {
+            defects2.pop();
+        }
+        let mut ew2 = ew1.clone();
+        for w_val in ew2.horizontal.iter_mut().step_by(97) {
+            *w_val = rng.random_range(1..=10);
+        }
+        for w_val in ew2.vertical.iter_mut().step_by(101) {
+            *w_val = rng.random_range(1..=10);
+        }
+
+        let grid = ImplicitGrid::new(topo).expect("grid");
+        let serial_cfg = SolverConfig {
+            parallel_threads: 1,
+            enable_dist1_prematch: false,
+            verify_certificate_debug: true,
+            ..SolverConfig::default()
+        };
+
+        for (mode, ew_a, ew_b) in [
+            (WeightMode::UnitWeight, None, None),
+            (
+                WeightMode::SmallIntegerWeight {
+                    max_edge_weight: 10,
+                },
+                Some(&ew1),
+                Some(&ew2),
+            ),
+        ] {
+            let mut ref_arena =
+                SolverArena::new(grid.num_nodes() as usize, serial_cfg.bucket_queue_radix);
+            let (ref_sol, _) =
+                solve_serial(&grid, mode, &serial_cfg, &mut ref_arena, &defects2, ew_b, false)
+                    .expect("serial ref");
+
+            for &(tg, threads) in &[((3, 2), 6), ((4, 3), 12)] {
+                let cfg = SolverConfig {
+                    parallel_threads: threads,
+                    tile_grid: Some(tg),
+                    enable_dist1_prematch: false,
+                    verify_certificate_debug: true,
+                    ..SolverConfig::default()
+                };
+                let mut solver = WarpBlossomSolver::new(topo, mode, cfg).expect("solver");
+                let (_, warm1) = solver
+                    .solve_with_warm_state(&defects1, ew_a)
+                    .expect("base solve");
+                let (sol2, warm2, cert2) = solver
+                    .re_solve_incremental_with_certificate(&warm1, &defects2, ew_b)
+                    .expect("tiled warm solve");
+                assert!(
+                    warm2.released_defects() >= 250,
+                    "expected >= 250 released defects, got {}",
+                    warm2.released_defects()
+                );
+                assert!(warm2.retained_defects() > 0);
+                verify_primal_dual_certificate(&grid, mode, &defects2, ew_b, &sol2, &cert2)
+                    .expect("valid tiled warm cert");
+                assert_eq!(sol2.total_weight, ref_sol.total_weight);
+                assert_eq!(sol2.dual_objective_2x, (sol2.total_weight as i64) * 2);
+            }
         }
     }
 }
