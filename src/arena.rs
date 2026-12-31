@@ -128,7 +128,12 @@ impl SolverArena {
     #[inline]
     fn reserve_exact_to<T>(v: &mut Vec<T>, target: usize) {
         if v.capacity() < target {
-            v.reserve_exact(target - v.len());
+            let extra = target - v.len();
+            if target >= 16_384 || v.capacity() == 0 {
+                v.reserve_exact(extra);
+            } else {
+                v.reserve(extra);
+            }
         }
     }
 

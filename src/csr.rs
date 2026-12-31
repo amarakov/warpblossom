@@ -7,7 +7,7 @@ use crate::types::{BlossomDualEntry, BlossomId, NodeId, WarpError};
 use rayon::prelude::*;
 use std::cell::UnsafeCell;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::Instant;
 
@@ -139,23 +139,23 @@ impl RegionHot {
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 struct RegionCold {
-    sub_radius_sum: i64,
     match_obs: u64,
-    parent_obs: u64,
-    blossom_span: (u32, u32),
     leaf_node: u32,
     parent_blossom: u32,
-    uf_top: u32,
-    uf_offset: i32,
     owned_head: u32,
-    match_my_leaf: u32,
-    match_peer_leaf: u32,
     tree_parent: u32,
-    parent_my_leaf: u32,
-    parent_peer_leaf: u32,
     tree_next: u32,
     in_tree_list: u32,
     shrink_gen: u32,
+    match_my_leaf: u32,
+    match_peer_leaf: u32,
+    parent_my_leaf: u32,
+    parent_obs: u64,
+    blossom_span: (u32, u32),
+    parent_peer_leaf: u32,
+    uf_top: u32,
+    uf_offset: i32,
+    sub_radius_sum: i32,
     lca_stamp: u32,
     peel_stamp: u32,
 }
@@ -164,23 +164,23 @@ impl RegionCold {
     #[inline(always)]
     const fn new(leaf_node: u32, owned_head: u32) -> Self {
         Self {
-            sub_radius_sum: 0,
             match_obs: 0,
-            parent_obs: 0,
-            blossom_span: (0, 0),
             leaf_node,
             parent_blossom: NONE_U32,
-            uf_top: NONE_U32,
-            uf_offset: 0,
             owned_head,
-            match_my_leaf: NONE_U32,
-            match_peer_leaf: NONE_U32,
             tree_parent: NONE_U32,
-            parent_my_leaf: NONE_U32,
-            parent_peer_leaf: NONE_U32,
             tree_next: NONE_U32,
             in_tree_list: NONE_U32,
             shrink_gen: 0,
+            match_my_leaf: NONE_U32,
+            match_peer_leaf: NONE_U32,
+            parent_my_leaf: NONE_U32,
+            parent_obs: 0,
+            blossom_span: (0, 0),
+            parent_peer_leaf: NONE_U32,
+            uf_top: NONE_U32,
+            uf_offset: 0,
+            sub_radius_sum: 0,
             lca_stamp: 0,
             peel_stamp: 0,
         }
@@ -191,7 +191,7 @@ const _: () = assert!(std::mem::size_of::<AdjEntry>() == 8);
 const _: () = assert!(std::mem::size_of::<NodeHot>() == 8);
 const _: () = assert!(std::mem::size_of::<NodeCold>() == 32);
 const _: () = assert!(std::mem::size_of::<RegionHot>() == 16);
-const _: () = assert!(std::mem::size_of::<RegionCold>() == 96);
+const _: () = assert!(std::mem::size_of::<RegionCold>() == 88);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct CsrEdgeInput {
@@ -791,8 +791,9 @@ impl CsrGraph {
             return Ok(Vec::new());
         }
         let config = CsrSolverConfig::default();
+        let global_threads = rayon::current_num_threads().max(1);
         let requested = if num_threads == 0 {
-            rayon::current_num_threads().max(1)
+            global_threads
         } else {
             num_threads
         };
@@ -809,6 +810,7 @@ impl CsrGraph {
                     &mut scratch,
                     shot,
                 )?;
+                maybe_trim_defect_scratch(&mut scratch);
                 out.push(pair);
             }
             return Ok(out);
@@ -816,16 +818,16 @@ impl CsrGraph {
 
         let mut out = vec![(0u64, 0u64); num_shots];
         let out_slots = OutputSlots::from_mut_slice(&mut out);
-        let cursor = AtomicUsize::new(0);
-        let failed = AtomicBool::new(false);
+        let cursor = CacheAlignedUsize(AtomicUsize::new(0));
+        let first_err_idx = CacheAlignedUsize(AtomicUsize::new(usize::MAX));
         let first_err: Mutex<Option<(usize, WarpError)>> = Mutex::new(None);
-        let batch_size = compute_micro_batch_size(num_shots, eff_threads);
 
-        let run_parallel = || {
-            (0..eff_threads).into_par_iter().for_each(|_| {
-                if failed.load(Ordering::Relaxed)
-                    || cursor.load(Ordering::Relaxed) >= num_shots
-                {
+        let run_parallel = |n_workers: usize| {
+            let batch_size = compute_micro_batch_size(num_shots, n_workers);
+            (0..n_workers).into_par_iter().for_each(|_| {
+                let err_lim = first_err_idx.0.load(Ordering::Acquire);
+                let cur = cursor.0.load(Ordering::Relaxed);
+                if cur >= num_shots || cur >= err_lim {
                     return;
                 }
                 let mut arena = CsrArena::new(self.num_nodes as usize);
@@ -840,24 +842,25 @@ impl CsrGraph {
                     num_shots,
                     batch_size,
                     &cursor,
-                    &failed,
+                    &first_err_idx,
                     &first_err,
                     &out_slots,
                 );
             });
         };
 
-        if eff_threads != rayon::current_num_threads() {
+        if eff_threads > global_threads {
             if let Ok(pool) = rayon::ThreadPoolBuilder::new()
                 .num_threads(eff_threads)
                 .build()
             {
-                pool.install(run_parallel);
+                pool.install(|| run_parallel(eff_threads));
             } else {
-                run_parallel();
+                let fallback = global_threads.min(num_shots).max(1);
+                run_parallel(fallback);
             }
         } else {
-            run_parallel();
+            run_parallel(eff_threads);
         }
 
         if let Some((_, err)) = first_err.into_inner().expect("error mutex poisoned") {
@@ -866,6 +869,9 @@ impl CsrGraph {
         Ok(out)
     }
 }
+
+#[repr(align(128))]
+struct CacheAlignedUsize(AtomicUsize);
 
 #[inline]
 fn validate_bitpacked_batch(packed_shots: &[u8], shot_stride: usize) -> Result<usize, WarpError> {
@@ -883,8 +889,46 @@ fn validate_bitpacked_batch(packed_shots: &[u8], shot_stride: usize) -> Result<u
 
 #[inline]
 fn compute_micro_batch_size(num_shots: usize, eff_threads: usize) -> usize {
-    let denom = eff_threads.saturating_mul(4).max(1);
-    (num_shots / denom).clamp(1, 32)
+    let t = eff_threads.max(1);
+    if num_shots >= t.saturating_mul(8) {
+        let raw = num_shots / t.saturating_mul(4).max(1);
+        let aligned = (raw & !7usize).max(8);
+        aligned.min(32)
+    } else if num_shots >= t.saturating_mul(4) {
+        4
+    } else {
+        (num_shots / t).clamp(1, 3)
+    }
+}
+
+#[inline]
+fn maybe_trim_defect_scratch(scratch: &mut Vec<NodeId>) {
+    let cap = scratch.capacity();
+    let len = scratch.len();
+    if cap > 16_384 && len.saturating_mul(4) < cap {
+        scratch.shrink_to(len.max(2048).saturating_mul(2));
+    }
+}
+
+#[inline]
+fn shrink_vec_hysteresis<T>(v: &mut Vec<T>, recent_len: usize) {
+    let thresh = recent_len.max(4096).saturating_mul(4);
+    if v.capacity() > thresh {
+        let target = recent_len.max(2048).saturating_mul(2);
+        v.shrink_to(target);
+    }
+}
+
+#[inline]
+fn reserve_region_vec<T>(v: &mut Vec<T>, target: usize) {
+    if v.capacity() < target {
+        let extra = target - v.len();
+        if target >= 16_384 || v.capacity() == 0 {
+            v.reserve_exact(extra);
+        } else {
+            v.reserve(extra);
+        }
+    }
 }
 
 struct OutputSlots<'a> {
@@ -920,40 +964,47 @@ fn decode_bitpacked_worker(
     shot_stride: usize,
     num_shots: usize,
     batch_size: usize,
-    cursor: &AtomicUsize,
-    failed: &AtomicBool,
+    cursor: &CacheAlignedUsize,
+    first_err_idx: &CacheAlignedUsize,
     first_err: &Mutex<Option<(usize, WarpError)>>,
     out_slots: &OutputSlots<'_>,
 ) {
-    while !failed.load(Ordering::Relaxed) {
-        if cursor.load(Ordering::Relaxed) >= num_shots {
+    loop {
+        let err_lim = first_err_idx.0.load(Ordering::Acquire);
+        let cur = cursor.0.load(Ordering::Relaxed);
+        if cur >= num_shots || cur >= err_lim {
             break;
         }
-        let start = cursor.fetch_add(batch_size, Ordering::Relaxed);
-        if start >= num_shots {
+        let start = cursor.0.fetch_add(batch_size, Ordering::Relaxed);
+        if start >= num_shots || start >= first_err_idx.0.load(Ordering::Relaxed) {
             break;
         }
-        let end = (start + batch_size).min(num_shots);
+        let end = start.saturating_add(batch_size).min(num_shots);
         for shot_idx in start..end {
-            if failed.load(Ordering::Relaxed) {
+            if shot_idx >= first_err_idx.0.load(Ordering::Relaxed) {
                 return;
             }
             let shot = &packed_shots[shot_idx * shot_stride..(shot_idx + 1) * shot_stride];
             match solve_weight_and_obs_bitpacked_with_arena(graph, config, arena, scratch, shot) {
-                Ok(pair) => unsafe {
-                    out_slots.write_disjoint(shot_idx, pair);
-                },
-                Err(err) => {
-                    let mut guard = first_err.lock().expect("error mutex poisoned");
-                    let replace = match *guard {
-                        None => true,
-                        Some((prev_idx, _)) => shot_idx < prev_idx,
-                    };
-                    if replace {
-                        *guard = Some((shot_idx, err));
+                Ok(pair) => {
+                    maybe_trim_defect_scratch(scratch);
+                    unsafe {
+                        out_slots.write_disjoint(shot_idx, pair);
                     }
-                    drop(guard);
-                    failed.store(true, Ordering::Release);
+                }
+                Err(err) => {
+                    maybe_trim_defect_scratch(scratch);
+                    {
+                        let mut guard = first_err.lock().expect("error mutex poisoned");
+                        let replace = match *guard {
+                            None => true,
+                            Some((prev_idx, _)) => shot_idx < prev_idx,
+                        };
+                        if replace {
+                            *guard = Some((shot_idx, err));
+                        }
+                    }
+                    first_err_idx.0.fetch_min(shot_idx, Ordering::Release);
                     return;
                 }
             }
@@ -961,9 +1012,10 @@ fn decode_bitpacked_worker(
     }
 }
 
+#[repr(align(128))]
 #[derive(Debug)]
 struct BatchWorkerState {
-    arena: Option<CsrArena>,
+    arena: Option<Box<CsrArena>>,
     scratch: Vec<NodeId>,
 }
 
@@ -986,18 +1038,22 @@ impl CsrBatchDecoder {
         config: CsrSolverConfig,
         threads: usize,
     ) -> Result<Self, WarpError> {
-        let num_threads = if threads == 0 {
-            rayon::current_num_threads().max(1)
+        let global_threads = rayon::current_num_threads().max(1);
+        let requested = if threads == 0 {
+            global_threads
         } else {
             threads
         };
-        let pool = if num_threads > 1 && num_threads != rayon::current_num_threads() {
-            rayon::ThreadPoolBuilder::new()
-                .num_threads(num_threads)
+        let (num_threads, pool) = if requested > 1 && requested != global_threads {
+            match rayon::ThreadPoolBuilder::new()
+                .num_threads(requested)
                 .build()
-                .ok()
+            {
+                Ok(p) => (requested, Some(p)),
+                Err(_) => (requested.min(global_threads).max(1), None),
+            }
         } else {
-            None
+            (requested, None)
         };
         let mut workers = Vec::with_capacity(num_threads);
         for _ in 0..num_threads {
@@ -1037,6 +1093,22 @@ impl CsrBatchDecoder {
         self.pool.is_some()
     }
 
+    #[doc(hidden)]
+    #[inline]
+    pub fn max_worker_capacities(&self) -> (usize, usize, usize) {
+        let mut max_hot = 0usize;
+        let mut max_cold = 0usize;
+        let mut max_scratch = 0usize;
+        for w in &self.workers {
+            max_scratch = max_scratch.max(w.scratch.capacity());
+            if let Some(a) = &w.arena {
+                max_hot = max_hot.max(a.regions_hot.capacity());
+                max_cold = max_cold.max(a.regions_cold.capacity());
+            }
+        }
+        (max_hot, max_cold, max_scratch)
+    }
+
     pub fn decode_batch_bitpacked(
         &mut self,
         packed_syndromes: &[u8],
@@ -1050,7 +1122,9 @@ impl CsrBatchDecoder {
         let n_nodes = self.graph.num_nodes as usize;
         if active_workers <= 1 {
             let worker = &mut self.workers[0];
-            let arena = worker.arena.get_or_insert_with(|| CsrArena::new(n_nodes));
+            let arena = worker
+                .arena
+                .get_or_insert_with(|| Box::new(CsrArena::new(n_nodes)));
             let mut out = Vec::with_capacity(num_shots);
             for shot in packed_syndromes.chunks_exact(byte_stride) {
                 let pair = solve_weight_and_obs_bitpacked_with_arena(
@@ -1060,6 +1134,7 @@ impl CsrBatchDecoder {
                     &mut worker.scratch,
                     shot,
                 )?;
+                maybe_trim_defect_scratch(&mut worker.scratch);
                 out.push(pair);
             }
             return Ok(out);
@@ -1067,8 +1142,8 @@ impl CsrBatchDecoder {
 
         let mut out = vec![(0u64, 0u64); num_shots];
         let out_slots = OutputSlots::from_mut_slice(&mut out);
-        let cursor = AtomicUsize::new(0);
-        let failed = AtomicBool::new(false);
+        let cursor = CacheAlignedUsize(AtomicUsize::new(0));
+        let first_err_idx = CacheAlignedUsize(AtomicUsize::new(usize::MAX));
         let first_err: Mutex<Option<(usize, WarpError)>> = Mutex::new(None);
         let batch_size = compute_micro_batch_size(num_shots, active_workers);
 
@@ -1079,12 +1154,14 @@ impl CsrBatchDecoder {
 
         let mut run_parallel = || {
             workers.par_iter_mut().for_each(|worker| {
-                if failed.load(Ordering::Relaxed)
-                    || cursor.load(Ordering::Relaxed) >= num_shots
-                {
+                let err_lim = first_err_idx.0.load(Ordering::Acquire);
+                let cur = cursor.0.load(Ordering::Relaxed);
+                if cur >= num_shots || cur >= err_lim {
                     return;
                 }
-                let arena = worker.arena.get_or_insert_with(|| CsrArena::new(n_nodes));
+                let arena = worker
+                    .arena
+                    .get_or_insert_with(|| Box::new(CsrArena::new(n_nodes)));
                 decode_bitpacked_worker(
                     graph,
                     config,
@@ -1095,7 +1172,7 @@ impl CsrBatchDecoder {
                     num_shots,
                     batch_size,
                     &cursor,
-                    &failed,
+                    &first_err_idx,
                     &first_err,
                     &out_slots,
                 );
@@ -1302,14 +1379,8 @@ impl CsrArena {
 
     #[inline]
     fn reserve_regions(&mut self, cap: usize) {
-        if self.regions_hot.capacity() < cap {
-            self.regions_hot
-                .reserve_exact(cap - self.regions_hot.len());
-        }
-        if self.regions_cold.capacity() < cap {
-            self.regions_cold
-                .reserve_exact(cap - self.regions_cold.len());
-        }
+        reserve_region_vec(&mut self.regions_hot, cap);
+        reserve_region_vec(&mut self.regions_cold, cap);
     }
 
     #[inline(always)]
@@ -1319,8 +1390,13 @@ impl CsrArena {
     }
 
     fn clear_previous_solve(&mut self) {
+        let prev_defects = self.num_defects as usize;
+        let prev_regions = self.regions_hot.len();
+        let prev_pool = self.blossom_children_pool.len();
+        let prev_trees = self.tree_root_region.len();
         for r in 0..self.regions_cold.len() {
-            let mut v = self.regions_cold[r].owned_head;
+            let rc = self.regions_cold[r];
+            let mut v = rc.owned_head;
             while v != NONE_U32 {
                 let vi = v as usize;
                 let next = self.nodes_cold[vi].vert_next;
@@ -1328,10 +1404,9 @@ impl CsrArena {
                 self.nodes_cold[vi].clear_ownership();
                 v = next;
             }
-        }
-        for r in 0..(self.num_defects as usize) {
-            let d = self.regions_cold[r].leaf_node as usize;
-            self.nodes_cold[d].defect_region = NONE_U32;
+            if r < prev_defects {
+                self.nodes_cold[rc.leaf_node as usize].defect_region = NONE_U32;
+            }
         }
         self.num_defects = 0;
         self.dead_blossoms = 0;
@@ -1365,6 +1440,17 @@ impl CsrArena {
         self.retained_mates.clear();
         self.released_leaves.clear();
         self.event_queue.clear();
+
+        shrink_vec_hysteresis(&mut self.regions_hot, prev_regions);
+        shrink_vec_hysteresis(&mut self.regions_cold, prev_regions);
+        shrink_vec_hysteresis(&mut self.leaf_blossom_touched, prev_defects);
+        shrink_vec_hysteresis(&mut self.blossom_children_pool, prev_pool);
+        shrink_vec_hysteresis(&mut self.blossom_edges_pool, prev_pool);
+        shrink_vec_hysteresis(&mut self.blossom_edges_obs_pool, prev_pool);
+        shrink_vec_hysteresis(&mut self.tree_root_region, prev_trees);
+        shrink_vec_hysteresis(&mut self.tree_head, prev_trees);
+        shrink_vec_hysteresis(&mut self.requeue_regions, prev_regions);
+        shrink_vec_hysteresis(&mut self.dfs_stack, prev_regions);
     }
 
     #[inline]
@@ -1761,17 +1847,11 @@ impl CsrArena {
         self.blossom_edges_pool.truncate(pool_write);
         self.blossom_edges_obs_pool.truncate(pool_write);
 
-        let pool_shrink_thresh = pool_write.max(4096).saturating_mul(4);
-        let pool_target_cap = pool_write.max(2048).saturating_mul(2);
-        if self.blossom_children_pool.capacity() > pool_shrink_thresh {
-            self.blossom_children_pool.shrink_to(pool_target_cap);
-        }
-        if self.blossom_edges_pool.capacity() > pool_shrink_thresh {
-            self.blossom_edges_pool.shrink_to(pool_target_cap);
-        }
-        if self.blossom_edges_obs_pool.capacity() > pool_shrink_thresh {
-            self.blossom_edges_obs_pool.shrink_to(pool_target_cap);
-        }
+        shrink_vec_hysteresis(&mut self.regions_hot, new_n);
+        shrink_vec_hysteresis(&mut self.regions_cold, new_n);
+        shrink_vec_hysteresis(&mut self.blossom_children_pool, pool_write);
+        shrink_vec_hysteresis(&mut self.blossom_edges_pool, pool_write);
+        shrink_vec_hysteresis(&mut self.blossom_edges_obs_pool, pool_write);
 
         self.dead_blossoms = 0;
         self.dead_pool_entries = 0;
@@ -2910,11 +2990,7 @@ fn run_fresh_solve_with_arena<const RECORD_TIMING: bool>(
 
     let region_cap = n_def.saturating_add(n_def / 8);
     arena.reserve_regions(region_cap);
-    if arena.leaf_blossom_touched.capacity() < n_def {
-        arena
-            .leaf_blossom_touched
-            .reserve_exact(n_def - arena.leaf_blossom_touched.len());
-    }
+    reserve_region_vec(&mut arena.leaf_blossom_touched, n_def);
 
     for (idx, &d) in defects.iter().enumerate() {
         if d.0 >= n_nodes {
@@ -2955,16 +3031,8 @@ fn run_fresh_solve_with_arena<const RECORD_TIMING: bool>(
             unmatched_count += 1;
         }
     }
-    if arena.tree_root_region.capacity() < unmatched_count {
-        arena
-            .tree_root_region
-            .reserve_exact(unmatched_count - arena.tree_root_region.len());
-    }
-    if arena.tree_head.capacity() < unmatched_count {
-        arena
-            .tree_head
-            .reserve_exact(unmatched_count - arena.tree_head.len());
-    }
+    reserve_region_vec(&mut arena.tree_root_region, unmatched_count);
+    reserve_region_vec(&mut arena.tree_head, unmatched_count);
 
     let mut unmatched_trees = 0u32;
     for r in 0..(n_def as u32) {
@@ -4210,7 +4278,7 @@ fn shrink_blossom(
         let c = arena.new_children[i];
         let ci = c as usize;
         let r_c = arena.current_radius(c, time);
-        let sub_c = arena.regions_cold[ci].sub_radius_sum + r_c;
+        let sub_c = i64::from(arena.regions_cold[ci].sub_radius_sum) + r_c;
         if sub_c < 0 || sub_c > i64::from(i32::MAX) {
             return Err(WarpError::WeightOverflow);
         }
@@ -4238,7 +4306,7 @@ fn shrink_blossom(
     let lca_rc = arena.regions_cold[li];
     {
         let b_rc = &mut arena.regions_cold[bi];
-        b_rc.sub_radius_sum = max_sub;
+        b_rc.sub_radius_sum = max_sub as i32;
         b_rc.blossom_span = (pool_start, cycle_len as u32);
         b_rc.tree_parent = lca_parent;
         b_rc.parent_my_leaf = lca_rc.parent_my_leaf;
@@ -5503,15 +5571,15 @@ pub fn verify_csr_primal_dual_certificate(
         return Err(WarpError::OddDefectCount);
     }
 
-    let mut defect_idx = vec![NONE_U32; n_nodes];
+    let mut defect_idx = vec![0u32; n_nodes];
     for (i, &d) in defects.iter().enumerate() {
         if (d.0 as usize) >= n_nodes {
             return Err(WarpError::OutOfBoundsNode);
         }
-        if defect_idx[d.0 as usize] != NONE_U32 {
+        if defect_idx[d.0 as usize] != 0 {
             return Err(WarpError::DuplicateDefect);
         }
-        defect_idx[d.0 as usize] = i as u32;
+        defect_idx[d.0 as usize] = (i as u32) + 1;
     }
 
     for (v, &d_idx) in defect_idx.iter().enumerate() {
@@ -5519,7 +5587,7 @@ pub fn verify_csr_primal_dual_certificate(
         if y < 0 {
             return Err(WarpError::CertificateInvalid);
         }
-        if d_idx == NONE_U32 && y != 0 {
+        if d_idx == 0 && y != 0 {
             return Err(WarpError::CertificateInvalid);
         }
     }
@@ -5530,18 +5598,18 @@ pub fn verify_csr_primal_dual_certificate(
 
     for pair in &solution.pairs {
         let ui = pair.u.0 as usize;
-        if ui >= n_nodes || defect_idx[ui] == NONE_U32 {
+        if ui >= n_nodes || defect_idx[ui] == 0 {
             return Err(WarpError::CertificateInvalid);
         }
-        let du = defect_idx[ui] as usize;
+        let du = (defect_idx[ui] - 1) as usize;
         matched_count[du] = matched_count[du].saturating_add(1);
         match pair.v {
             Some(v) => {
                 let vi = v.0 as usize;
-                if vi >= n_nodes || defect_idx[vi] == NONE_U32 || vi == ui {
+                if vi >= n_nodes || defect_idx[vi] == 0 || vi == ui {
                     return Err(WarpError::CertificateInvalid);
                 }
-                let dv = defect_idx[vi] as usize;
+                let dv = (defect_idx[vi] - 1) as usize;
                 matched_count[dv] = matched_count[dv].saturating_add(1);
             }
             None => {
@@ -5564,154 +5632,181 @@ pub fn verify_csr_primal_dual_certificate(
     }
 
     let n_blossoms = certificate.blossom_duals.len();
-    let mut id_to_bidx: HashMap<u32, usize> = HashMap::with_capacity(n_blossoms);
-    for (i, b) in certificate.blossom_duals.iter().enumerate() {
-        if b.blossom_id.is_none() || id_to_bidx.insert(b.blossom_id.0, i).is_some() {
-            return Err(WarpError::CertificateInvalid);
-        }
-        if b.member_nodes.len() < 3 || (b.member_nodes.len() & 1) == 0 {
-            return Err(WarpError::CertificateInvalid);
-        }
-        if i32::try_from(b.z_2x).is_err() {
-            return Err(WarpError::CertificateInvalid);
-        }
+    if n_def.saturating_add(n_blossoms) >= (u32::MAX as usize) {
+        return Err(WarpError::CertificateInvalid);
     }
 
-    let mut b_parent = vec![NONE_U32; n_blossoms];
-    for (i, b) in certificate.blossom_duals.iter().enumerate() {
-        if !b.parent.is_none() {
-            let Some(&pidx) = id_to_bidx.get(&b.parent.0) else {
-                return Err(WarpError::CertificateInvalid);
-            };
-            if pidx == i {
+    let (b_parent, b_depth, deepest_blossom) = if n_blossoms == 0 {
+        (Vec::new(), Vec::new(), Vec::new())
+    } else {
+        let mut id_to_bidx: HashMap<u32, usize> = HashMap::with_capacity(n_blossoms);
+        for (i, b) in certificate.blossom_duals.iter().enumerate() {
+            if b.blossom_id.is_none() || id_to_bidx.insert(b.blossom_id.0, i).is_some() {
                 return Err(WarpError::CertificateInvalid);
             }
-            b_parent[i] = pidx as u32;
-        }
-    }
-    drop(id_to_bidx);
-
-    let mut b_depth = vec![0u32; n_blossoms];
-    let mut chain = Vec::new();
-    for i in 0..n_blossoms {
-        let mut cur = i;
-        let mut steps = 0usize;
-        while b_depth[cur] == 0 {
-            steps += 1;
-            if steps > n_blossoms {
+            if b.member_nodes.len() < 3 || (b.member_nodes.len() & 1) == 0 {
                 return Err(WarpError::CertificateInvalid);
             }
-            let p = b_parent[cur];
-            if p == NONE_U32 {
-                b_depth[cur] = 1;
-                break;
-            }
-            cur = p as usize;
-        }
-        chain.clear();
-        let mut walk = i;
-        while b_depth[walk] == 0 {
-            chain.push(walk);
-            walk = b_parent[walk] as usize;
-        }
-        let mut d = b_depth[walk];
-        while let Some(node) = chain.pop() {
-            d += 1;
-            b_depth[node] = d;
-        }
-    }
-    drop(chain);
-
-    let mut deepest_blossom = vec![NONE_U32; n_def];
-    let mut membership_count = vec![0u32; n_def];
-    let mut seen_member_epoch = vec![0u32; n_def];
-
-    for (bi, b) in certificate.blossom_duals.iter().enumerate() {
-        let epoch = (bi + 1) as u32;
-        let bd = b_depth[bi];
-        for &node in &b.member_nodes {
-            let ni = node.0 as usize;
-            if ni >= n_nodes || defect_idx[ni] == NONE_U32 {
+            if i32::try_from(b.z_2x).is_err() {
                 return Err(WarpError::CertificateInvalid);
             }
-            let di = defect_idx[ni] as usize;
-            if seen_member_epoch[di] == epoch {
-                return Err(WarpError::CertificateInvalid);
+        }
+
+        let mut b_parent = vec![NONE_U32; n_blossoms];
+        for (i, b) in certificate.blossom_duals.iter().enumerate() {
+            if !b.parent.is_none() {
+                let Some(&pidx) = id_to_bidx.get(&b.parent.0) else {
+                    return Err(WarpError::CertificateInvalid);
+                };
+                if pidx == i {
+                    return Err(WarpError::CertificateInvalid);
+                }
+                b_parent[i] = pidx as u32;
             }
-            seen_member_epoch[di] = epoch;
-            membership_count[di] += 1;
-            let cur_deep = deepest_blossom[di];
-            if cur_deep == NONE_U32 || bd > b_depth[cur_deep as usize] {
-                deepest_blossom[di] = bi as u32;
+        }
+        drop(id_to_bidx);
+
+        let mut b_depth = vec![0u32; n_blossoms];
+        let mut chain = Vec::new();
+        for i in 0..n_blossoms {
+            let mut cur = i;
+            let mut steps = 0usize;
+            while b_depth[cur] == 0 {
+                steps += 1;
+                if steps > n_blossoms {
+                    return Err(WarpError::CertificateInvalid);
+                }
+                let p = b_parent[cur];
+                if p == NONE_U32 {
+                    b_depth[cur] = 1;
+                    break;
+                }
+                cur = p as usize;
+            }
+            chain.clear();
+            let mut walk = i;
+            while b_depth[walk] == 0 {
+                chain.push(walk);
+                walk = b_parent[walk] as usize;
+            }
+            let mut d = b_depth[walk];
+            while let Some(node) = chain.pop() {
+                d += 1;
+                b_depth[node] = d;
             }
         }
-    }
+        drop(chain);
 
-    for di in 0..n_def {
-        let deep = deepest_blossom[di];
-        let expected_cnt = if deep == NONE_U32 {
-            0
-        } else {
-            b_depth[deep as usize]
-        };
-        if membership_count[di] != expected_cnt {
-            return Err(WarpError::CertificateInvalid);
-        }
-    }
-    drop(membership_count);
-    drop(seen_member_epoch);
+        let mut deepest_blossom = vec![NONE_U32; n_def];
+        let mut membership_count = vec![0u32; n_def];
+        let mut seen_member_epoch = vec![0u32; n_def];
 
-    let mut b_children: Vec<Vec<usize>> = vec![Vec::new(); n_blossoms];
-    let mut b_roots: Vec<usize> = Vec::new();
-    for (i, &p) in b_parent.iter().enumerate() {
-        if p == NONE_U32 {
-            b_roots.push(i);
-        } else {
-            b_children[p as usize].push(i);
-        }
-    }
-
-    let mut tin = vec![0u32; n_blossoms];
-    let mut tout = vec![0u32; n_blossoms];
-    let mut timer = 0u32;
-    let mut euler_stack: Vec<(usize, bool)> = Vec::with_capacity(n_blossoms * 2);
-    for &root in &b_roots {
-        euler_stack.push((root, false));
-        while let Some((node, exiting)) = euler_stack.pop() {
-            if exiting {
-                tout[node] = timer;
-            } else {
-                timer += 1;
-                tin[node] = timer;
-                euler_stack.push((node, true));
-                for &child in &b_children[node] {
-                    euler_stack.push((child, false));
+        for (bi, b) in certificate.blossom_duals.iter().enumerate() {
+            let epoch = (bi + 1) as u32;
+            let bd = b_depth[bi];
+            for &node in &b.member_nodes {
+                let ni = node.0 as usize;
+                if ni >= n_nodes || defect_idx[ni] == 0 {
+                    return Err(WarpError::CertificateInvalid);
+                }
+                let di = (defect_idx[ni] - 1) as usize;
+                if seen_member_epoch[di] == epoch {
+                    return Err(WarpError::CertificateInvalid);
+                }
+                seen_member_epoch[di] = epoch;
+                membership_count[di] += 1;
+                let cur_deep = deepest_blossom[di];
+                if cur_deep == NONE_U32 || bd > b_depth[cur_deep as usize] {
+                    deepest_blossom[di] = bi as u32;
                 }
             }
         }
-    }
-    drop(euler_stack);
-    drop(b_children);
-    drop(b_roots);
 
-    for (bi, b) in certificate.blossom_duals.iter().enumerate() {
-        let bi_in = tin[bi];
-        let bi_out = tout[bi];
-        for &node in &b.member_nodes {
-            let di = defect_idx[node.0 as usize] as usize;
+        for di in 0..n_def {
             let deep = deepest_blossom[di];
-            if deep == NONE_U32 {
-                return Err(WarpError::CertificateInvalid);
-            }
-            let d_in = tin[deep as usize];
-            let d_out = tout[deep as usize];
-            if !(bi_in <= d_in && d_out <= bi_out) {
+            let expected_cnt = if deep == NONE_U32 {
+                0
+            } else {
+                b_depth[deep as usize]
+            };
+            if membership_count[di] != expected_cnt {
                 return Err(WarpError::CertificateInvalid);
             }
         }
-    }
-    drop(tin);
-    drop(tout);
+        drop(membership_count);
+        drop(seen_member_epoch);
+
+        let mut b_child_off = vec![0u32; n_blossoms + 1];
+        let mut b_roots: Vec<usize> = Vec::new();
+        for (i, &p) in b_parent.iter().enumerate() {
+            if p == NONE_U32 {
+                b_roots.push(i);
+            } else {
+                b_child_off[(p as usize) + 1] += 1;
+            }
+        }
+        for i in 0..n_blossoms {
+            b_child_off[i + 1] += b_child_off[i];
+        }
+        let mut b_child_list = vec![0u32; b_child_off[n_blossoms] as usize];
+        let mut b_child_cur = b_child_off[..n_blossoms].to_vec();
+        for (i, &p) in b_parent.iter().enumerate() {
+            if p != NONE_U32 {
+                let pi = p as usize;
+                let pos = b_child_cur[pi] as usize;
+                b_child_list[pos] = i as u32;
+                b_child_cur[pi] = (pos + 1) as u32;
+            }
+        }
+        drop(b_child_cur);
+
+        let mut tin = vec![0u32; n_blossoms];
+        let mut tout = vec![0u32; n_blossoms];
+        let mut timer = 0u32;
+        let mut euler_stack: Vec<(usize, bool)> = Vec::with_capacity(n_blossoms * 2);
+        for &root in &b_roots {
+            euler_stack.push((root, false));
+            while let Some((node, exiting)) = euler_stack.pop() {
+                if exiting {
+                    tout[node] = timer;
+                } else {
+                    timer += 1;
+                    tin[node] = timer;
+                    euler_stack.push((node, true));
+                    let c_lo = b_child_off[node] as usize;
+                    let c_hi = b_child_off[node + 1] as usize;
+                    for &child_u32 in &b_child_list[c_lo..c_hi] {
+                        euler_stack.push((child_u32 as usize, false));
+                    }
+                }
+            }
+        }
+        drop(euler_stack);
+        drop(b_child_off);
+        drop(b_child_list);
+        drop(b_roots);
+
+        for (bi, b) in certificate.blossom_duals.iter().enumerate() {
+            let bi_in = tin[bi];
+            let bi_out = tout[bi];
+            for &node in &b.member_nodes {
+                let di = (defect_idx[node.0 as usize] - 1) as usize;
+                let deep = deepest_blossom[di];
+                if deep == NONE_U32 {
+                    return Err(WarpError::CertificateInvalid);
+                }
+                let d_in = tin[deep as usize];
+                let d_out = tout[deep as usize];
+                if !(bi_in <= d_in && d_out <= bi_out) {
+                    return Err(WarpError::CertificateInvalid);
+                }
+            }
+        }
+        drop(tin);
+        drop(tout);
+
+        (b_parent, b_depth, deepest_blossom)
+    };
 
     let mut dual_sum = 0i64;
     for &d in defects {
@@ -5732,40 +5827,42 @@ pub fn verify_csr_primal_dual_certificate(
     }
 
     for pair in &solution.pairs {
-        let du = defect_idx[pair.u.0 as usize] as usize;
+        let du = (defect_idx[pair.u.0 as usize] - 1) as usize;
         let yu = i64::from(certificate.node_duals_2x[pair.u.0 as usize]);
         match pair.v {
             Some(v) => {
-                let dv = defect_idx[v.0 as usize] as usize;
+                let dv = (defect_idx[v.0 as usize] - 1) as usize;
                 let yv = i64::from(certificate.node_duals_2x[v.0 as usize]);
-                let mut cur_u = deepest_blossom[du];
-                let mut cur_v = deepest_blossom[dv];
-                let mut du_depth = if cur_u == NONE_U32 {
-                    0
-                } else {
-                    b_depth[cur_u as usize]
-                };
-                let mut dv_depth = if cur_v == NONE_U32 {
-                    0
-                } else {
-                    b_depth[cur_v as usize]
-                };
                 let mut total = yu + yv;
-                while du_depth > dv_depth {
-                    total += i64::from(certificate.blossom_duals[cur_u as usize].z_2x);
-                    cur_u = b_parent[cur_u as usize];
-                    du_depth -= 1;
-                }
-                while dv_depth > du_depth {
-                    total += i64::from(certificate.blossom_duals[cur_v as usize].z_2x);
-                    cur_v = b_parent[cur_v as usize];
-                    dv_depth -= 1;
-                }
-                while cur_u != cur_v {
-                    total += i64::from(certificate.blossom_duals[cur_u as usize].z_2x);
-                    total += i64::from(certificate.blossom_duals[cur_v as usize].z_2x);
-                    cur_u = b_parent[cur_u as usize];
-                    cur_v = b_parent[cur_v as usize];
+                if n_blossoms > 0 {
+                    let mut cur_u = deepest_blossom[du];
+                    let mut cur_v = deepest_blossom[dv];
+                    let mut du_depth = if cur_u == NONE_U32 {
+                        0
+                    } else {
+                        b_depth[cur_u as usize]
+                    };
+                    let mut dv_depth = if cur_v == NONE_U32 {
+                        0
+                    } else {
+                        b_depth[cur_v as usize]
+                    };
+                    while du_depth > dv_depth {
+                        total += i64::from(certificate.blossom_duals[cur_u as usize].z_2x);
+                        cur_u = b_parent[cur_u as usize];
+                        du_depth -= 1;
+                    }
+                    while dv_depth > du_depth {
+                        total += i64::from(certificate.blossom_duals[cur_v as usize].z_2x);
+                        cur_v = b_parent[cur_v as usize];
+                        dv_depth -= 1;
+                    }
+                    while cur_u != cur_v {
+                        total += i64::from(certificate.blossom_duals[cur_u as usize].z_2x);
+                        total += i64::from(certificate.blossom_duals[cur_v as usize].z_2x);
+                        cur_u = b_parent[cur_u as usize];
+                        cur_v = b_parent[cur_v as usize];
+                    }
                 }
                 if total != i64::from(pair.weight) * 2 {
                     return Err(WarpError::CertificateInvalid);
@@ -5773,10 +5870,12 @@ pub fn verify_csr_primal_dual_certificate(
             }
             None => {
                 let mut total_u = yu;
-                let mut cur = deepest_blossom[du];
-                while cur != NONE_U32 {
-                    total_u += i64::from(certificate.blossom_duals[cur as usize].z_2x);
-                    cur = b_parent[cur as usize];
+                if n_blossoms > 0 {
+                    let mut cur = deepest_blossom[du];
+                    while cur != NONE_U32 {
+                        total_u += i64::from(certificate.blossom_duals[cur as usize].z_2x);
+                        cur = b_parent[cur as usize];
+                    }
                 }
                 if total_u != i64::from(pair.weight) * 2 {
                     return Err(WarpError::CertificateInvalid);
@@ -5914,36 +6013,78 @@ fn verify_csr_moats(
     let n_def = defects.len();
     let n_blossoms = certificate.blossom_duals.len();
     let total_regions = n_def + n_blossoms;
+    let track_owned = n_blossoms > 0;
 
-    let mut children_of: Vec<Vec<u32>> = vec![Vec::new(); n_blossoms];
-    for (di, &db) in deepest_blossom.iter().enumerate() {
-        if db != NONE_U32 {
-            children_of[db as usize].push(di as u32);
+    let (child_off, child_list, b_order) = if n_blossoms == 0 {
+        drop(deepest_blossom);
+        drop(b_parent);
+        drop(b_depth);
+        (Vec::new(), Vec::new(), Vec::new())
+    } else {
+        let mut child_off = vec![0u32; n_blossoms + 1];
+        for &db in &deepest_blossom {
+            if db != NONE_U32 {
+                child_off[(db as usize) + 1] += 1;
+            }
         }
-    }
-    drop(deepest_blossom);
-    for (bi, &p) in b_parent.iter().enumerate() {
-        if p != NONE_U32 {
-            children_of[p as usize].push((n_def + bi) as u32);
+        for &p in &b_parent {
+            if p != NONE_U32 {
+                child_off[(p as usize) + 1] += 1;
+            }
         }
-    }
-    drop(b_parent);
+        for i in 0..n_blossoms {
+            child_off[i + 1] += child_off[i];
+        }
+        let mut child_list = vec![0u32; child_off[n_blossoms] as usize];
+        let mut child_cur = child_off[..n_blossoms].to_vec();
+        for (di, &db) in deepest_blossom.iter().enumerate() {
+            if db != NONE_U32 {
+                let bi = db as usize;
+                let pos = child_cur[bi] as usize;
+                child_list[pos] = di as u32;
+                child_cur[bi] = (pos + 1) as u32;
+            }
+        }
+        drop(deepest_blossom);
+        for (bi, &p) in b_parent.iter().enumerate() {
+            if p != NONE_U32 {
+                let pi = p as usize;
+                let pos = child_cur[pi] as usize;
+                child_list[pos] = (n_def + bi) as u32;
+                child_cur[pi] = (pos + 1) as u32;
+            }
+        }
+        drop(b_parent);
+        drop(child_cur);
 
-    let mut b_order: Vec<usize> = (0..n_blossoms).collect();
-    b_order.sort_by(|&a, &b| b_depth[b].cmp(&b_depth[a]));
-    drop(b_depth);
+        let mut b_order: Vec<u32> = (0..(n_blossoms as u32)).collect();
+        b_order.sort_by(|&a, &b| b_depth[b as usize].cmp(&b_depth[a as usize]));
+        drop(b_depth);
+        (child_off, child_list, b_order)
+    };
 
-    let mut reg_owner = vec![NONE_U32; n_nodes];
+    let mut reg_owner = vec![0u32; n_nodes];
     let mut reg_excess = vec![0i32; n_nodes];
-    let mut reg_head = vec![NONE_U32; total_regions];
-    let mut vert_next = vec![NONE_U32; n_nodes];
+    let mut reg_head = if track_owned {
+        vec![NONE_U32; total_regions]
+    } else {
+        Vec::new()
+    };
+    let mut vert_next = if track_owned {
+        vec![0u32; n_nodes]
+    } else {
+        Vec::new()
+    };
 
     for (di, &d) in defects.iter().enumerate() {
-        let r = di as u32;
+        let r_plus1 = (di as u32) + 1;
         let vi = d.0 as usize;
-        reg_owner[vi] = r;
+        reg_owner[vi] = r_plus1;
         reg_excess[vi] = certificate.node_duals_2x[vi];
-        reg_head[di] = d.0;
+        if track_owned {
+            reg_head[di] = d.0;
+            vert_next[vi] = NONE_U32;
+        }
     }
 
     let mut prop_heap: RadixHeap<u32> = RadixHeap::new();
@@ -5965,16 +6106,20 @@ fn verify_csr_moats(
     }
 
     let mut seeds: Vec<(u32, i32)> = Vec::new();
-    for bi in b_order {
+    for bi_u32 in b_order {
+        let bi = bi_u32 as usize;
         let r = (n_def + bi) as u32;
+        let r_plus1 = r + 1;
         let z = certificate.blossom_duals[bi].z_2x as i32;
         seeds.clear();
-        for &child in &children_of[bi] {
+        let c_lo = child_off[bi] as usize;
+        let c_hi = child_off[bi + 1] as usize;
+        for &child in &child_list[c_lo..c_hi] {
             let mut v = reg_head[child as usize];
             while v != NONE_U32 {
                 let vi = v as usize;
                 let next = vert_next[vi];
-                reg_owner[vi] = r;
+                reg_owner[vi] = r_plus1;
                 reg_excess[vi] = reg_excess[vi]
                     .checked_add(z)
                     .ok_or(WarpError::CertificateInvalid)?;
@@ -5993,7 +6138,7 @@ fn verify_csr_moats(
                     let lo = graph.row_ptr[vi] as usize;
                     let hi = graph.row_ptr[vi + 1] as usize;
                     for e in &graph.adj[lo..hi] {
-                        if reg_owner[e.to() as usize] != r {
+                        if reg_owner[e.to() as usize] != r_plus1 {
                             is_frontier = true;
                             break;
                         }
@@ -6016,7 +6161,8 @@ fn verify_csr_moats(
             )?;
         }
     }
-    drop(children_of);
+    drop(child_off);
+    drop(child_list);
     drop(seeds);
     drop(prop_heap);
     drop(reg_head);
@@ -6024,7 +6170,7 @@ fn verify_csr_moats(
 
     for u in 0..n_nodes {
         let ou = reg_owner[u];
-        let ex_u = if ou == NONE_U32 { 0 } else { reg_excess[u] };
+        let ex_u = if ou == 0 { 0 } else { reg_excess[u] };
         let bw = graph.bnd_weight_2x[u];
         if bw != NO_BOUNDARY_W2X && ex_u > bw {
             return Err(WarpError::CertificateInvalid);
@@ -6038,7 +6184,7 @@ fn verify_csr_moats(
             }
             let ov = reg_owner[v];
             if ou != ov {
-                let ex_v = if ov == NONE_U32 { 0 } else { reg_excess[v] };
+                let ex_v = if ov == 0 { 0 } else { reg_excess[v] };
                 if i64::from(ex_u) + i64::from(ex_v) > i64::from(e.w_2x) {
                     return Err(WarpError::CertificateInvalid);
                 }
@@ -6063,6 +6209,7 @@ fn propagate_csr_region(
     if seeds.is_empty() {
         return Ok(());
     }
+    let r_plus1 = r + 1;
     let mut max_ex = 0i32;
     for &(_, ex) in seeds {
         if ex > max_ex {
@@ -6077,7 +6224,7 @@ fn propagate_csr_region(
     while let Some((inv_ex, u)) = prop_heap.pop_min() {
         let cur_ex = max_ex - (inv_ex as i32);
         let ui = u as usize;
-        if reg_owner[ui] != r || reg_excess[ui] != cur_ex {
+        if reg_owner[ui] != r_plus1 || reg_excess[ui] != cur_ex {
             continue;
         }
         let bw = graph.bnd_weight_2x[ui];
@@ -6091,22 +6238,24 @@ fn propagate_csr_region(
             let vi = v as usize;
             let w_2x = e.w_2x;
             let ov = reg_owner[vi];
-            if ov == r {
+            if ov == r_plus1 {
                 let cand = cur_ex - w_2x;
                 if cand > reg_excess[vi] {
                     reg_excess[vi] = cand;
                     prop_heap.push((max_ex - cand) as u32, v);
                 }
-            } else if ov != NONE_U32 {
+            } else if ov != 0 {
                 if i64::from(cur_ex) + i64::from(reg_excess[vi]) > i64::from(w_2x) {
                     return Err(WarpError::CertificateInvalid);
                 }
             } else if cur_ex >= w_2x {
                 let cand = cur_ex - w_2x;
-                reg_owner[vi] = r;
+                reg_owner[vi] = r_plus1;
                 reg_excess[vi] = cand;
-                vert_next[vi] = reg_head[r as usize];
-                reg_head[r as usize] = v;
+                if !reg_head.is_empty() {
+                    vert_next[vi] = reg_head[r as usize];
+                    reg_head[r as usize] = v;
+                }
                 if cand > 0 {
                     prop_heap.push((max_ex - cand) as u32, v);
                 }

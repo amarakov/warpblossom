@@ -841,3 +841,162 @@ fn csr_batch_dynamic_microbatch_and_reusable_batch_decoder_parity_and_recovery()
         Err(WarpError::OutOfBoundsNode)
     );
 }
+
+#[test]
+fn csr_batch_deterministic_smallest_shot_idx_error_reporting() {
+    let mut rng = ChaCha8Rng::seed_from_u64(0xE440_0007);
+    let graph = build_grid_csr(9, 9, 1, false, true, &mut rng, 1, 10);
+    let n = graph.num_nodes() as usize;
+    assert_eq!(n, 81);
+    let stride = n.div_ceil(8);
+    assert_eq!(stride, 11);
+
+    let num_shots = 32usize;
+    let mut batch = vec![0u8; num_shots * stride];
+    for s_idx in 0..7usize {
+        let defs = sample_defects(&mut rng, n as u32, 0.50, true);
+        let row = &mut batch[s_idx * stride..(s_idx + 1) * stride];
+        for d in defs {
+            let u = d.0 as usize;
+            row[u >> 3] |= 1u8 << (u & 7);
+        }
+    }
+    batch[7 * stride] = 1u8;
+    for s_idx in 8..16usize {
+        batch[s_idx * stride + (n >> 3)] = 1u8 << (n & 7);
+    }
+
+    let serial_err = graph.decode_batch_bitpacked(&batch, stride, 1);
+    assert_eq!(serial_err, Err(WarpError::OddDefectCount));
+
+    for &threads in &[2usize, 4, 8] {
+        let mut decoder = CsrBatchDecoder::new(graph.clone(), threads).expect("decoder");
+        for _ in 0..16 {
+            assert_eq!(
+                graph.decode_batch_bitpacked(&batch, stride, threads),
+                Err(WarpError::OddDefectCount)
+            );
+            assert_eq!(
+                decoder.decode_batch_bitpacked(&batch, stride),
+                Err(WarpError::OddDefectCount)
+            );
+        }
+    }
+}
+
+#[test]
+fn csr_batch_decoder_and_arena_trim_memory_after_burst_shot() {
+    let mut rng = ChaCha8Rng::seed_from_u64(0xB057_0004);
+    let nx = 160u32;
+    let ny = 160u32;
+    let n = (nx * ny) as usize;
+    let mut edges = Vec::new();
+    let mut boundaries = Vec::new();
+    for y in 0..ny {
+        for x in 0..nx {
+            let u = y * nx + x;
+            if x + 1 < nx {
+                edges.push(CsrEdgeInput {
+                    u,
+                    v: u + 1,
+                    weight: 2,
+                    obs_mask: u64::from(x & 1),
+                });
+            }
+            if y + 1 < ny {
+                edges.push(CsrEdgeInput {
+                    u,
+                    v: u + nx,
+                    weight: 2,
+                    obs_mask: u64::from(y & 1),
+                });
+            }
+            if x == 0 || x + 1 == nx {
+                boundaries.push(CsrBoundaryInput {
+                    u,
+                    weight: 2,
+                    obs_mask: 0,
+                });
+            }
+        }
+    }
+    let graph = CsrGraph::build(n as u32, &edges, &boundaries).expect("graph");
+
+    let mut burst_defs = Vec::new();
+    for y in (0..ny).step_by(2) {
+        for x in 0..nx {
+            if rng.random_bool(0.95) {
+                burst_defs.push(NodeId(y * nx + x));
+            }
+        }
+    }
+    for y in (1..ny).step_by(2) {
+        for x in (0..nx).step_by(2) {
+            burst_defs.push(NodeId(y * nx + x));
+        }
+    }
+    assert!(burst_defs.len() >= 18_000);
+    let small_defs = vec![NodeId(0), NodeId(1), NodeId(10), NodeId(11)];
+
+    let mut solver = CsrSolver::new(graph.clone(), CsrSolverConfig::default());
+    let (w_burst, _) = solver.solve_weight_and_obs(&burst_defs).expect("burst");
+    assert!(w_burst > 0);
+    assert!(solver.arena_region_capacity() >= 20_000);
+    assert!(solver.arena_regions_cold_capacity() >= 20_000);
+
+    let (w_small1, _) = solver.solve_weight_and_obs(&small_defs).expect("small1");
+    assert!(w_small1 > 0);
+    assert!(solver.arena_region_capacity() >= 20_000);
+
+    let (w_small2, _) = solver.solve_weight_and_obs(&small_defs).expect("small2");
+    assert_eq!(w_small2, w_small1);
+    assert!(
+        solver.arena_region_capacity() <= 8_192,
+        "expected hysteresis shrink, got cap={}",
+        solver.arena_region_capacity()
+    );
+    assert!(
+        solver.arena_regions_cold_capacity() <= 8_192,
+        "expected hysteresis cold shrink, got cap={}",
+        solver.arena_regions_cold_capacity()
+    );
+
+    let (burst_packed, stride) = pack_shots(n, std::slice::from_ref(&burst_defs));
+    let (small_packed, _) = pack_shots(n, std::slice::from_ref(&small_defs));
+    let mut decoder = CsrBatchDecoder::new(graph, 1).expect("dec");
+    let r_burst = decoder
+        .decode_batch_bitpacked(&burst_packed, stride)
+        .expect("dec burst");
+    assert_eq!(r_burst.len(), 1);
+    let (hot_b, cold_b, scr_b) = decoder.max_worker_capacities();
+    assert!(hot_b >= 20_000);
+    assert!(cold_b >= 20_000);
+    assert!(scr_b >= 18_000);
+
+    let r_s1 = decoder
+        .decode_batch_bitpacked(&small_packed, stride)
+        .expect("dec s1");
+    let (_, _, scr_s1) = decoder.max_worker_capacities();
+    assert!(
+        scr_s1 <= 8_192,
+        "expected scratch trim after burst, got {}",
+        scr_s1
+    );
+
+    let r_s2 = decoder
+        .decode_batch_bitpacked(&small_packed, stride)
+        .expect("dec s2");
+    assert_eq!(r_s2, r_s1);
+    let (hot_s2, cold_s2, scr_s2) = decoder.max_worker_capacities();
+    assert!(
+        hot_s2 <= 8_192,
+        "expected regions_hot hysteresis trim, got {}",
+        hot_s2
+    );
+    assert!(
+        cold_s2 <= 8_192,
+        "expected regions_cold hysteresis trim, got {}",
+        cold_s2
+    );
+    assert!(scr_s2 <= 8_192);
+}

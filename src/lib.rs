@@ -157,6 +157,12 @@ impl WarpBlossomSolver {
             return Ok((sol, cert, snap));
         }
 
+        self.grid
+            .validate_edge_weights(self.weight_mode, edge_weights)?;
+        if !self.grid.has_open_boundary() && (defects.len() & 1) != 0 {
+            return Err(WarpError::OddDefectCount);
+        }
+
         if should_use_parallel(&self.grid, &self.config, defects.len()) {
             solve_parallel_inner(
                 &self.grid,
@@ -765,5 +771,57 @@ mod tests {
             .owner
             .as_ptr() as usize;
         assert_eq!(ptr1, ptr2);
+    }
+
+    #[test]
+    fn serial_solver_validation_errors_do_not_allocate_arena() {
+        let topo = Topology::TorusGrid2D {
+            width: 32,
+            height: 32,
+        };
+        let cfg = SolverConfig {
+            parallel_threads: 1,
+            tile_grid: None,
+            ..SolverConfig::default()
+        };
+        let mut unit_solver =
+            WarpBlossomSolver::new(topo, WeightMode::UnitWeight, cfg).unwrap();
+        assert!(!unit_solver.has_serial_arena());
+        assert_eq!(
+            unit_solver.solve(&[NodeId(0)], None),
+            Err(WarpError::OddDefectCount)
+        );
+        assert!(!unit_solver.has_serial_arena());
+
+        let mut weighted_solver = WarpBlossomSolver::new(
+            topo,
+            WeightMode::SmallIntegerWeight { max_edge_weight: 5 },
+            cfg,
+        )
+        .unwrap();
+        assert!(!weighted_solver.has_serial_arena());
+        assert_eq!(
+            weighted_solver.solve(&[NodeId(0), NodeId(1)], None),
+            Err(WarpError::WeightLengthMismatch)
+        );
+        assert!(!weighted_solver.has_serial_arena());
+        let bad_ew = GridEdgeWeights {
+            horizontal: vec![1u16; 10],
+            vertical: vec![1u16; 10],
+        };
+        assert_eq!(
+            weighted_solver.solve(&[NodeId(0), NodeId(1)], Some(&bad_ew)),
+            Err(WarpError::WeightLengthMismatch)
+        );
+        assert!(!weighted_solver.has_serial_arena());
+        let over_ew = GridEdgeWeights {
+            horizontal: vec![9u16; 32 * 32],
+            vertical: vec![1u16; 32 * 32],
+        };
+        assert_eq!(
+            weighted_solver.solve(&[NodeId(0), NodeId(1)], Some(&over_ew)),
+            Err(WarpError::WeightExceedsBound)
+        );
+        assert!(!weighted_solver.has_serial_arena());
     }
 }
