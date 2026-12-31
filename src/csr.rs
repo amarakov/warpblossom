@@ -1,8 +1,14 @@
-use crate::arena::{BOUNDARY_SENTINEL, NONE_U32, STATE_DEAD, STATE_FROZEN, STATE_MINUS, STATE_PLUS};
+use crate::arena::{
+    ensure_bounded_push_cap, BOUNDARY_SENTINEL, NONE_U32, STATE_DEAD, STATE_FROZEN, STATE_MINUS,
+    STATE_PLUS,
+};
 use crate::radix_heap::{EventRadixHeap, RadixHeap};
 use crate::types::{BlossomDualEntry, BlossomId, NodeId, WarpError};
 use rayon::prelude::*;
+use std::cell::UnsafeCell;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Mutex;
 use std::time::Instant;
 
 pub const NO_BOUNDARY_W2X: i32 = i32::MAX;
@@ -130,10 +136,62 @@ impl RegionHot {
     }
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+struct RegionCold {
+    sub_radius_sum: i64,
+    match_obs: u64,
+    parent_obs: u64,
+    blossom_span: (u32, u32),
+    leaf_node: u32,
+    parent_blossom: u32,
+    uf_top: u32,
+    uf_offset: i32,
+    owned_head: u32,
+    match_my_leaf: u32,
+    match_peer_leaf: u32,
+    tree_parent: u32,
+    parent_my_leaf: u32,
+    parent_peer_leaf: u32,
+    tree_next: u32,
+    in_tree_list: u32,
+    shrink_gen: u32,
+    lca_stamp: u32,
+    peel_stamp: u32,
+}
+
+impl RegionCold {
+    #[inline(always)]
+    const fn new(leaf_node: u32, owned_head: u32) -> Self {
+        Self {
+            sub_radius_sum: 0,
+            match_obs: 0,
+            parent_obs: 0,
+            blossom_span: (0, 0),
+            leaf_node,
+            parent_blossom: NONE_U32,
+            uf_top: NONE_U32,
+            uf_offset: 0,
+            owned_head,
+            match_my_leaf: NONE_U32,
+            match_peer_leaf: NONE_U32,
+            tree_parent: NONE_U32,
+            parent_my_leaf: NONE_U32,
+            parent_peer_leaf: NONE_U32,
+            tree_next: NONE_U32,
+            in_tree_list: NONE_U32,
+            shrink_gen: 0,
+            lca_stamp: 0,
+            peel_stamp: 0,
+        }
+    }
+}
+
 const _: () = assert!(std::mem::size_of::<AdjEntry>() == 8);
 const _: () = assert!(std::mem::size_of::<NodeHot>() == 8);
 const _: () = assert!(std::mem::size_of::<NodeCold>() == 32);
 const _: () = assert!(std::mem::size_of::<RegionHot>() == 16);
+const _: () = assert!(std::mem::size_of::<RegionCold>() == 96);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct CsrEdgeInput {
@@ -728,26 +786,18 @@ impl CsrGraph {
         shot_stride: usize,
         num_threads: usize,
     ) -> Result<Vec<(u64, u64)>, WarpError> {
-        if shot_stride == 0 {
-            if packed_shots.is_empty() {
-                return Ok(Vec::new());
-            }
-            return Err(WarpError::InvalidDimensions);
-        }
-        if packed_shots.len() % shot_stride != 0 {
-            return Err(WarpError::InvalidDimensions);
-        }
-        let num_shots = packed_shots.len() / shot_stride;
+        let num_shots = validate_bitpacked_batch(packed_shots, shot_stride)?;
         if num_shots == 0 {
             return Ok(Vec::new());
         }
         let config = CsrSolverConfig::default();
-        let eff_threads = if num_threads == 0 {
+        let requested = if num_threads == 0 {
             rayon::current_num_threads().max(1)
         } else {
             num_threads
         };
-        if eff_threads <= 1 || num_shots == 1 {
+        let eff_threads = requested.max(1).min(num_shots);
+        if eff_threads <= 1 {
             let mut arena = CsrArena::new(self.num_nodes as usize);
             let mut scratch = Vec::new();
             let mut out = Vec::with_capacity(num_shots);
@@ -764,47 +814,302 @@ impl CsrGraph {
             return Ok(out);
         }
 
-        let chunk_shots = num_shots.div_ceil(eff_threads);
-        let chunk_bytes = chunk_shots * shot_stride;
-        let run_parallel = || -> Result<Vec<Vec<(u64, u64)>>, WarpError> {
-            packed_shots
-                .par_chunks(chunk_bytes)
-                .map(|chunk| {
-                    let mut arena = CsrArena::new(self.num_nodes as usize);
-                    let mut scratch = Vec::new();
-                    let local_shots = chunk.len() / shot_stride;
-                    let mut local_out = Vec::with_capacity(local_shots);
-                    for shot in chunk.chunks_exact(shot_stride) {
-                        let pair = solve_weight_and_obs_bitpacked_with_arena(
-                            self,
-                            &config,
-                            &mut arena,
-                            &mut scratch,
-                            shot,
-                        )?;
-                        local_out.push(pair);
-                    }
-                    Ok(local_out)
-                })
-                .collect()
+        let mut out = vec![(0u64, 0u64); num_shots];
+        let out_slots = OutputSlots::from_mut_slice(&mut out);
+        let cursor = AtomicUsize::new(0);
+        let failed = AtomicBool::new(false);
+        let first_err: Mutex<Option<(usize, WarpError)>> = Mutex::new(None);
+        let batch_size = compute_micro_batch_size(num_shots, eff_threads);
+
+        let run_parallel = || {
+            (0..eff_threads).into_par_iter().for_each(|_| {
+                if failed.load(Ordering::Relaxed)
+                    || cursor.load(Ordering::Relaxed) >= num_shots
+                {
+                    return;
+                }
+                let mut arena = CsrArena::new(self.num_nodes as usize);
+                let mut scratch = Vec::new();
+                decode_bitpacked_worker(
+                    self,
+                    &config,
+                    &mut arena,
+                    &mut scratch,
+                    packed_shots,
+                    shot_stride,
+                    num_shots,
+                    batch_size,
+                    &cursor,
+                    &failed,
+                    &first_err,
+                    &out_slots,
+                );
+            });
         };
 
-        let chunked = if eff_threads != rayon::current_num_threads() {
+        if eff_threads != rayon::current_num_threads() {
             if let Ok(pool) = rayon::ThreadPoolBuilder::new()
                 .num_threads(eff_threads)
                 .build()
             {
-                pool.install(run_parallel)?
+                pool.install(run_parallel);
             } else {
-                run_parallel()?
+                run_parallel();
             }
         } else {
-            run_parallel()?
+            run_parallel();
+        }
+
+        if let Some((_, err)) = first_err.into_inner().expect("error mutex poisoned") {
+            return Err(err);
+        }
+        Ok(out)
+    }
+}
+
+#[inline]
+fn validate_bitpacked_batch(packed_shots: &[u8], shot_stride: usize) -> Result<usize, WarpError> {
+    if shot_stride == 0 {
+        if packed_shots.is_empty() {
+            return Ok(0);
+        }
+        return Err(WarpError::InvalidDimensions);
+    }
+    if packed_shots.len() % shot_stride != 0 {
+        return Err(WarpError::InvalidDimensions);
+    }
+    Ok(packed_shots.len() / shot_stride)
+}
+
+#[inline]
+fn compute_micro_batch_size(num_shots: usize, eff_threads: usize) -> usize {
+    let denom = eff_threads.saturating_mul(4).max(1);
+    (num_shots / denom).clamp(1, 32)
+}
+
+struct OutputSlots<'a> {
+    slots: &'a [UnsafeCell<(u64, u64)>],
+}
+
+unsafe impl Sync for OutputSlots<'_> {}
+
+impl<'a> OutputSlots<'a> {
+    #[inline]
+    fn from_mut_slice(slice: &'a mut [(u64, u64)]) -> Self {
+        let ptr = slice.as_mut_ptr().cast::<UnsafeCell<(u64, u64)>>();
+        let slots = unsafe { std::slice::from_raw_parts(ptr, slice.len()) };
+        Self { slots }
+    }
+
+    #[inline]
+    unsafe fn write_disjoint(&self, idx: usize, val: (u64, u64)) {
+        debug_assert!(idx < self.slots.len());
+        unsafe {
+            *self.slots.get_unchecked(idx).get() = val;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_bitpacked_worker(
+    graph: &CsrGraph,
+    config: &CsrSolverConfig,
+    arena: &mut CsrArena,
+    scratch: &mut Vec<NodeId>,
+    packed_shots: &[u8],
+    shot_stride: usize,
+    num_shots: usize,
+    batch_size: usize,
+    cursor: &AtomicUsize,
+    failed: &AtomicBool,
+    first_err: &Mutex<Option<(usize, WarpError)>>,
+    out_slots: &OutputSlots<'_>,
+) {
+    while !failed.load(Ordering::Relaxed) {
+        if cursor.load(Ordering::Relaxed) >= num_shots {
+            break;
+        }
+        let start = cursor.fetch_add(batch_size, Ordering::Relaxed);
+        if start >= num_shots {
+            break;
+        }
+        let end = (start + batch_size).min(num_shots);
+        for shot_idx in start..end {
+            if failed.load(Ordering::Relaxed) {
+                return;
+            }
+            let shot = &packed_shots[shot_idx * shot_stride..(shot_idx + 1) * shot_stride];
+            match solve_weight_and_obs_bitpacked_with_arena(graph, config, arena, scratch, shot) {
+                Ok(pair) => unsafe {
+                    out_slots.write_disjoint(shot_idx, pair);
+                },
+                Err(err) => {
+                    let mut guard = first_err.lock().expect("error mutex poisoned");
+                    let replace = match *guard {
+                        None => true,
+                        Some((prev_idx, _)) => shot_idx < prev_idx,
+                    };
+                    if replace {
+                        *guard = Some((shot_idx, err));
+                    }
+                    drop(guard);
+                    failed.store(true, Ordering::Release);
+                    return;
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
+struct BatchWorkerState {
+    arena: Option<CsrArena>,
+    scratch: Vec<NodeId>,
+}
+
+#[derive(Debug)]
+pub struct CsrBatchDecoder {
+    graph: CsrGraph,
+    config: CsrSolverConfig,
+    num_threads: usize,
+    pool: Option<rayon::ThreadPool>,
+    workers: Vec<BatchWorkerState>,
+}
+
+impl CsrBatchDecoder {
+    pub fn new(graph: CsrGraph, threads: usize) -> Result<Self, WarpError> {
+        Self::with_config(graph, CsrSolverConfig::default(), threads)
+    }
+
+    pub fn with_config(
+        graph: CsrGraph,
+        config: CsrSolverConfig,
+        threads: usize,
+    ) -> Result<Self, WarpError> {
+        let num_threads = if threads == 0 {
+            rayon::current_num_threads().max(1)
+        } else {
+            threads
+        };
+        let pool = if num_threads > 1 && num_threads != rayon::current_num_threads() {
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(num_threads)
+                .build()
+                .ok()
+        } else {
+            None
+        };
+        let mut workers = Vec::with_capacity(num_threads);
+        for _ in 0..num_threads {
+            workers.push(BatchWorkerState {
+                arena: None,
+                scratch: Vec::new(),
+            });
+        }
+        Ok(Self {
+            graph,
+            config,
+            num_threads,
+            pool,
+            workers,
+        })
+    }
+
+    #[inline]
+    pub fn graph(&self) -> &CsrGraph {
+        &self.graph
+    }
+
+    #[inline]
+    pub fn num_threads(&self) -> usize {
+        self.num_threads
+    }
+
+    #[doc(hidden)]
+    #[inline]
+    pub fn allocated_worker_arenas(&self) -> usize {
+        self.workers.iter().filter(|w| w.arena.is_some()).count()
+    }
+
+    #[doc(hidden)]
+    #[inline]
+    pub fn has_thread_pool(&self) -> bool {
+        self.pool.is_some()
+    }
+
+    pub fn decode_batch_bitpacked(
+        &mut self,
+        packed_syndromes: &[u8],
+        byte_stride: usize,
+    ) -> Result<Vec<(u64, u64)>, WarpError> {
+        let num_shots = validate_bitpacked_batch(packed_syndromes, byte_stride)?;
+        if num_shots == 0 {
+            return Ok(Vec::new());
+        }
+        let active_workers = self.num_threads.min(num_shots);
+        let n_nodes = self.graph.num_nodes as usize;
+        if active_workers <= 1 {
+            let worker = &mut self.workers[0];
+            let arena = worker.arena.get_or_insert_with(|| CsrArena::new(n_nodes));
+            let mut out = Vec::with_capacity(num_shots);
+            for shot in packed_syndromes.chunks_exact(byte_stride) {
+                let pair = solve_weight_and_obs_bitpacked_with_arena(
+                    &self.graph,
+                    &self.config,
+                    arena,
+                    &mut worker.scratch,
+                    shot,
+                )?;
+                out.push(pair);
+            }
+            return Ok(out);
+        }
+
+        let mut out = vec![(0u64, 0u64); num_shots];
+        let out_slots = OutputSlots::from_mut_slice(&mut out);
+        let cursor = AtomicUsize::new(0);
+        let failed = AtomicBool::new(false);
+        let first_err: Mutex<Option<(usize, WarpError)>> = Mutex::new(None);
+        let batch_size = compute_micro_batch_size(num_shots, active_workers);
+
+        let graph = &self.graph;
+        let config = &self.config;
+        let workers = &mut self.workers[..active_workers];
+        let pool = self.pool.as_ref();
+
+        let mut run_parallel = || {
+            workers.par_iter_mut().for_each(|worker| {
+                if failed.load(Ordering::Relaxed)
+                    || cursor.load(Ordering::Relaxed) >= num_shots
+                {
+                    return;
+                }
+                let arena = worker.arena.get_or_insert_with(|| CsrArena::new(n_nodes));
+                decode_bitpacked_worker(
+                    graph,
+                    config,
+                    arena,
+                    &mut worker.scratch,
+                    packed_syndromes,
+                    byte_stride,
+                    num_shots,
+                    batch_size,
+                    &cursor,
+                    &failed,
+                    &first_err,
+                    &out_slots,
+                );
+            });
         };
 
-        let mut out = Vec::with_capacity(num_shots);
-        for mut part in chunked {
-            out.append(&mut part);
+        if let Some(p) = pool {
+            p.install(run_parallel);
+        } else {
+            run_parallel();
+        }
+
+        if let Some((_, err)) = first_err.into_inner().expect("error mutex poisoned") {
+            return Err(err);
         }
         Ok(out)
     }
@@ -925,29 +1230,11 @@ struct CsrArena {
     nodes_hot: Vec<NodeHot>,
     nodes_cold: Vec<NodeCold>,
     regions_hot: Vec<RegionHot>,
-    leaf_node: Vec<u32>,
+    regions_cold: Vec<RegionCold>,
     leaf_blossom_touched: Vec<u8>,
     blossom_touched_leaves: Vec<u32>,
-    parent_blossom: Vec<u32>,
-    uf_top: Vec<u32>,
-    uf_offset: Vec<i32>,
-    sub_radius_sum: Vec<i64>,
-    owned_head: Vec<u32>,
-    match_my_leaf: Vec<u32>,
-    match_peer_leaf: Vec<u32>,
-    match_obs: Vec<u64>,
-    tree_parent: Vec<u32>,
-    parent_my_leaf: Vec<u32>,
-    parent_peer_leaf: Vec<u32>,
-    parent_obs: Vec<u64>,
-    tree_next: Vec<u32>,
-    in_tree_list: Vec<u32>,
-    shrink_gen: Vec<u32>,
-    lca_stamp: Vec<u32>,
     lca_epoch: u32,
-    peel_stamp: Vec<u32>,
     peel_epoch: u32,
-    blossom_span: Vec<(u32, u32)>,
     blossom_children_pool: Vec<u32>,
     blossom_edges_pool: Vec<(u32, u32)>,
     blossom_edges_obs_pool: Vec<u64>,
@@ -983,29 +1270,11 @@ impl CsrArena {
             nodes_hot: vec![NodeHot::empty(); num_nodes],
             nodes_cold: vec![NodeCold::empty(); num_nodes],
             regions_hot: Vec::new(),
-            leaf_node: Vec::new(),
+            regions_cold: Vec::new(),
             leaf_blossom_touched: Vec::new(),
             blossom_touched_leaves: Vec::new(),
-            parent_blossom: Vec::new(),
-            uf_top: Vec::new(),
-            uf_offset: Vec::new(),
-            sub_radius_sum: Vec::new(),
-            owned_head: Vec::new(),
-            match_my_leaf: Vec::new(),
-            match_peer_leaf: Vec::new(),
-            match_obs: Vec::new(),
-            tree_parent: Vec::new(),
-            parent_my_leaf: Vec::new(),
-            parent_peer_leaf: Vec::new(),
-            parent_obs: Vec::new(),
-            tree_next: Vec::new(),
-            in_tree_list: Vec::new(),
-            shrink_gen: Vec::new(),
-            lca_stamp: Vec::new(),
             lca_epoch: 0,
-            peel_stamp: Vec::new(),
             peel_epoch: 0,
-            blossom_span: Vec::new(),
             blossom_children_pool: Vec::new(),
             blossom_edges_pool: Vec::new(),
             blossom_edges_obs_pool: Vec::new(),
@@ -1031,6 +1300,18 @@ impl CsrArena {
         }
     }
 
+    #[inline]
+    fn reserve_regions(&mut self, cap: usize) {
+        if self.regions_hot.capacity() < cap {
+            self.regions_hot
+                .reserve_exact(cap - self.regions_hot.len());
+        }
+        if self.regions_cold.capacity() < cap {
+            self.regions_cold
+                .reserve_exact(cap - self.regions_cold.len());
+        }
+    }
+
     #[inline(always)]
     fn clear_node_ownership(&mut self, vi: usize) {
         self.nodes_hot[vi] = NodeHot::empty();
@@ -1038,8 +1319,8 @@ impl CsrArena {
     }
 
     fn clear_previous_solve(&mut self) {
-        for r in 0..self.owned_head.len() {
-            let mut v = self.owned_head[r];
+        for r in 0..self.regions_cold.len() {
+            let mut v = self.regions_cold[r].owned_head;
             while v != NONE_U32 {
                 let vi = v as usize;
                 let next = self.nodes_cold[vi].vert_next;
@@ -1049,7 +1330,7 @@ impl CsrArena {
             }
         }
         for r in 0..(self.num_defects as usize) {
-            let d = self.leaf_node[r] as usize;
+            let d = self.regions_cold[r].leaf_node as usize;
             self.nodes_cold[d].defect_region = NONE_U32;
         }
         self.num_defects = 0;
@@ -1058,29 +1339,11 @@ impl CsrArena {
         self.live_pool_entries = 0;
         self.last_compact_verts = 0;
         self.regions_hot.clear();
-        self.leaf_node.clear();
+        self.regions_cold.clear();
         self.leaf_blossom_touched.clear();
         self.blossom_touched_leaves.clear();
-        self.parent_blossom.clear();
-        self.uf_top.clear();
-        self.uf_offset.clear();
-        self.sub_radius_sum.clear();
-        self.owned_head.clear();
-        self.match_my_leaf.clear();
-        self.match_peer_leaf.clear();
-        self.match_obs.clear();
-        self.tree_parent.clear();
-        self.parent_my_leaf.clear();
-        self.parent_peer_leaf.clear();
-        self.parent_obs.clear();
-        self.tree_next.clear();
-        self.in_tree_list.clear();
-        self.shrink_gen.clear();
-        self.lca_stamp.clear();
         self.lca_epoch = 0;
-        self.peel_stamp.clear();
         self.peel_epoch = 0;
-        self.blossom_span.clear();
         self.blossom_children_pool.clear();
         self.blossom_edges_pool.clear();
         self.blossom_edges_obs_pool.clear();
@@ -1114,30 +1377,15 @@ impl CsrArena {
         init_tree_id: u32,
     ) -> u32 {
         let id = self.regions_hot.len() as u32;
+        ensure_bounded_push_cap(&mut self.regions_hot, 1);
+        ensure_bounded_push_cap(&mut self.regions_cold, 1);
         self.regions_hot
             .push(RegionHot::new(init_state, init_radius_offset, init_tree_id));
-        self.leaf_node.push(leaf);
+        self.regions_cold
+            .push(RegionCold::new(leaf, init_owned_head));
         if leaf != NONE_U32 {
             self.leaf_blossom_touched.push(0);
         }
-        self.parent_blossom.push(NONE_U32);
-        self.uf_top.push(NONE_U32);
-        self.uf_offset.push(0);
-        self.sub_radius_sum.push(0);
-        self.owned_head.push(init_owned_head);
-        self.match_my_leaf.push(NONE_U32);
-        self.match_peer_leaf.push(NONE_U32);
-        self.match_obs.push(0);
-        self.tree_parent.push(NONE_U32);
-        self.parent_my_leaf.push(NONE_U32);
-        self.parent_peer_leaf.push(NONE_U32);
-        self.parent_obs.push(0);
-        self.tree_next.push(NONE_U32);
-        self.in_tree_list.push(NONE_U32);
-        self.shrink_gen.push(0);
-        self.lca_stamp.push(0);
-        self.peel_stamp.push(0);
-        self.blossom_span.push((0, 0));
         id
     }
 
@@ -1158,9 +1406,9 @@ impl CsrArena {
         if unsafe { self.regions_hot.get_unchecked(ri).state() } < STATE_DEAD {
             return (r, 0);
         }
-        let ut = self.uf_top[ri];
+        let ut = self.regions_cold[ri].uf_top;
         if ut != NONE_U32 && self.regions_hot[ut as usize].state() < STATE_DEAD {
-            return (ut, self.uf_offset[ri]);
+            return (ut, self.regions_cold[ri].uf_offset);
         }
         let mut cur = r;
         let mut total_off = 0i64;
@@ -1171,7 +1419,7 @@ impl CsrArena {
                 break;
             }
             total_off += rh.radius_offset;
-            let p = self.parent_blossom[ci];
+            let p = self.regions_cold[ci].parent_blossom;
             debug_assert!(p != NONE_U32);
             cur = p;
         }
@@ -1180,10 +1428,12 @@ impl CsrArena {
         let mut rem = total_off;
         while walk != top {
             let wi = walk as usize;
-            self.uf_top[wi] = top;
-            self.uf_offset[wi] = rem as i32;
+            let rc = &mut self.regions_cold[wi];
+            rc.uf_top = top;
+            rc.uf_offset = rem as i32;
+            let next_walk = rc.parent_blossom;
             rem -= self.regions_hot[wi].radius_offset;
-            walk = self.parent_blossom[wi];
+            walk = next_walk;
         }
         (top, total_off as i32)
     }
@@ -1194,9 +1444,9 @@ impl CsrArena {
         if self.regions_hot[ri].state() < STATE_DEAD {
             return (r, 0);
         }
-        let ut = self.uf_top[ri];
+        let ut = self.regions_cold[ri].uf_top;
         if ut != NONE_U32 && self.regions_hot[ut as usize].state() < STATE_DEAD {
-            return (ut, self.uf_offset[ri]);
+            return (ut, self.regions_cold[ri].uf_offset);
         }
         let mut cur = r;
         let mut total_off = 0i64;
@@ -1207,7 +1457,7 @@ impl CsrArena {
                 break;
             }
             total_off += rh.radius_offset;
-            let p = self.parent_blossom[ci];
+            let p = self.regions_cold[ci].parent_blossom;
             debug_assert!(p != NONE_U32);
             cur = p;
         }
@@ -1280,26 +1530,28 @@ impl CsrArena {
             STATE_MINUS => cur_r + time,
             _ => cur_r,
         };
-        self.shrink_gen[ri] = (self.shrink_gen[ri].wrapping_add(1)) & GEN_MASK;
+        let rc = &mut self.regions_cold[ri];
+        rc.shrink_gen = (rc.shrink_gen.wrapping_add(1)) & GEN_MASK;
     }
 
     #[inline]
     fn add_to_tree_list(&mut self, tid: u32, r: u32) {
         let ri = r as usize;
-        if self.in_tree_list[ri] == tid {
+        let rc = &mut self.regions_cold[ri];
+        if rc.in_tree_list == tid {
             return;
         }
         let ti = tid as usize;
-        self.tree_next[ri] = self.tree_head[ti];
+        rc.tree_next = self.tree_head[ti];
         self.tree_head[ti] = r;
-        self.in_tree_list[ri] = tid;
+        rc.in_tree_list = tid;
     }
 
     #[inline]
     fn direct_child_containing(&self, blossom: u32, leaf: u32) -> u32 {
         let mut cur = leaf;
         loop {
-            let p = self.parent_blossom[cur as usize];
+            let p = self.regions_cold[cur as usize].parent_blossom;
             debug_assert!(p != NONE_U32);
             if p == blossom {
                 return cur;
@@ -1310,29 +1562,34 @@ impl CsrArena {
 
     #[inline]
     fn tree_parent_top(&mut self, r: u32) -> u32 {
-        let p = self.tree_parent[r as usize];
-        if p == NONE_U32 {
+        let rc = self.regions_cold[r as usize];
+        if rc.tree_parent == NONE_U32 {
             return NONE_U32;
         }
-        let peer_leaf = self.parent_peer_leaf[r as usize];
-        self.resolve_region(peer_leaf).0
+        self.resolve_region(rc.parent_peer_leaf).0
     }
 
     #[inline]
-    fn next_lca_epoch(&mut self) -> u32 {
-        self.lca_epoch = self.lca_epoch.wrapping_add(1);
-        if self.lca_epoch == 0 {
-            self.lca_stamp.fill(0);
-            self.lca_epoch = 1;
+    fn next_lca_epoch_pair(&mut self) -> (u32, u32) {
+        if self.lca_epoch >= u32::MAX - 1 {
+            for rc in &mut self.regions_cold {
+                rc.lca_stamp = 0;
+            }
+            self.lca_epoch = 0;
         }
-        self.lca_epoch
+        let a = self.lca_epoch + 1;
+        let b = self.lca_epoch + 2;
+        self.lca_epoch = b;
+        (a, b)
     }
 
     #[inline]
     fn next_peel_epoch(&mut self) -> u32 {
         self.peel_epoch = self.peel_epoch.wrapping_add(1);
         if self.peel_epoch == 0 {
-            self.peel_stamp.fill(0);
+            for rc in &mut self.regions_cold {
+                rc.peel_stamp = 0;
+            }
             self.peel_epoch = 1;
         }
         self.peel_epoch
@@ -1342,18 +1599,18 @@ impl CsrArena {
     fn region_sample_leaf_node(&self, r: u32) -> u32 {
         let mut cur = r;
         while cur >= self.num_defects {
-            let (s, _l) = self.blossom_span[cur as usize];
+            let (s, _l) = self.regions_cold[cur as usize].blossom_span;
             cur = self.blossom_children_pool[s as usize];
         }
-        self.leaf_node[cur as usize]
+        self.regions_cold[cur as usize].leaf_node
     }
 
     #[inline]
     fn shrink_frozen_leaf_radius_in_place(&mut self, r: u32, new_radius: i64) {
         let ri = r as usize;
-        let leaf_v = self.leaf_node[ri];
+        let leaf_v = self.regions_cold[ri].leaf_node;
         loop {
-            let head = self.owned_head[ri];
+            let head = self.regions_cold[ri].owned_head;
             if head == NONE_U32 || head == leaf_v {
                 break;
             }
@@ -1362,7 +1619,7 @@ impl CsrArena {
                 break;
             }
             let next = self.nodes_cold[hi].vert_next;
-            self.owned_head[ri] = next;
+            self.regions_cold[ri].owned_head = next;
             self.clear_node_ownership(hi);
         }
         self.regions_hot[ri].radius_offset = new_radius;
@@ -1406,7 +1663,7 @@ impl CsrArena {
                 *slot = new_n as u32;
                 new_n += 1;
             } else {
-                debug_assert_eq!(self.owned_head[r], NONE_U32);
+                debug_assert_eq!(self.regions_cold[r].owned_head, NONE_U32);
             }
         }
         debug_assert_eq!(self.dead_blossoms as usize, old_n - new_n);
@@ -1429,7 +1686,8 @@ impl CsrArena {
             let r = n_def + off;
             let new_r = new_r_u32 as usize;
             debug_assert!(new_r <= r);
-            let old_pb = self.parent_blossom[r];
+            let old_rc = self.regions_cold[r];
+            let old_pb = old_rc.parent_blossom;
             let new_pb = if old_pb == NONE_U32 {
                 NONE_U32
             } else {
@@ -1451,26 +1709,8 @@ impl CsrArena {
             }
             rh.set_tree_id(NONE_TREE);
             self.regions_hot[new_r] = rh;
-            self.leaf_node[new_r] = self.leaf_node[r];
-            self.parent_blossom[new_r] = new_pb;
-            self.uf_top[new_r] = NONE_U32;
-            self.uf_offset[new_r] = 0;
-            self.sub_radius_sum[new_r] = self.sub_radius_sum[r];
-            self.owned_head[new_r] = self.owned_head[r];
-            self.match_my_leaf[new_r] = self.match_my_leaf[r];
-            self.match_peer_leaf[new_r] = self.match_peer_leaf[r];
-            self.match_obs[new_r] = self.match_obs[r];
-            self.tree_parent[new_r] = NONE_U32;
-            self.parent_my_leaf[new_r] = NONE_U32;
-            self.parent_peer_leaf[new_r] = NONE_U32;
-            self.parent_obs[new_r] = 0;
-            self.tree_next[new_r] = NONE_U32;
-            self.in_tree_list[new_r] = NONE_U32;
-            self.shrink_gen[new_r] = 0;
-            self.lca_stamp[new_r] = 0;
-            self.peel_stamp[new_r] = 0;
 
-            let (old_start, len) = self.blossom_span[r];
+            let (old_start, len) = old_rc.blossom_span;
             let s = old_start as usize;
             let l = len as usize;
             let dst = pool_write;
@@ -1481,7 +1721,7 @@ impl CsrArena {
                 debug_assert!(new_c != NONE_U32);
                 self.blossom_children_pool[dst + i] = new_c;
                 if (new_c as usize) < n_def {
-                    self.parent_blossom[new_c as usize] = new_r_u32;
+                    self.regions_cold[new_c as usize].parent_blossom = new_r_u32;
                 }
             }
             if dst != s {
@@ -1490,31 +1730,33 @@ impl CsrArena {
                     self.blossom_edges_obs_pool[dst + i] = self.blossom_edges_obs_pool[s + i];
                 }
             }
-            self.blossom_span[new_r] = (dst as u32, len);
+            self.regions_cold[new_r] = RegionCold {
+                sub_radius_sum: old_rc.sub_radius_sum,
+                match_obs: old_rc.match_obs,
+                parent_obs: 0,
+                blossom_span: (dst as u32, len),
+                leaf_node: old_rc.leaf_node,
+                parent_blossom: new_pb,
+                uf_top: NONE_U32,
+                uf_offset: 0,
+                owned_head: old_rc.owned_head,
+                match_my_leaf: old_rc.match_my_leaf,
+                match_peer_leaf: old_rc.match_peer_leaf,
+                tree_parent: NONE_U32,
+                parent_my_leaf: NONE_U32,
+                parent_peer_leaf: NONE_U32,
+                tree_next: NONE_U32,
+                in_tree_list: NONE_U32,
+                shrink_gen: 0,
+                lca_stamp: 0,
+                peel_stamp: 0,
+            };
             pool_write += l;
         }
         debug_assert_eq!(pool_write, self.live_pool_entries);
 
         self.regions_hot.truncate(new_n);
-        self.leaf_node.truncate(new_n);
-        self.parent_blossom.truncate(new_n);
-        self.uf_top.truncate(new_n);
-        self.uf_offset.truncate(new_n);
-        self.sub_radius_sum.truncate(new_n);
-        self.owned_head.truncate(new_n);
-        self.match_my_leaf.truncate(new_n);
-        self.match_peer_leaf.truncate(new_n);
-        self.match_obs.truncate(new_n);
-        self.tree_parent.truncate(new_n);
-        self.parent_my_leaf.truncate(new_n);
-        self.parent_peer_leaf.truncate(new_n);
-        self.parent_obs.truncate(new_n);
-        self.tree_next.truncate(new_n);
-        self.in_tree_list.truncate(new_n);
-        self.shrink_gen.truncate(new_n);
-        self.lca_stamp.truncate(new_n);
-        self.peel_stamp.truncate(new_n);
-        self.blossom_span.truncate(new_n);
+        self.regions_cold.truncate(new_n);
         self.blossom_children_pool.truncate(pool_write);
         self.blossom_edges_pool.truncate(pool_write);
         self.blossom_edges_obs_pool.truncate(pool_write);
@@ -1553,16 +1795,17 @@ impl CsrArena {
         let n_touched_leaves = self.blossom_touched_leaves.len();
         for idx in 0..n_touched_leaves {
             let l = self.blossom_touched_leaves[idx] as usize;
-            self.uf_top[l] = NONE_U32;
-            self.uf_offset[l] = 0;
-            if self.parent_blossom[l] != NONE_U32 {
+            let rc = &mut self.regions_cold[l];
+            rc.uf_top = NONE_U32;
+            rc.uf_offset = 0;
+            if rc.parent_blossom != NONE_U32 {
                 self.regions_hot[l].match_region = NONE_U32;
             }
         }
 
         let mut touched_verts = 0usize;
         for r in n_def..new_n {
-            let mut v = self.owned_head[r];
+            let mut v = self.regions_cold[r].owned_head;
             if v == NONE_U32 {
                 continue;
             }
@@ -1584,7 +1827,7 @@ impl CsrArena {
         for idx in 0..n_touched_leaves {
             let l_u32 = self.blossom_touched_leaves[idx];
             let l = l_u32 as usize;
-            let mut v = self.owned_head[l];
+            let mut v = self.regions_cold[l].owned_head;
             if v != NONE_U32 {
                 let (top, reg_off) = self.resolve_region(l_u32);
                 while v != NONE_U32 {
@@ -1599,7 +1842,7 @@ impl CsrArena {
                     v = self.nodes_cold[vi].vert_next;
                 }
             }
-            if self.parent_blossom[l] != NONE_U32 {
+            if self.regions_cold[l].parent_blossom != NONE_U32 {
                 self.blossom_touched_leaves[write_leaf] = l_u32;
                 write_leaf += 1;
             } else {
@@ -1611,9 +1854,10 @@ impl CsrArena {
 
         #[cfg(debug_assertions)]
         {
+            debug_assert_eq!(self.regions_hot.len(), self.regions_cold.len());
             for r in 0..new_n {
                 debug_assert_ne!(self.regions_hot[r].state(), STATE_DEAD);
-                let pb = self.parent_blossom[r];
+                let pb = self.regions_cold[r].parent_blossom;
                 debug_assert!(pb == NONE_U32 || (pb as usize) < new_n);
                 if pb == NONE_U32 {
                     let m = self.regions_hot[r].match_region;
@@ -1621,7 +1865,7 @@ impl CsrArena {
                         m == NONE_U32 || m == BOUNDARY_SENTINEL || (m as usize) < new_n
                     );
                 }
-                let ut = self.uf_top[r];
+                let ut = self.regions_cold[r].uf_top;
                 debug_assert!(
                     ut == NONE_U32
                         || ((ut as usize) < new_n
@@ -1830,6 +2074,21 @@ impl CsrSolver {
 
     #[doc(hidden)]
     #[inline]
+    pub fn arena_region_capacity(&self) -> usize {
+        self.arena
+            .regions_hot
+            .capacity()
+            .min(self.arena.regions_cold.capacity())
+    }
+
+    #[doc(hidden)]
+    #[inline]
+    pub fn arena_regions_cold_capacity(&self) -> usize {
+        self.arena.regions_cold.capacity()
+    }
+
+    #[doc(hidden)]
+    #[inline]
     pub fn arena_blossom_pool_len(&self) -> usize {
         self.arena.blossom_children_pool.len()
     }
@@ -1913,16 +2172,24 @@ impl CsrSolver {
         self.has_live_solution = false;
     }
 
-    fn run_fresh_solve(&mut self, defects: &[NodeId]) -> Result<CsrSolveStats, WarpError> {
+    fn run_fresh_solve<const RECORD_TIMING: bool>(
+        &mut self,
+        defects: &[NodeId],
+    ) -> Result<CsrSolveStats, WarpError> {
         self.flush_min_inc_dirty();
         self.has_live_solution = false;
-        let stats = run_fresh_solve_with_arena(&self.graph, &self.config, &mut self.arena, defects)?;
+        let stats = run_fresh_solve_with_arena::<RECORD_TIMING>(
+            &self.graph,
+            &self.config,
+            &mut self.arena,
+            defects,
+        )?;
         self.has_live_solution = true;
         Ok(stats)
     }
 
     pub fn solve(&mut self, defects: &[NodeId]) -> Result<CsrMatchingSolution, WarpError> {
-        let stats = self.run_fresh_solve(defects)?;
+        let stats = self.run_fresh_solve::<true>(defects)?;
         let (pairs, total_weight, obs_mask) = extract_matching(&mut self.arena)?;
         let dual_objective_2x = compute_dual_objective_2x(&self.arena);
         let sol = CsrMatchingSolution {
@@ -1945,7 +2212,7 @@ impl CsrSolver {
     }
 
     pub fn solve_weight_and_obs(&mut self, defects: &[NodeId]) -> Result<(u64, u64), WarpError> {
-        let _stats = self.run_fresh_solve(defects)?;
+        let _stats = self.run_fresh_solve::<false>(defects)?;
         let (total_weight, obs_mask) = extract_weight_and_obs(&mut self.arena);
         Ok((total_weight, obs_mask))
     }
@@ -1986,7 +2253,7 @@ impl CsrSolver {
         &mut self,
         defects: &[NodeId],
     ) -> Result<(CsrMatchingSolution, CsrDualCertificate), WarpError> {
-        let stats = self.run_fresh_solve(defects)?;
+        let stats = self.run_fresh_solve::<true>(defects)?;
         let (pairs, total_weight, obs_mask) = extract_matching(&mut self.arena)?;
         let dual_objective_2x = compute_dual_objective_2x(&self.arena);
         let sol = CsrMatchingSolution {
@@ -2101,10 +2368,10 @@ impl CsrSolver {
                                     && ru < n_def
                                     && rv < n_def
                                     && self.arena.regions_hot[ru as usize].match_region == rv
-                                    && self.arena.leaf_node[ru as usize] == u
-                                    && self.arena.leaf_node[rv as usize] == v
-                                    && self.arena.peel_stamp[ru as usize] != epoch
-                                    && self.arena.peel_stamp[rv as usize] != epoch
+                                    && self.arena.regions_cold[ru as usize].leaf_node == u
+                                    && self.arena.regions_cold[rv as usize].leaf_node == v
+                                    && self.arena.regions_cold[ru as usize].peel_stamp != epoch
+                                    && self.arena.regions_cold[rv as usize].peel_stamp != epoch
                                 {
                                     let half = new_w2x_i64 >> 1;
                                     let (new_ru, new_rv) = if half <= ex_u && half <= ex_v {
@@ -2117,8 +2384,8 @@ impl CsrSolver {
                                     self.arena.shrink_frozen_leaf_radius_in_place(ru, new_ru);
                                     self.arena.shrink_frozen_leaf_radius_in_place(rv, new_rv);
                                     let obs = self.graph.edge_obs[eid as usize];
-                                    self.arena.match_obs[ru as usize] = obs;
-                                    self.arena.match_obs[rv as usize] = obs;
+                                    self.arena.regions_cold[ru as usize].match_obs = obs;
+                                    self.arena.regions_cold[rv as usize].match_obs = obs;
                                     wstats.in_place_shrunk_pairs += 1;
                                 } else {
                                     let transferred = if rv == NONE_U32 {
@@ -2224,12 +2491,13 @@ impl CsrSolver {
                             if ru < n_def
                                 && self.arena.regions_hot[ru as usize].match_region
                                     == BOUNDARY_SENTINEL
-                                && self.arena.leaf_node[ru as usize] == u
-                                && self.arena.peel_stamp[ru as usize] != epoch
+                                && self.arena.regions_cold[ru as usize].leaf_node == u
+                                && self.arena.regions_cold[ru as usize].peel_stamp != epoch
                             {
                                 self.arena
                                     .shrink_frozen_leaf_radius_in_place(ru, new_w2x_i64);
-                                self.arena.match_obs[ru as usize] = self.graph.bnd_obs[u as usize];
+                                self.arena.regions_cold[ru as usize].match_obs =
+                                    self.graph.bnd_obs[u as usize];
                                 wstats.in_place_shrunk_pairs += 1;
                             } else if try_dual_transfer_leaf(
                                 &self.graph,
@@ -2265,7 +2533,7 @@ impl CsrSolver {
             let m = self.arena.regions_hot[r as usize].match_region;
             if m != NONE_U32
                 && m != BOUNDARY_SENTINEL
-                && self.arena.peel_stamp[m as usize] != epoch
+                && self.arena.regions_cold[m as usize].peel_stamp != epoch
             {
                 self.arena.kept_mates.push(m);
             }
@@ -2289,19 +2557,22 @@ impl CsrSolver {
             }
             self.arena.regions_hot[mi].match_region = NONE_U32;
             self.arena.regions_hot[mi].set_tree_id(NONE_TREE);
-            self.arena.match_my_leaf[mi] = NONE_U32;
-            self.arena.match_peer_leaf[mi] = NONE_U32;
-            self.arena.match_obs[mi] = 0;
-            self.arena.tree_parent[mi] = NONE_U32;
+            {
+                let rc = &mut self.arena.regions_cold[mi];
+                rc.match_my_leaf = NONE_U32;
+                rc.match_peer_leaf = NONE_U32;
+                rc.match_obs = 0;
+                rc.tree_parent = NONE_U32;
+            }
 
             let sample_v = self.arena.region_sample_leaf_node(m);
             let parity = self.arena.vertex_excess(sample_v, 0) & 1;
             if parity != 0 {
                 if self.arena.regions_hot[mi].radius_offset >= 1 {
-                    let leaf_v = self.arena.leaf_node[mi];
+                    let leaf_v = self.arena.regions_cold[mi].leaf_node;
                     let cur_rad = self.arena.regions_hot[mi].radius_offset;
                     loop {
-                        let head = self.arena.owned_head[mi];
+                        let head = self.arena.regions_cold[mi].owned_head;
                         if head == NONE_U32
                             || head == leaf_v
                             || i64::from(self.arena.nodes_cold[head as usize].base_excess)
@@ -2311,7 +2582,7 @@ impl CsrSolver {
                             break;
                         }
                         let hi = head as usize;
-                        self.arena.owned_head[mi] = self.arena.nodes_cold[hi].vert_next;
+                        self.arena.regions_cold[mi].owned_head = self.arena.nodes_cold[hi].vert_next;
                         self.arena.clear_node_ownership(hi);
                     }
                     self.arena.regions_hot[mi].radius_offset -= 1;
@@ -2331,20 +2602,23 @@ impl CsrSolver {
         for idx in 0..n_rel {
             let leaf = self.arena.released_leaves[idx];
             let li = leaf as usize;
-            let d = self.arena.leaf_node[li];
+            let d = self.arena.regions_cold[li].leaf_node;
             let di = d as usize;
-            self.arena.parent_blossom[li] = NONE_U32;
-            self.arena.uf_top[li] = NONE_U32;
-            self.arena.uf_offset[li] = 0;
-            self.arena.sub_radius_sum[li] = 0;
             self.arena.regions_hot[li] = RegionHot::new(STATE_PLUS, 0, NONE_TREE);
-            self.arena.owned_head[li] = d;
-            self.arena.match_my_leaf[li] = NONE_U32;
-            self.arena.match_peer_leaf[li] = NONE_U32;
-            self.arena.match_obs[li] = 0;
-            self.arena.tree_parent[li] = NONE_U32;
-            self.arena.in_tree_list[li] = NONE_U32;
-            self.arena.tree_next[li] = NONE_U32;
+            {
+                let rc = &mut self.arena.regions_cold[li];
+                rc.parent_blossom = NONE_U32;
+                rc.uf_top = NONE_U32;
+                rc.uf_offset = 0;
+                rc.sub_radius_sum = 0;
+                rc.owned_head = d;
+                rc.match_my_leaf = NONE_U32;
+                rc.match_peer_leaf = NONE_U32;
+                rc.match_obs = 0;
+                rc.tree_parent = NONE_U32;
+                rc.in_tree_list = NONE_U32;
+                rc.tree_next = NONE_U32;
+            }
             self.arena.nodes_hot[di] = NodeHot {
                 top_owner: leaf,
                 frozen_excess: 0,
@@ -2399,7 +2673,7 @@ impl CsrSolver {
             if self.arena.regions_hot[root as usize].state() != STATE_PLUS {
                 continue;
             }
-            let u = self.arena.leaf_node[root as usize];
+            let u = self.arena.regions_cold[root as usize].leaf_node;
             schedule_outgoing_vertex(&self.graph, &mut self.arena, u, 0);
         }
         for idx in 0..n_ret_mates {
@@ -2599,13 +2873,17 @@ fn extract_bitpacked_defects(
     Ok(())
 }
 
-fn run_fresh_solve_with_arena(
+fn run_fresh_solve_with_arena<const RECORD_TIMING: bool>(
     graph: &CsrGraph,
     config: &CsrSolverConfig,
     arena: &mut CsrArena,
     defects: &[NodeId],
 ) -> Result<CsrSolveStats, WarpError> {
-    let start_instant = Instant::now();
+    let start_instant = if RECORD_TIMING {
+        Some(Instant::now())
+    } else {
+        None
+    };
     arena.clear_previous_solve();
 
     let n_nodes = graph.num_nodes;
@@ -2624,8 +2902,18 @@ fn run_fresh_solve_with_arena(
     };
 
     if n_def == 0 {
-        stats.elapsed_ns = start_instant.elapsed().as_nanos() as u64;
+        if let Some(t0) = start_instant {
+            stats.elapsed_ns = t0.elapsed().as_nanos() as u64;
+        }
         return Ok(stats);
+    }
+
+    let region_cap = n_def.saturating_add(n_def / 8);
+    arena.reserve_regions(region_cap);
+    if arena.leaf_blossom_touched.capacity() < n_def {
+        arena
+            .leaf_blossom_touched
+            .reserve_exact(n_def - arena.leaf_blossom_touched.len());
     }
 
     for (idx, &d) in defects.iter().enumerate() {
@@ -2661,6 +2949,23 @@ fn run_fresh_solve_with_arena(
         stats.prematched_boundary = p_bnd;
     }
 
+    let mut unmatched_count = 0usize;
+    for r in 0..n_def {
+        if arena.regions_hot[r].match_region == NONE_U32 {
+            unmatched_count += 1;
+        }
+    }
+    if arena.tree_root_region.capacity() < unmatched_count {
+        arena
+            .tree_root_region
+            .reserve_exact(unmatched_count - arena.tree_root_region.len());
+    }
+    if arena.tree_head.capacity() < unmatched_count {
+        arena
+            .tree_head
+            .reserve_exact(unmatched_count - arena.tree_head.len());
+    }
+
     let mut unmatched_trees = 0u32;
     for r in 0..(n_def as u32) {
         if arena.regions_hot[r as usize].match_region == NONE_U32 {
@@ -2675,13 +2980,15 @@ fn run_fresh_solve_with_arena(
 
     for r in 0..(n_def as u32) {
         if arena.regions_hot[r as usize].state() == STATE_PLUS {
-            let u = arena.leaf_node[r as usize];
+            let u = arena.regions_cold[r as usize].leaf_node;
             schedule_outgoing_vertex(graph, arena, u, 0);
         }
     }
 
     run_blossom_loop(graph, arena, unmatched_trees, &mut stats)?;
-    stats.elapsed_ns = start_instant.elapsed().as_nanos() as u64;
+    if let Some(t0) = start_instant {
+        stats.elapsed_ns = t0.elapsed().as_nanos() as u64;
+    }
     Ok(stats)
 }
 
@@ -2694,15 +3001,15 @@ fn solve_weight_and_obs_bitpacked_with_arena(
     packed: &[u8],
 ) -> Result<(u64, u64), WarpError> {
     extract_bitpacked_defects(graph.num_nodes as usize, packed, scratch)?;
-    let _stats = run_fresh_solve_with_arena(graph, config, arena, scratch)?;
+    let _stats = run_fresh_solve_with_arena::<false>(graph, config, arena, scratch)?;
     Ok(extract_weight_and_obs(arena))
 }
 
 #[inline]
 fn mark_peel_region(arena: &mut CsrArena, r: u32, epoch: u32) {
     let ri = r as usize;
-    if arena.peel_stamp[ri] != epoch {
-        arena.peel_stamp[ri] = epoch;
+    if arena.regions_cold[ri].peel_stamp != epoch {
+        arena.regions_cold[ri].peel_stamp = epoch;
         arena.peel_list.push(r);
     }
 }
@@ -2720,9 +3027,10 @@ fn try_dual_transfer_leaf(
         return false;
     }
     let rui = ru as usize;
-    if arena.peel_stamp[rui] == epoch
-        || arena.leaf_node[rui] != u
-        || arena.owned_head[rui] != u
+    let ru_cold = arena.regions_cold[rui];
+    if ru_cold.peel_stamp == epoch
+        || ru_cold.leaf_node != u
+        || ru_cold.owned_head != u
         || arena.nodes_cold[u as usize].vert_next != NONE_U32
     {
         return false;
@@ -2732,9 +3040,10 @@ fn try_dual_transfer_leaf(
         return false;
     }
     let mi = mate as usize;
-    let m_node = arena.leaf_node[mi];
-    if arena.peel_stamp[mi] == epoch
-        || arena.owned_head[mi] != m_node
+    let m_cold = arena.regions_cold[mi];
+    let m_node = m_cold.leaf_node;
+    if m_cold.peel_stamp == epoch
+        || m_cold.owned_head != m_node
         || arena.nodes_cold[m_node as usize].vert_next != NONE_U32
     {
         return false;
@@ -2809,7 +3118,7 @@ fn prematch_released_leaves(graph: &CsrGraph, arena: &mut CsrArena, n_rel: usize
         if arena.regions_hot[r as usize].match_region != NONE_U32 {
             continue;
         }
-        let u = arena.leaf_node[r as usize];
+        let u = arena.regions_cold[r as usize].leaf_node;
         let ui = u as usize;
         let lo = graph.row_ptr[ui] as usize;
         let hi = graph.row_ptr[ui + 1] as usize;
@@ -2825,13 +3134,16 @@ fn prematch_released_leaves(graph: &CsrGraph, arena: &mut CsrArena, n_rel: usize
             let to = e.to();
             let ti = to as usize;
             let vr = arena.nodes_cold[ti].defect_region;
-            if vr != NONE_U32 && vr != r && arena.parent_blossom[vr as usize] == NONE_U32 {
+            if vr != NONE_U32
+                && vr != r
+                && arena.regions_cold[vr as usize].parent_blossom == NONE_U32
+            {
                 let rh = arena.regions_hot[vr as usize];
                 if arena.nodes_cold[ti].owner == vr
                     && rh.state() == STATE_PLUS
                     && rh.match_region == NONE_U32
                     && rh.radius_offset == 0
-                    && arena.owned_head[vr as usize] == to
+                    && arena.regions_cold[vr as usize].owned_head == to
                     && arena.nodes_cold[ti].vert_next == NONE_U32
                     && e.w_2x < best_w2
                 {
@@ -2858,16 +3170,16 @@ fn dissolve_top_region(arena: &mut CsrArena, root_r: u32) {
     arena.dfs_stack.push(root_r);
     while let Some(sub) = arena.dfs_stack.pop() {
         let si = sub as usize;
-        let mut v = arena.owned_head[si];
+        let mut v = arena.regions_cold[si].owned_head;
         while v != NONE_U32 {
             let vi = v as usize;
             let next = arena.nodes_cold[vi].vert_next;
             arena.clear_node_ownership(vi);
             v = next;
         }
-        arena.owned_head[si] = NONE_U32;
+        arena.regions_cold[si].owned_head = NONE_U32;
         if sub >= arena.num_defects {
-            let (start, len) = arena.blossom_span[si];
+            let (start, len) = arena.regions_cold[si].blossom_span;
             if arena.regions_hot[si].state() != STATE_DEAD {
                 let span_len = len as usize;
                 arena.dead_blossoms += 1;
@@ -2875,14 +3187,17 @@ fn dissolve_top_region(arena: &mut CsrArena, root_r: u32) {
                 arena.live_pool_entries = arena.live_pool_entries.saturating_sub(span_len);
             }
             arena.regions_hot[si] = RegionHot::new(STATE_DEAD, 0, NONE_TREE);
-            arena.parent_blossom[si] = NONE_U32;
-            arena.uf_top[si] = NONE_U32;
-            arena.uf_offset[si] = 0;
-            arena.sub_radius_sum[si] = 0;
-            arena.match_my_leaf[si] = NONE_U32;
-            arena.match_peer_leaf[si] = NONE_U32;
-            arena.match_obs[si] = 0;
-            arena.tree_parent[si] = NONE_U32;
+            {
+                let rc = &mut arena.regions_cold[si];
+                rc.parent_blossom = NONE_U32;
+                rc.uf_top = NONE_U32;
+                rc.uf_offset = 0;
+                rc.sub_radius_sum = 0;
+                rc.match_my_leaf = NONE_U32;
+                rc.match_peer_leaf = NONE_U32;
+                rc.match_obs = 0;
+                rc.tree_parent = NONE_U32;
+            }
             let s = start as usize;
             let l = len as usize;
             for i in 0..l {
@@ -2910,6 +3225,7 @@ fn can_prematch_pair_dual_feasible(
     if half_w > i64::from(min_u) || half_w > i64::from(min_v) {
         return false;
     }
+    let w_2x_pair = half_w << 1;
     if check_u_neighbors {
         let lo_u = unsafe { *graph.row_ptr.get_unchecked(ui) } as usize;
         let hi_u = unsafe { *graph.row_ptr.get_unchecked(ui + 1) } as usize;
@@ -2917,9 +3233,13 @@ fn can_prematch_pair_dual_feasible(
             let e = unsafe { *graph.adj.get_unchecked(slot) };
             let to = e.to();
             if to == v {
+                if w_2x_pair > i64::from(e.w_2x) {
+                    return false;
+                }
                 continue;
             }
-            let rx = unsafe { arena.nodes_cold.get_unchecked(to as usize).defect_region };
+            let rx = unsafe { arena.nodes_hot.get_unchecked(to as usize).top_owner };
+            debug_assert_eq!(rx, arena.nodes_cold[to as usize].defect_region);
             if rx != NONE_U32 {
                 let rh = unsafe { *arena.regions_hot.get_unchecked(rx as usize) };
                 if rh.state() == STATE_FROZEN && half_w + rh.radius_offset > i64::from(e.w_2x) {
@@ -2934,9 +3254,13 @@ fn can_prematch_pair_dual_feasible(
         let e = unsafe { *graph.adj.get_unchecked(slot) };
         let to = e.to();
         if to == u {
+            if w_2x_pair > i64::from(e.w_2x) {
+                return false;
+            }
             continue;
         }
-        let rx = unsafe { arena.nodes_cold.get_unchecked(to as usize).defect_region };
+        let rx = unsafe { arena.nodes_hot.get_unchecked(to as usize).top_owner };
+        debug_assert_eq!(rx, arena.nodes_cold[to as usize].defect_region);
         if rx != NONE_U32 {
             let rh = unsafe { *arena.regions_hot.get_unchecked(rx as usize) };
             if rh.state() == STATE_FROZEN && half_w + rh.radius_offset > i64::from(e.w_2x) {
@@ -2951,12 +3275,13 @@ fn prematch_csr(graph: &CsrGraph, arena: &mut CsrArena) -> (u32, u32) {
     let n_def = arena.num_defects as usize;
     let mut paired = 0u32;
     let mut bnd_paired = 0u32;
+    arena.requeue_regions.clear();
 
     for r in 0..n_def {
         if unsafe { arena.regions_hot.get_unchecked(r).match_region } != NONE_U32 {
             continue;
         }
-        let u = unsafe { *arena.leaf_node.get_unchecked(r) };
+        let u = unsafe { arena.regions_cold.get_unchecked(r).leaf_node };
         let ui = u as usize;
         let lo = unsafe { *graph.row_ptr.get_unchecked(ui) } as usize;
         let hi = unsafe { *graph.row_ptr.get_unchecked(ui + 1) } as usize;
@@ -2973,7 +3298,8 @@ fn prematch_csr(graph: &CsrGraph, arena: &mut CsrArena) -> (u32, u32) {
         for slot in lo..hi {
             let e = unsafe { *graph.adj.get_unchecked(slot) };
             let to = e.to();
-            let vr = unsafe { arena.nodes_cold.get_unchecked(to as usize).defect_region };
+            let vr = unsafe { arena.nodes_hot.get_unchecked(to as usize).top_owner };
+            debug_assert_eq!(vr, arena.nodes_cold[to as usize].defect_region);
             if vr != NONE_U32 {
                 def_deg += 1;
                 if unsafe { arena.regions_hot.get_unchecked(vr as usize).match_region } == NONE_U32
@@ -2996,33 +3322,41 @@ fn prematch_csr(graph: &CsrGraph, arena: &mut CsrArena) -> (u32, u32) {
                 rh.radius_offset = i64::from(bw2);
                 rh.match_region = BOUNDARY_SENTINEL;
                 rh.set_tree_id(NONE_TREE);
-                arena.match_my_leaf[r] = r as u32;
-                arena.match_peer_leaf[r] = NONE_U32;
-                arena.match_obs[r] = graph.bnd_obs[ui];
+                let rc = &mut arena.regions_cold[r];
+                rc.match_my_leaf = r as u32;
+                rc.match_peer_leaf = NONE_U32;
+                rc.match_obs = graph.bnd_obs[ui];
                 bnd_paired += 1;
             }
-        } else if def_deg == 1 && best_vr != NONE_U32 {
-            let half_w = i64::from(best_w2 >> 1);
-            if can_prematch_pair_dual_feasible(graph, arena, u, best_v, half_w, false) {
-                let obs = graph.slot_obs(best_entry, best_slot);
-                freeze_prematched_pair(arena, r as u32, best_vr, half_w, obs);
-                paired += 1;
+        } else if def_deg == 1 {
+            if best_vr != NONE_U32 {
+                let half_w = i64::from(best_w2 >> 1);
+                if can_prematch_pair_dual_feasible(graph, arena, u, best_v, half_w, false) {
+                    let obs = graph.slot_obs(best_entry, best_slot);
+                    freeze_prematched_pair(arena, r as u32, best_vr, half_w, obs);
+                    paired += 1;
+                }
             }
+        } else if best_vr != NONE_U32 {
+            arena.requeue_regions.push(r as u32);
         }
     }
 
-    for r in 0..n_def {
+    let n_pass2 = arena.requeue_regions.len();
+    for idx in 0..n_pass2 {
+        let r = unsafe { *arena.requeue_regions.get_unchecked(idx) } as usize;
         if unsafe { arena.regions_hot.get_unchecked(r).match_region } != NONE_U32 {
             continue;
         }
-        let u = unsafe { *arena.leaf_node.get_unchecked(r) };
+        let u = unsafe { arena.regions_cold.get_unchecked(r).leaf_node };
         let ui = u as usize;
         let lo = unsafe { *graph.row_ptr.get_unchecked(ui) } as usize;
         let hi = unsafe { *graph.row_ptr.get_unchecked(ui + 1) } as usize;
         for slot in lo..hi {
             let e = unsafe { *graph.adj.get_unchecked(slot) };
             let to = e.to();
-            let vr = unsafe { arena.nodes_cold.get_unchecked(to as usize).defect_region };
+            let vr = unsafe { arena.nodes_hot.get_unchecked(to as usize).top_owner };
+            debug_assert_eq!(vr, arena.nodes_cold[to as usize].defect_region);
             if vr != NONE_U32
                 && unsafe { arena.regions_hot.get_unchecked(vr as usize).match_region } == NONE_U32
             {
@@ -3036,6 +3370,7 @@ fn prematch_csr(graph: &CsrGraph, arena: &mut CsrArena) -> (u32, u32) {
             }
         }
     }
+    arena.requeue_regions.clear();
 
     (paired, bnd_paired)
 }
@@ -3054,12 +3389,18 @@ fn freeze_prematched_pair(arena: &mut CsrArena, r1: u32, r2: u32, half_w: i64, o
         match_region: r1,
         tree_and_state: ((STATE_FROZEN as u32) << STATE_SHIFT) | NONE_TREE,
     };
-    arena.match_my_leaf[i1] = r1;
-    arena.match_peer_leaf[i1] = r2;
-    arena.match_obs[i1] = obs;
-    arena.match_my_leaf[i2] = r2;
-    arena.match_peer_leaf[i2] = r1;
-    arena.match_obs[i2] = obs;
+    {
+        let rc1 = &mut arena.regions_cold[i1];
+        rc1.match_my_leaf = r1;
+        rc1.match_peer_leaf = r2;
+        rc1.match_obs = obs;
+    }
+    {
+        let rc2 = &mut arena.regions_cold[i2];
+        rc2.match_my_leaf = r2;
+        rc2.match_peer_leaf = r1;
+        rc2.match_obs = obs;
+    }
 }
 
 fn run_blossom_loop(
@@ -3206,13 +3547,13 @@ fn schedule_region_as_plus(graph: &CsrGraph, arena: &mut CsrArena, root_r: u32, 
     arena.dfs_stack.clear();
     arena.dfs_stack.push(root_r);
     while let Some(r) = arena.dfs_stack.pop() {
-        let mut v = arena.owned_head[r as usize];
+        let mut v = arena.regions_cold[r as usize].owned_head;
         while v != NONE_U32 {
             schedule_outgoing_vertex(graph, arena, v, time);
             v = arena.nodes_cold[v as usize].vert_next;
         }
         if r >= arena.num_defects {
-            let (start, len) = arena.blossom_span[r as usize];
+            let (start, len) = arena.regions_cold[r as usize].blossom_span;
             let s = start as usize;
             let l = len as usize;
             for i in 0..l {
@@ -3232,7 +3573,7 @@ fn notify_plus_neighbors_of_frozen_region(
     arena.dfs_stack.clear();
     arena.dfs_stack.push(root_r);
     while let Some(r) = arena.dfs_stack.pop() {
-        let mut v = arena.owned_head[r as usize];
+        let mut v = arena.regions_cold[r as usize].owned_head;
         while v != NONE_U32 {
             let vi = v as usize;
             let (_rv, fe_v) = arena.resolve_vertex(v);
@@ -3259,7 +3600,7 @@ fn notify_plus_neighbors_of_frozen_region(
             v = arena.nodes_cold[vi].vert_next;
         }
         if r >= arena.num_defects {
-            let (start, len) = arena.blossom_span[r as usize];
+            let (start, len) = arena.regions_cold[r as usize].blossom_span;
             let s = start as usize;
             let l = len as usize;
             for i in 0..l {
@@ -3273,15 +3614,16 @@ fn notify_plus_neighbors_of_frozen_region(
 fn schedule_shrink_event(arena: &mut CsrArena, r: u32, time: i64) {
     let ri = r as usize;
     debug_assert_eq!(arena.regions_hot[ri].state(), STATE_MINUS);
-    let head = arena.owned_head[ri];
+    let rc = arena.regions_cold[ri];
+    let head = rc.owned_head;
     let cur_r = arena.current_radius(r, time);
-    let dt = if head != NONE_U32 && head != arena.leaf_node[ri] {
+    let dt = if head != NONE_U32 && head != rc.leaf_node {
         i64::from(arena.nodes_cold[head as usize].base_excess) + cur_r
     } else {
         cur_r
     };
     debug_assert!(dt >= 0);
-    let gen = arena.shrink_gen[ri];
+    let gen = rc.shrink_gen;
     arena
         .event_queue
         .push_shrink((time + dt) as u64, pack_shrink_event(r, gen));
@@ -3296,21 +3638,22 @@ fn handle_shrink_event(
 ) -> Result<(), WarpError> {
     let (r, gen) = unpack_shrink_event(packed);
     let ri = r as usize;
-    if arena.shrink_gen[ri] != gen
+    let rc = arena.regions_cold[ri];
+    if rc.shrink_gen != gen
         || arena.regions_hot[ri].state() != STATE_MINUS
-        || arena.parent_blossom[ri] != NONE_U32
+        || rc.parent_blossom != NONE_U32
     {
         return Ok(());
     }
 
-    let head = arena.owned_head[ri];
-    if head != NONE_U32 && head != arena.leaf_node[ri] {
+    let head = rc.owned_head;
+    if head != NONE_U32 && head != rc.leaf_node {
         let hi = head as usize;
         debug_assert_eq!(
             i64::from(arena.nodes_cold[hi].base_excess) + arena.current_radius(r, time),
             0
         );
-        arena.owned_head[ri] = arena.nodes_cold[hi].vert_next;
+        arena.regions_cold[ri].owned_head = arena.nodes_cold[hi].vert_next;
         arena.clear_node_ownership(hi);
 
         let lo = unsafe { *graph.row_ptr.get_unchecked(hi) } as usize;
@@ -3333,7 +3676,8 @@ fn handle_shrink_event(
             }
         }
 
-        arena.shrink_gen[ri] = (arena.shrink_gen[ri].wrapping_add(1)) & GEN_MASK;
+        let rc_mut = &mut arena.regions_cold[ri];
+        rc_mut.shrink_gen = (rc_mut.shrink_gen.wrapping_add(1)) & GEN_MASK;
         schedule_shrink_event(arena, r, time);
         return Ok(());
     }
@@ -3345,9 +3689,9 @@ fn handle_shrink_event(
     } else {
         let u_reg = arena.regions_hot[ri].match_region;
         let w_reg = arena.tree_parent_top(r);
-        let leaf_u = arena.match_peer_leaf[ri];
-        let leaf_w = arena.parent_peer_leaf[ri];
-        let closing_obs = arena.match_obs[ri] ^ arena.parent_obs[ri];
+        let leaf_u = rc.match_peer_leaf;
+        let leaf_w = rc.parent_peer_leaf;
+        let closing_obs = rc.match_obs ^ rc.parent_obs;
         shrink_blossom(graph, arena, u_reg, w_reg, leaf_u, leaf_w, closing_obs, time)?;
         stats.blossoms_created += 1;
     }
@@ -3435,10 +3779,10 @@ fn handle_edge_event(
             vc.base_excess = neg_cur_r;
             vc.source_leaf = u_cold.source_leaf;
             vc.pred_obs = u_cold.pred_obs ^ obs;
-            vc.vert_next = arena.owned_head[ru as usize];
+            vc.vert_next = arena.regions_cold[ru as usize].owned_head;
             vc.next_adj_slot = NONE_U32;
         }
-        arena.owned_head[ru as usize] = v;
+        arena.regions_cold[ru as usize].owned_head = v;
         schedule_outgoing_vertex(graph, arena, v, time);
         if is_cursor_slot {
             advance_vertex_cursor(graph, arena, u, ex_u, time);
@@ -3548,19 +3892,25 @@ fn grow_tree(
     let mi = mate_r as usize;
 
     arena.regions_hot[fi].set_tree_id(tid);
-    arena.tree_parent[fi] = plus_r;
-    arena.parent_my_leaf[fi] = frozen_leaf;
-    arena.parent_peer_leaf[fi] = plus_leaf;
-    arena.parent_obs[fi] = bridge_obs;
+    {
+        let rc = &mut arena.regions_cold[fi];
+        rc.tree_parent = plus_r;
+        rc.parent_my_leaf = frozen_leaf;
+        rc.parent_peer_leaf = plus_leaf;
+        rc.parent_obs = bridge_obs;
+    }
     arena.set_region_state(frozen_r, STATE_MINUS, time);
     arena.add_to_tree_list(tid, frozen_r);
     schedule_shrink_event(arena, frozen_r, time);
 
     arena.regions_hot[mi].set_tree_id(tid);
-    arena.tree_parent[mi] = frozen_r;
-    arena.parent_my_leaf[mi] = arena.match_my_leaf[mi];
-    arena.parent_peer_leaf[mi] = arena.match_peer_leaf[mi];
-    arena.parent_obs[mi] = arena.match_obs[mi];
+    {
+        let rc = &mut arena.regions_cold[mi];
+        rc.tree_parent = frozen_r;
+        rc.parent_my_leaf = rc.match_my_leaf;
+        rc.parent_peer_leaf = rc.match_peer_leaf;
+        rc.parent_obs = rc.match_obs;
+    }
     arena.set_region_state(mate_r, STATE_PLUS, time);
     arena.add_to_tree_list(tid, mate_r);
     schedule_region_as_plus(graph, arena, mate_r, time);
@@ -3575,7 +3925,7 @@ fn rebase_blossom(arena: &mut CsrArena, root_b: u32, root_leaf: u32) {
             continue;
         }
         let target_child = arena.direct_child_containing(b, new_base_leaf);
-        let (start, len) = arena.blossom_span[b as usize];
+        let (start, len) = arena.regions_cold[b as usize].blossom_span;
         let s = start as usize;
         let l = len as usize;
         let mut j = 0usize;
@@ -3629,9 +3979,12 @@ fn augment_tree_path(
         let ci = cur as usize;
         let old_mate = arena.regions_hot[ci].match_region;
         arena.regions_hot[ci].match_region = new_mate;
-        arena.match_my_leaf[ci] = my_leaf;
-        arena.match_peer_leaf[ci] = peer_leaf;
-        arena.match_obs[ci] = obs;
+        {
+            let rc = &mut arena.regions_cold[ci];
+            rc.match_my_leaf = my_leaf;
+            rc.match_peer_leaf = peer_leaf;
+            rc.match_obs = obs;
+        }
         rebase_blossom(arena, cur, my_leaf);
 
         if old_mate == NONE_U32 {
@@ -3639,13 +3992,17 @@ fn augment_tree_path(
         }
         let oi = old_mate as usize;
         let next_plus = arena.tree_parent_top(old_mate);
-        let om_leaf = arena.parent_my_leaf[oi];
-        let np_leaf = arena.parent_peer_leaf[oi];
-        let om_obs = arena.parent_obs[oi];
+        let (om_leaf, np_leaf, om_obs) = {
+            let rc = &mut arena.regions_cold[oi];
+            let om_leaf = rc.parent_my_leaf;
+            let np_leaf = rc.parent_peer_leaf;
+            let om_obs = rc.parent_obs;
+            rc.match_my_leaf = om_leaf;
+            rc.match_peer_leaf = np_leaf;
+            rc.match_obs = om_obs;
+            (om_leaf, np_leaf, om_obs)
+        };
         arena.regions_hot[oi].match_region = next_plus;
-        arena.match_my_leaf[oi] = om_leaf;
-        arena.match_peer_leaf[oi] = np_leaf;
-        arena.match_obs[oi] = om_obs;
         rebase_blossom(arena, old_mate, om_leaf);
 
         new_mate = old_mate;
@@ -3664,12 +4021,16 @@ fn freeze_tree_regions(arena: &mut CsrArena, tid: u32, time: i64, collect_requeu
 
     while cur != NONE_U32 {
         let ci = cur as usize;
-        let next = arena.tree_next[ci];
-        arena.tree_next[ci] = NONE_U32;
-        arena.in_tree_list[ci] = NONE_U32;
+        let (next, pb) = {
+            let rc = &mut arena.regions_cold[ci];
+            let next = rc.tree_next;
+            rc.tree_next = NONE_U32;
+            rc.in_tree_list = NONE_U32;
+            rc.tree_parent = NONE_U32;
+            (next, rc.parent_blossom)
+        };
         arena.regions_hot[ci].set_tree_id(NONE_TREE);
-        arena.tree_parent[ci] = NONE_U32;
-        if arena.parent_blossom[ci] == NONE_U32 && arena.regions_hot[ci].state() != STATE_DEAD {
+        if pb == NONE_U32 && arena.regions_hot[ci].state() != STATE_DEAD {
             arena.set_region_state(cur, STATE_FROZEN, time);
             if collect_requeue {
                 arena.requeue_regions.push(cur);
@@ -3744,9 +4105,12 @@ fn augment_into_boundary_matched(
     let tid1 = arena.regions_hot[r1 as usize].tree_id();
     let vi = rv as usize;
     arena.regions_hot[vi].match_region = r1;
-    arena.match_my_leaf[vi] = leaf_v;
-    arena.match_peer_leaf[vi] = leaf1;
-    arena.match_obs[vi] = bridge_obs;
+    {
+        let rc = &mut arena.regions_cold[vi];
+        rc.match_my_leaf = leaf_v;
+        rc.match_peer_leaf = leaf1;
+        rc.match_obs = bridge_obs;
+    }
     rebase_blossom(arena, rv, leaf_v);
     augment_tree_path(arena, r1, rv, leaf1, leaf_v, bridge_obs);
     arena.requeue_regions.clear();
@@ -3770,17 +4134,28 @@ fn shrink_blossom(
     let tid = arena.regions_hot[r1 as usize].tree_id();
     debug_assert_eq!(tid, arena.regions_hot[r2 as usize].tree_id());
 
-    let epoch = arena.next_lca_epoch();
-    let mut cur = r1;
-    while cur != NONE_U32 {
-        arena.lca_stamp[cur as usize] = epoch;
-        cur = arena.tree_parent_top(cur);
-    }
-    let mut lca = r2;
-    while arena.lca_stamp[lca as usize] != epoch {
-        lca = arena.tree_parent_top(lca);
-        debug_assert!(lca != NONE_U32);
-    }
+    let (epoch_a, epoch_b) = arena.next_lca_epoch_pair();
+    let mut cur_a = r1;
+    let mut cur_b = r2;
+    let lca = loop {
+        if cur_a != NONE_U32 {
+            let ai = cur_a as usize;
+            if arena.regions_cold[ai].lca_stamp == epoch_b {
+                break cur_a;
+            }
+            arena.regions_cold[ai].lca_stamp = epoch_a;
+            cur_a = arena.tree_parent_top(cur_a);
+        }
+        if cur_b != NONE_U32 {
+            let bi = cur_b as usize;
+            if arena.regions_cold[bi].lca_stamp == epoch_a {
+                break cur_b;
+            }
+            arena.regions_cold[bi].lca_stamp = epoch_b;
+            cur_b = arena.tree_parent_top(cur_b);
+        }
+        debug_assert!(cur_a != NONE_U32 || cur_b != NONE_U32);
+    };
 
     arena.path_a.clear();
     let mut cur = r1;
@@ -3806,11 +4181,11 @@ fn shrink_blossom(
         let c = arena.path_a[i];
         arena.new_children.push(c);
         if i + 1 < pa_len {
-            let next = arena.path_a[i + 1] as usize;
+            let next_rc = arena.regions_cold[arena.path_a[i + 1] as usize];
             arena
                 .new_edges
-                .push((arena.parent_peer_leaf[next], arena.parent_my_leaf[next]));
-            arena.new_edges_obs.push(arena.parent_obs[next]);
+                .push((next_rc.parent_peer_leaf, next_rc.parent_my_leaf));
+            arena.new_edges_obs.push(next_rc.parent_obs);
         } else {
             arena.new_edges.push((leaf1, leaf2));
             arena.new_edges_obs.push(closing_obs);
@@ -3819,12 +4194,12 @@ fn shrink_blossom(
     let pb_len = arena.path_b.len();
     for i in 0..pb_len {
         let c = arena.path_b[i];
-        let ci = c as usize;
+        let rc = arena.regions_cold[c as usize];
         arena.new_children.push(c);
         arena
             .new_edges
-            .push((arena.parent_my_leaf[ci], arena.parent_peer_leaf[ci]));
-        arena.new_edges_obs.push(arena.parent_obs[ci]);
+            .push((rc.parent_my_leaf, rc.parent_peer_leaf));
+        arena.new_edges_obs.push(rc.parent_obs);
     }
 
     let cycle_len = arena.new_children.len();
@@ -3835,7 +4210,7 @@ fn shrink_blossom(
         let c = arena.new_children[i];
         let ci = c as usize;
         let r_c = arena.current_radius(c, time);
-        let sub_c = arena.sub_radius_sum[ci] + r_c;
+        let sub_c = arena.regions_cold[ci].sub_radius_sum + r_c;
         if sub_c < 0 || sub_c > i64::from(i32::MAX) {
             return Err(WarpError::WeightOverflow);
         }
@@ -3846,27 +4221,35 @@ fn shrink_blossom(
 
     let b = arena.push_region(NONE_U32, STATE_PLUS, -time, NONE_U32, tid);
     let bi = b as usize;
-    arena.sub_radius_sum[bi] = max_sub;
 
     let pool_start = arena.blossom_children_pool.len() as u32;
+    ensure_bounded_push_cap(&mut arena.blossom_children_pool, cycle_len);
+    ensure_bounded_push_cap(&mut arena.blossom_edges_pool, cycle_len);
+    ensure_bounded_push_cap(&mut arena.blossom_edges_obs_pool, cycle_len);
     for i in 0..cycle_len {
         arena.blossom_children_pool.push(arena.new_children[i]);
         arena.blossom_edges_pool.push(arena.new_edges[i]);
         arena.blossom_edges_obs_pool.push(arena.new_edges_obs[i]);
     }
-    arena.blossom_span[bi] = (pool_start, cycle_len as u32);
     arena.live_pool_entries += cycle_len;
 
     let li = lca as usize;
-    arena.tree_parent[bi] = arena.tree_parent_top(lca);
-    arena.parent_my_leaf[bi] = arena.parent_my_leaf[li];
-    arena.parent_peer_leaf[bi] = arena.parent_peer_leaf[li];
-    arena.parent_obs[bi] = arena.parent_obs[li];
-    arena.regions_hot[bi].match_region = arena.regions_hot[li].match_region;
-    arena.match_my_leaf[bi] = arena.match_my_leaf[li];
-    arena.match_peer_leaf[bi] = arena.match_peer_leaf[li];
-    arena.match_obs[bi] = arena.match_obs[li];
-    let b_match = arena.regions_hot[bi].match_region;
+    let lca_parent = arena.tree_parent_top(lca);
+    let lca_rc = arena.regions_cold[li];
+    {
+        let b_rc = &mut arena.regions_cold[bi];
+        b_rc.sub_radius_sum = max_sub;
+        b_rc.blossom_span = (pool_start, cycle_len as u32);
+        b_rc.tree_parent = lca_parent;
+        b_rc.parent_my_leaf = lca_rc.parent_my_leaf;
+        b_rc.parent_peer_leaf = lca_rc.parent_peer_leaf;
+        b_rc.parent_obs = lca_rc.parent_obs;
+        b_rc.match_my_leaf = lca_rc.match_my_leaf;
+        b_rc.match_peer_leaf = lca_rc.match_peer_leaf;
+        b_rc.match_obs = lca_rc.match_obs;
+    }
+    let b_match = arena.regions_hot[li].match_region;
+    arena.regions_hot[bi].match_region = b_match;
     if b_match != NONE_U32 && b_match != BOUNDARY_SENTINEL {
         arena.regions_hot[b_match as usize].match_region = b;
     }
@@ -3889,9 +4272,10 @@ fn shrink_blossom(
         }
         let r_c = arena.current_radius(c, time);
         arena.set_region_state(c, STATE_ABSORBED, time);
-        arena.parent_blossom[ci] = b;
-        arena.uf_top[ci] = b;
-        arena.uf_offset[ci] = r_c as i32;
+        let c_rc = &mut arena.regions_cold[ci];
+        c_rc.parent_blossom = b;
+        c_rc.uf_top = b;
+        c_rc.uf_offset = r_c as i32;
     }
 
     let n_req = arena.requeue_regions.len();
@@ -3911,15 +4295,16 @@ fn expand_blossom(
     let bi = b as usize;
     let tid = arena.regions_hot[bi].tree_id();
     let par = arena.tree_parent_top(b);
-    let par_my_leaf = arena.parent_my_leaf[bi];
-    let par_peer_leaf = arena.parent_peer_leaf[bi];
-    let par_obs = arena.parent_obs[bi];
+    let b_rc = arena.regions_cold[bi];
+    let par_my_leaf = b_rc.parent_my_leaf;
+    let par_peer_leaf = b_rc.parent_peer_leaf;
+    let par_obs = b_rc.parent_obs;
     let mate = arena.regions_hot[bi].match_region;
-    let mate_my_leaf = arena.match_my_leaf[bi];
-    let mate_peer_leaf = arena.match_peer_leaf[bi];
-    let mate_obs = arena.match_obs[bi];
+    let mate_my_leaf = b_rc.match_my_leaf;
+    let mate_peer_leaf = b_rc.match_peer_leaf;
+    let mate_obs = b_rc.match_obs;
 
-    let (start, len) = arena.blossom_span[bi];
+    let (start, len) = b_rc.blossom_span;
     if arena.regions_hot[bi].state() != STATE_DEAD {
         let span_len = len as usize;
         arena.dead_blossoms += 1;
@@ -3933,15 +4318,15 @@ fn expand_blossom(
 
     for i in 0..m {
         let c = arena.blossom_children_pool[s + i];
-        let ci = c as usize;
-        arena.parent_blossom[ci] = NONE_U32;
-        arena.uf_top[ci] = NONE_U32;
-        arena.uf_offset[ci] = 0;
+        let c_rc = &mut arena.regions_cold[c as usize];
+        c_rc.parent_blossom = NONE_U32;
+        c_rc.uf_top = NONE_U32;
+        c_rc.uf_offset = 0;
     }
 
     let mut entry_c = par_my_leaf;
-    while arena.parent_blossom[entry_c as usize] != NONE_U32 {
-        entry_c = arena.parent_blossom[entry_c as usize];
+    while arena.regions_cold[entry_c as usize].parent_blossom != NONE_U32 {
+        entry_c = arena.regions_cold[entry_c as usize].parent_blossom;
     }
     let mut j = 0usize;
     while j < m {
@@ -3954,7 +4339,7 @@ fn expand_blossom(
 
     let c0 = arena.blossom_children_pool[s];
     let mi = mate as usize;
-    arena.tree_parent[mi] = c0;
+    arena.regions_cold[mi].tree_parent = c0;
     arena.regions_hot[mi].match_region = c0;
 
     arena.requeue_plus.clear();
@@ -3964,13 +4349,16 @@ fn expand_blossom(
         let c0i = c0 as usize;
         arena.regions_hot[c0i].set_tree_id(tid);
         arena.regions_hot[c0i].match_region = mate;
-        arena.tree_parent[c0i] = par;
-        arena.parent_my_leaf[c0i] = par_my_leaf;
-        arena.parent_peer_leaf[c0i] = par_peer_leaf;
-        arena.parent_obs[c0i] = par_obs;
-        arena.match_my_leaf[c0i] = mate_my_leaf;
-        arena.match_peer_leaf[c0i] = mate_peer_leaf;
-        arena.match_obs[c0i] = mate_obs;
+        {
+            let rc = &mut arena.regions_cold[c0i];
+            rc.tree_parent = par;
+            rc.parent_my_leaf = par_my_leaf;
+            rc.parent_peer_leaf = par_peer_leaf;
+            rc.parent_obs = par_obs;
+            rc.match_my_leaf = mate_my_leaf;
+            rc.match_peer_leaf = mate_peer_leaf;
+            rc.match_obs = mate_obs;
+        }
         arena.set_region_state(c0, STATE_MINUS, time);
         arena.add_to_tree_list(tid, c0);
         schedule_shrink_event(arena, c0, time);
@@ -3999,36 +4387,42 @@ fn expand_blossom(
 
             arena.regions_hot[mci].set_tree_id(tid);
             arena.regions_hot[mci].match_region = plus_c;
-            if k == j {
-                arena.tree_parent[mci] = par;
-                arena.parent_my_leaf[mci] = par_my_leaf;
-                arena.parent_peer_leaf[mci] = par_peer_leaf;
-                arena.parent_obs[mci] = par_obs;
-            } else {
-                let prev_plus = arena.blossom_children_pool[s + k + 1];
-                let (u_prev, v_prev) = arena.blossom_edges_pool[s + k];
-                let prev_obs = arena.blossom_edges_obs_pool[s + k];
-                arena.tree_parent[mci] = prev_plus;
-                arena.parent_my_leaf[mci] = u_prev;
-                arena.parent_peer_leaf[mci] = v_prev;
-                arena.parent_obs[mci] = prev_obs;
+            {
+                let rc = &mut arena.regions_cold[mci];
+                if k == j {
+                    rc.tree_parent = par;
+                    rc.parent_my_leaf = par_my_leaf;
+                    rc.parent_peer_leaf = par_peer_leaf;
+                    rc.parent_obs = par_obs;
+                } else {
+                    let prev_plus = arena.blossom_children_pool[s + k + 1];
+                    let (u_prev, v_prev) = arena.blossom_edges_pool[s + k];
+                    let prev_obs = arena.blossom_edges_obs_pool[s + k];
+                    rc.tree_parent = prev_plus;
+                    rc.parent_my_leaf = u_prev;
+                    rc.parent_peer_leaf = v_prev;
+                    rc.parent_obs = prev_obs;
+                }
+                rc.match_my_leaf = m_leaf;
+                rc.match_peer_leaf = p_leaf;
+                rc.match_obs = pm_obs;
             }
-            arena.match_my_leaf[mci] = m_leaf;
-            arena.match_peer_leaf[mci] = p_leaf;
-            arena.match_obs[mci] = pm_obs;
             arena.set_region_state(minus_c, STATE_MINUS, time);
             arena.add_to_tree_list(tid, minus_c);
             schedule_shrink_event(arena, minus_c, time);
 
             arena.regions_hot[pci].set_tree_id(tid);
             arena.regions_hot[pci].match_region = minus_c;
-            arena.tree_parent[pci] = minus_c;
-            arena.parent_my_leaf[pci] = p_leaf;
-            arena.parent_peer_leaf[pci] = m_leaf;
-            arena.parent_obs[pci] = pm_obs;
-            arena.match_my_leaf[pci] = p_leaf;
-            arena.match_peer_leaf[pci] = m_leaf;
-            arena.match_obs[pci] = pm_obs;
+            {
+                let rc = &mut arena.regions_cold[pci];
+                rc.tree_parent = minus_c;
+                rc.parent_my_leaf = p_leaf;
+                rc.parent_peer_leaf = m_leaf;
+                rc.parent_obs = pm_obs;
+                rc.match_my_leaf = p_leaf;
+                rc.match_peer_leaf = m_leaf;
+                rc.match_obs = pm_obs;
+            }
             arena.set_region_state(plus_c, STATE_PLUS, time);
             arena.add_to_tree_list(tid, plus_c);
             arena.requeue_plus.push(plus_c);
@@ -4042,13 +4436,16 @@ fn expand_blossom(
         let obs0 = arena.blossom_edges_obs_pool[s];
         arena.regions_hot[c0i].set_tree_id(tid);
         arena.regions_hot[c0i].match_region = mate;
-        arena.tree_parent[c0i] = c1;
-        arena.parent_my_leaf[c0i] = u0;
-        arena.parent_peer_leaf[c0i] = v1;
-        arena.parent_obs[c0i] = obs0;
-        arena.match_my_leaf[c0i] = mate_my_leaf;
-        arena.match_peer_leaf[c0i] = mate_peer_leaf;
-        arena.match_obs[c0i] = mate_obs;
+        {
+            let rc = &mut arena.regions_cold[c0i];
+            rc.tree_parent = c1;
+            rc.parent_my_leaf = u0;
+            rc.parent_peer_leaf = v1;
+            rc.parent_obs = obs0;
+            rc.match_my_leaf = mate_my_leaf;
+            rc.match_peer_leaf = mate_peer_leaf;
+            rc.match_obs = mate_obs;
+        }
         arena.set_region_state(c0, STATE_MINUS, time);
         arena.add_to_tree_list(tid, c0);
         schedule_shrink_event(arena, c0, time);
@@ -4077,36 +4474,42 @@ fn expand_blossom(
 
             arena.regions_hot[mci].set_tree_id(tid);
             arena.regions_hot[mci].match_region = plus_c;
-            if k == j {
-                arena.tree_parent[mci] = par;
-                arena.parent_my_leaf[mci] = par_my_leaf;
-                arena.parent_peer_leaf[mci] = par_peer_leaf;
-                arena.parent_obs[mci] = par_obs;
-            } else {
-                let prev_plus = arena.blossom_children_pool[s + k - 1];
-                let (prev_leaf, my_leaf) = arena.blossom_edges_pool[s + k - 1];
-                let prev_obs = arena.blossom_edges_obs_pool[s + k - 1];
-                arena.tree_parent[mci] = prev_plus;
-                arena.parent_my_leaf[mci] = my_leaf;
-                arena.parent_peer_leaf[mci] = prev_leaf;
-                arena.parent_obs[mci] = prev_obs;
+            {
+                let rc = &mut arena.regions_cold[mci];
+                if k == j {
+                    rc.tree_parent = par;
+                    rc.parent_my_leaf = par_my_leaf;
+                    rc.parent_peer_leaf = par_peer_leaf;
+                    rc.parent_obs = par_obs;
+                } else {
+                    let prev_plus = arena.blossom_children_pool[s + k - 1];
+                    let (prev_leaf, my_leaf) = arena.blossom_edges_pool[s + k - 1];
+                    let prev_obs = arena.blossom_edges_obs_pool[s + k - 1];
+                    rc.tree_parent = prev_plus;
+                    rc.parent_my_leaf = my_leaf;
+                    rc.parent_peer_leaf = prev_leaf;
+                    rc.parent_obs = prev_obs;
+                }
+                rc.match_my_leaf = m_leaf;
+                rc.match_peer_leaf = p_leaf;
+                rc.match_obs = mp_obs;
             }
-            arena.match_my_leaf[mci] = m_leaf;
-            arena.match_peer_leaf[mci] = p_leaf;
-            arena.match_obs[mci] = mp_obs;
             arena.set_region_state(minus_c, STATE_MINUS, time);
             arena.add_to_tree_list(tid, minus_c);
             schedule_shrink_event(arena, minus_c, time);
 
             arena.regions_hot[pci].set_tree_id(tid);
             arena.regions_hot[pci].match_region = minus_c;
-            arena.tree_parent[pci] = minus_c;
-            arena.parent_my_leaf[pci] = p_leaf;
-            arena.parent_peer_leaf[pci] = m_leaf;
-            arena.parent_obs[pci] = mp_obs;
-            arena.match_my_leaf[pci] = p_leaf;
-            arena.match_peer_leaf[pci] = m_leaf;
-            arena.match_obs[pci] = mp_obs;
+            {
+                let rc = &mut arena.regions_cold[pci];
+                rc.tree_parent = minus_c;
+                rc.parent_my_leaf = p_leaf;
+                rc.parent_peer_leaf = m_leaf;
+                rc.parent_obs = mp_obs;
+                rc.match_my_leaf = p_leaf;
+                rc.match_peer_leaf = m_leaf;
+                rc.match_obs = mp_obs;
+            }
             arena.set_region_state(plus_c, STATE_PLUS, time);
             arena.add_to_tree_list(tid, plus_c);
             arena.requeue_plus.push(plus_c);
@@ -4120,13 +4523,16 @@ fn expand_blossom(
         let last_obs = arena.blossom_edges_obs_pool[s + m - 1];
         arena.regions_hot[c0i].set_tree_id(tid);
         arena.regions_hot[c0i].match_region = mate;
-        arena.tree_parent[c0i] = last_c;
-        arena.parent_my_leaf[c0i] = u0;
-        arena.parent_peer_leaf[c0i] = last_leaf;
-        arena.parent_obs[c0i] = last_obs;
-        arena.match_my_leaf[c0i] = mate_my_leaf;
-        arena.match_peer_leaf[c0i] = mate_peer_leaf;
-        arena.match_obs[c0i] = mate_obs;
+        {
+            let rc = &mut arena.regions_cold[c0i];
+            rc.tree_parent = last_c;
+            rc.parent_my_leaf = u0;
+            rc.parent_peer_leaf = last_leaf;
+            rc.parent_obs = last_obs;
+            rc.match_my_leaf = mate_my_leaf;
+            rc.match_peer_leaf = mate_peer_leaf;
+            rc.match_obs = mate_obs;
+        }
         arena.set_region_state(c0, STATE_MINUS, time);
         arena.add_to_tree_list(tid, c0);
         schedule_shrink_event(arena, c0, time);
@@ -4171,18 +4577,24 @@ fn freeze_expanded_pair(
     let i2 = c2 as usize;
     arena.regions_hot[i1].set_tree_id(NONE_TREE);
     arena.regions_hot[i1].match_region = c2;
-    arena.tree_parent[i1] = NONE_U32;
-    arena.match_my_leaf[i1] = u_leaf;
-    arena.match_peer_leaf[i1] = v_leaf;
-    arena.match_obs[i1] = obs;
+    {
+        let rc = &mut arena.regions_cold[i1];
+        rc.tree_parent = NONE_U32;
+        rc.match_my_leaf = u_leaf;
+        rc.match_peer_leaf = v_leaf;
+        rc.match_obs = obs;
+    }
     arena.set_region_state(c1, STATE_FROZEN, time);
 
     arena.regions_hot[i2].set_tree_id(NONE_TREE);
     arena.regions_hot[i2].match_region = c1;
-    arena.tree_parent[i2] = NONE_U32;
-    arena.match_my_leaf[i2] = v_leaf;
-    arena.match_peer_leaf[i2] = u_leaf;
-    arena.match_obs[i2] = obs;
+    {
+        let rc = &mut arena.regions_cold[i2];
+        rc.tree_parent = NONE_U32;
+        rc.match_my_leaf = v_leaf;
+        rc.match_peer_leaf = u_leaf;
+        rc.match_obs = obs;
+    }
     arena.set_region_state(c2, STATE_FROZEN, time);
 }
 
@@ -4192,7 +4604,7 @@ fn leaf_dual_sum_until(arena: &CsrArena, leaf: u32, stop: u32) -> i64 {
     let mut cur = leaf;
     while cur != stop && cur != NONE_U32 {
         sum += arena.regions_hot[cur as usize].radius_offset;
-        cur = arena.parent_blossom[cur as usize];
+        cur = arena.regions_cold[cur as usize].parent_blossom;
     }
     debug_assert_eq!(cur, stop);
     sum
@@ -4210,17 +4622,18 @@ fn extract_weight_and_obs(arena: &mut CsrArena) -> (u64, u64) {
             continue;
         }
         dual_sum += rh.radius_offset;
-        if arena.parent_blossom[r] != NONE_U32 {
+        let rc = arena.regions_cold[r];
+        if rc.parent_blossom != NONE_U32 {
             continue;
         }
         let m = rh.match_region;
         if m == BOUNDARY_SENTINEL {
-            total_obs ^= arena.match_obs[r];
+            total_obs ^= rc.match_obs;
             if r >= arena.num_defects as usize {
                 arena.unpack_stack.push(r as u32);
             }
         } else if (r as u32) < m {
-            total_obs ^= arena.match_obs[r];
+            total_obs ^= rc.match_obs;
             if r >= arena.num_defects as usize {
                 arena.unpack_stack.push(r as u32);
             }
@@ -4231,7 +4644,7 @@ fn extract_weight_and_obs(arena: &mut CsrArena) -> (u64, u64) {
     }
 
     while let Some(b) = arena.unpack_stack.pop() {
-        let (start, len) = arena.blossom_span[b as usize];
+        let (start, len) = arena.regions_cold[b as usize].blossom_span;
         let s = start as usize;
         let l = len as usize;
         let c0 = arena.blossom_children_pool[s];
@@ -4266,16 +4679,17 @@ fn extract_matching(arena: &mut CsrArena) -> Result<(Vec<CsrMatchedPair>, u64, u
 
     for r in 0..n_regions {
         let rh = arena.regions_hot[r];
-        if arena.parent_blossom[r] != NONE_U32 || rh.state() == STATE_DEAD {
+        let rc = arena.regions_cold[r];
+        if rc.parent_blossom != NONE_U32 || rh.state() == STATE_DEAD {
             continue;
         }
         let m = rh.match_region;
         if m == BOUNDARY_SENTINEL {
-            let leaf = arena.match_my_leaf[r];
-            let u = NodeId(arena.leaf_node[leaf as usize]);
+            let leaf = rc.match_my_leaf;
+            let u = NodeId(arena.regions_cold[leaf as usize].leaf_node);
             let weight = u32::try_from(leaf_dual_sum_until(arena, leaf, NONE_U32) / 2)
                 .map_err(|_| WarpError::WeightOverflow)?;
-            let obs = arena.match_obs[r];
+            let obs = rc.match_obs;
             pairs.push(CsrMatchedPair {
                 u,
                 v: None,
@@ -4288,14 +4702,14 @@ fn extract_matching(arena: &mut CsrArena) -> Result<(Vec<CsrMatchedPair>, u64, u
                 arena.unpack_stack.push(r as u32);
             }
         } else if (r as u32) < m {
-            let lu = arena.match_my_leaf[r];
-            let lv = arena.match_peer_leaf[r];
-            let u = NodeId(arena.leaf_node[lu as usize]);
-            let v = NodeId(arena.leaf_node[lv as usize]);
+            let lu = rc.match_my_leaf;
+            let lv = rc.match_peer_leaf;
+            let u = NodeId(arena.regions_cold[lu as usize].leaf_node);
+            let v = NodeId(arena.regions_cold[lv as usize].leaf_node);
             let dual_2x =
                 leaf_dual_sum_until(arena, lu, NONE_U32) + leaf_dual_sum_until(arena, lv, NONE_U32);
             let weight = u32::try_from(dual_2x / 2).map_err(|_| WarpError::WeightOverflow)?;
-            let obs = arena.match_obs[r];
+            let obs = rc.match_obs;
             pairs.push(CsrMatchedPair {
                 u,
                 v: Some(v),
@@ -4314,7 +4728,7 @@ fn extract_matching(arena: &mut CsrArena) -> Result<(Vec<CsrMatchedPair>, u64, u
     }
 
     while let Some(b) = arena.unpack_stack.pop() {
-        let (start, len) = arena.blossom_span[b as usize];
+        let (start, len) = arena.regions_cold[b as usize].blossom_span;
         let s = start as usize;
         let l = len as usize;
         let c0 = arena.blossom_children_pool[s];
@@ -4327,8 +4741,8 @@ fn extract_matching(arena: &mut CsrArena) -> Result<(Vec<CsrMatchedPair>, u64, u
             let c2 = arena.blossom_children_pool[s + i + 1];
             let (lu, lv) = arena.blossom_edges_pool[s + i];
             let obs = arena.blossom_edges_obs_pool[s + i];
-            let u = NodeId(arena.leaf_node[lu as usize]);
-            let v = NodeId(arena.leaf_node[lv as usize]);
+            let u = NodeId(arena.regions_cold[lu as usize].leaf_node);
+            let v = NodeId(arena.regions_cold[lv as usize].leaf_node);
             let dual_2x = leaf_dual_sum_until(arena, lu, b) + leaf_dual_sum_until(arena, lv, b);
             let weight = u32::try_from(dual_2x / 2).map_err(|_| WarpError::WeightOverflow)?;
             pairs.push(CsrMatchedPair {
@@ -5003,9 +5417,9 @@ fn collect_blossom_member_defects(arena: &CsrArena, blossom: u32) -> Vec<NodeId>
     let mut stack = vec![blossom];
     while let Some(r) = stack.pop() {
         if r < arena.num_defects {
-            members.push(NodeId(arena.leaf_node[r as usize]));
+            members.push(NodeId(arena.regions_cold[r as usize].leaf_node));
         } else {
-            let (start, len) = arena.blossom_span[r as usize];
+            let (start, len) = arena.regions_cold[r as usize].blossom_span;
             let s = start as usize;
             let l = len as usize;
             for i in 0..l {
@@ -5024,7 +5438,7 @@ fn build_csr_certificate(
 ) -> CsrDualCertificate {
     let mut node_duals_2x = vec![0i32; num_nodes];
     for r in 0..(arena.num_defects as usize) {
-        let d = arena.leaf_node[r] as usize;
+        let d = arena.regions_cold[r].leaf_node as usize;
         node_duals_2x[d] = arena.regions_hot[r].radius_offset as i32;
     }
 
@@ -5036,13 +5450,13 @@ fn build_csr_certificate(
         if rh.state() == STATE_DEAD || rh.radius_offset <= 0 {
             continue;
         }
-        let mut p = arena.parent_blossom[r];
+        let mut p = arena.regions_cold[r].parent_blossom;
         while p != NONE_U32 {
             let prh = arena.regions_hot[p as usize];
             if prh.state() != STATE_DEAD && prh.radius_offset > 0 {
                 break;
             }
-            p = arena.parent_blossom[p as usize];
+            p = arena.regions_cold[p as usize].parent_blossom;
         }
         *slot = p;
     }
@@ -5144,6 +5558,7 @@ pub fn verify_csr_primal_dual_certificate(
     if matched_count.iter().any(|&c| c != 1) {
         return Err(WarpError::CertificateInvalid);
     }
+    drop(matched_count);
     if sum_weight != solution.total_weight || sum_weight != certificate.primal_weight {
         return Err(WarpError::CertificateInvalid);
     }
@@ -5174,8 +5589,10 @@ pub fn verify_csr_primal_dual_certificate(
             b_parent[i] = pidx as u32;
         }
     }
+    drop(id_to_bidx);
 
     let mut b_depth = vec![0u32; n_blossoms];
+    let mut chain = Vec::new();
     for i in 0..n_blossoms {
         let mut cur = i;
         let mut steps = 0usize;
@@ -5191,7 +5608,7 @@ pub fn verify_csr_primal_dual_certificate(
             }
             cur = p as usize;
         }
-        let mut chain = Vec::new();
+        chain.clear();
         let mut walk = i;
         while b_depth[walk] == 0 {
             chain.push(walk);
@@ -5203,6 +5620,7 @@ pub fn verify_csr_primal_dual_certificate(
             b_depth[node] = d;
         }
     }
+    drop(chain);
 
     let mut deepest_blossom = vec![NONE_U32; n_def];
     let mut membership_count = vec![0u32; n_def];
@@ -5240,6 +5658,8 @@ pub fn verify_csr_primal_dual_certificate(
             return Err(WarpError::CertificateInvalid);
         }
     }
+    drop(membership_count);
+    drop(seen_member_epoch);
 
     let mut b_children: Vec<Vec<usize>> = vec![Vec::new(); n_blossoms];
     let mut b_roots: Vec<usize> = Vec::new();
@@ -5270,6 +5690,9 @@ pub fn verify_csr_primal_dual_certificate(
             }
         }
     }
+    drop(euler_stack);
+    drop(b_children);
+    drop(b_roots);
 
     for (bi, b) in certificate.blossom_duals.iter().enumerate() {
         let bi_in = tin[bi];
@@ -5287,6 +5710,8 @@ pub fn verify_csr_primal_dual_certificate(
             }
         }
     }
+    drop(tin);
+    drop(tout);
 
     let mut dual_sum = 0i64;
     for &d in defects {
@@ -5359,14 +5784,15 @@ pub fn verify_csr_primal_dual_certificate(
             }
         }
     }
+    drop(defect_idx);
 
     verify_csr_moats(
         graph,
         defects,
         certificate,
-        &b_parent,
-        &b_depth,
-        &deepest_blossom,
+        b_parent,
+        b_depth,
+        deepest_blossom,
     )?;
 
     verify_csr_primal_paths(graph, solution)
@@ -5480,36 +5906,44 @@ fn verify_csr_moats(
     graph: &CsrGraph,
     defects: &[NodeId],
     certificate: &CsrDualCertificate,
-    b_parent: &[u32],
-    b_depth: &[u32],
-    deepest_blossom: &[u32],
+    b_parent: Vec<u32>,
+    b_depth: Vec<u32>,
+    deepest_blossom: Vec<u32>,
 ) -> Result<(), WarpError> {
     let n_nodes = graph.num_nodes as usize;
     let n_def = defects.len();
     let n_blossoms = certificate.blossom_duals.len();
     let total_regions = n_def + n_blossoms;
 
+    let mut children_of: Vec<Vec<u32>> = vec![Vec::new(); n_blossoms];
+    for (di, &db) in deepest_blossom.iter().enumerate() {
+        if db != NONE_U32 {
+            children_of[db as usize].push(di as u32);
+        }
+    }
+    drop(deepest_blossom);
+    for (bi, &p) in b_parent.iter().enumerate() {
+        if p != NONE_U32 {
+            children_of[p as usize].push((n_def + bi) as u32);
+        }
+    }
+    drop(b_parent);
+
+    let mut b_order: Vec<usize> = (0..n_blossoms).collect();
+    b_order.sort_by(|&a, &b| b_depth[b].cmp(&b_depth[a]));
+    drop(b_depth);
+
     let mut reg_owner = vec![NONE_U32; n_nodes];
     let mut reg_excess = vec![0i32; n_nodes];
     let mut reg_head = vec![NONE_U32; total_regions];
     let mut vert_next = vec![NONE_U32; n_nodes];
 
-    let mut children_of: Vec<Vec<u32>> = vec![Vec::new(); n_blossoms];
     for (di, &d) in defects.iter().enumerate() {
         let r = di as u32;
         let vi = d.0 as usize;
         reg_owner[vi] = r;
         reg_excess[vi] = certificate.node_duals_2x[vi];
         reg_head[di] = d.0;
-        let db = deepest_blossom[di];
-        if db != NONE_U32 {
-            children_of[db as usize].push(r);
-        }
-    }
-    for (bi, &p) in b_parent.iter().enumerate() {
-        if p != NONE_U32 {
-            children_of[p as usize].push((n_def + bi) as u32);
-        }
     }
 
     let mut prop_heap: RadixHeap<u32> = RadixHeap::new();
@@ -5529,9 +5963,6 @@ fn verify_csr_moats(
             &mut prop_heap,
         )?;
     }
-
-    let mut b_order: Vec<usize> = (0..n_blossoms).collect();
-    b_order.sort_by(|&a, &b| b_depth[b].cmp(&b_depth[a]));
 
     let mut seeds: Vec<(u32, i32)> = Vec::new();
     for bi in b_order {
@@ -5585,6 +6016,11 @@ fn verify_csr_moats(
             )?;
         }
     }
+    drop(children_of);
+    drop(seeds);
+    drop(prop_heap);
+    drop(reg_head);
+    drop(vert_next);
 
     for u in 0..n_nodes {
         let ou = reg_owner[u];
@@ -6135,7 +6571,9 @@ mod tests {
             verify_certificate_debug: true,
         };
         let defs = vec![NodeId(0), NodeId(3)];
-        run_fresh_solve_with_arena(&g, &cfg, &mut arena, &defs).expect("solve");
+        let stats_untimed =
+            run_fresh_solve_with_arena::<false>(&g, &cfg, &mut arena, &defs).expect("solve");
+        assert_eq!(stats_untimed.elapsed_ns, 0);
         assert!(arena.dijk_scratch.is_none());
         assert!(arena.requeue_regions.is_empty());
 
@@ -6192,7 +6630,7 @@ mod tests {
         let g4 = CsrGraph::build(6, &edges_4, &[]).expect("g4");
         let mut a4 = CsrArena::new(6);
         let defs4 = vec![NodeId(0), NodeId(1), NodeId(4), NodeId(5)];
-        run_fresh_solve_with_arena(&g4, &cfg, &mut a4, &defs4).expect("solve 4");
+        run_fresh_solve_with_arena::<true>(&g4, &cfg, &mut a4, &defs4).expect("solve 4");
         let (pairs, total_w, _obs) = extract_matching(&mut a4).expect("extract 4");
         assert_eq!(pairs.len(), 2);
         assert_eq!(total_w, 16);
@@ -6241,7 +6679,7 @@ mod tests {
                 arena.blossom_edges_pool.push((c, ((k + 1) % 255) as u32));
                 arena.blossom_edges_obs_pool.push(0);
             }
-            arena.blossom_span[bi] = (start, cycle_len as u32);
+            arena.regions_cold[bi].blossom_span = (start, cycle_len as u32);
             arena.live_pool_entries += cycle_len;
             if round < 19 {
                 arena.regions_hot[bi].set_state(STATE_DEAD);
@@ -6252,8 +6690,8 @@ mod tests {
                 for k in 0..cycle_len {
                     let c = k as u32;
                     arena.regions_hot[k].set_state(STATE_ABSORBED);
-                    arena.parent_blossom[k] = b;
-                    arena.uf_top[k] = b;
+                    arena.regions_cold[k].parent_blossom = b;
+                    arena.regions_cold[k].uf_top = b;
                     arena.leaf_blossom_touched[k] = 1;
                     arena.blossom_touched_leaves.push(c);
                 }
@@ -6266,6 +6704,7 @@ mod tests {
         arena.maybe_compact_dead_blossoms();
         assert_eq!(arena.dead_blossoms, 0);
         assert_eq!(arena.dead_pool_entries, 0);
+        assert_eq!(arena.regions_hot.len(), arena.regions_cold.len());
         assert_eq!(arena.blossom_children_pool.len(), 255);
         assert!(arena.blossom_children_pool.capacity() <= 8192);
     }

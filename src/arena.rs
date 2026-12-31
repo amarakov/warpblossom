@@ -125,29 +125,36 @@ impl SolverArena {
         self.gc_runs
     }
 
-    pub fn reserve_for_defects(&mut self, n_def: usize) {
-        let target = n_def.saturating_add((n_def / 8).max(256));
-        if self.state.capacity() < target {
-            let extra = target - self.state.len();
-            self.leaf_node.reserve_exact(extra);
-            self.parent_blossom.reserve_exact(extra);
-            self.state.reserve_exact(extra);
-            self.radius_offset.reserve_exact(extra);
-            self.owned_head.reserve_exact(extra);
-            self.match_region.reserve_exact(extra);
-            self.match_my_leaf.reserve_exact(extra);
-            self.match_peer_leaf.reserve_exact(extra);
-            self.tree_id.reserve_exact(extra);
-            self.tree_parent.reserve_exact(extra);
-            self.parent_my_leaf.reserve_exact(extra);
-            self.parent_peer_leaf.reserve_exact(extra);
-            self.tree_next.reserve_exact(extra);
-            self.tree_prev.reserve_exact(extra);
-            self.in_tree_list.reserve_exact(extra);
-            self.shrink_gen.reserve_exact(extra);
-            self.lca_stamp.reserve_exact(extra);
-            self.blossom_span.reserve_exact(extra);
+    #[inline]
+    fn reserve_exact_to<T>(v: &mut Vec<T>, target: usize) {
+        if v.capacity() < target {
+            v.reserve_exact(target - v.len());
         }
+    }
+
+    pub fn reserve_regions(&mut self, cap: usize) {
+        Self::reserve_exact_to(&mut self.leaf_node, cap);
+        Self::reserve_exact_to(&mut self.parent_blossom, cap);
+        Self::reserve_exact_to(&mut self.state, cap);
+        Self::reserve_exact_to(&mut self.radius_offset, cap);
+        Self::reserve_exact_to(&mut self.owned_head, cap);
+        Self::reserve_exact_to(&mut self.match_region, cap);
+        Self::reserve_exact_to(&mut self.match_my_leaf, cap);
+        Self::reserve_exact_to(&mut self.match_peer_leaf, cap);
+        Self::reserve_exact_to(&mut self.tree_id, cap);
+        Self::reserve_exact_to(&mut self.tree_parent, cap);
+        Self::reserve_exact_to(&mut self.parent_my_leaf, cap);
+        Self::reserve_exact_to(&mut self.parent_peer_leaf, cap);
+        Self::reserve_exact_to(&mut self.tree_next, cap);
+        Self::reserve_exact_to(&mut self.tree_prev, cap);
+        Self::reserve_exact_to(&mut self.in_tree_list, cap);
+        Self::reserve_exact_to(&mut self.shrink_gen, cap);
+        Self::reserve_exact_to(&mut self.lca_stamp, cap);
+        Self::reserve_exact_to(&mut self.blossom_span, cap);
+    }
+
+    pub fn reserve_for_defects(&mut self, n_def: usize) {
+        self.reserve_regions(n_def.saturating_add(n_def / 8));
     }
 
     #[inline]
@@ -535,6 +542,18 @@ impl SolverArena {
             self.lca_epoch = 1;
         }
         self.lca_epoch
+    }
+
+    #[inline]
+    pub fn next_lca_epoch_pair(&mut self) -> (u32, u32) {
+        if self.lca_epoch >= u32::MAX - 1 {
+            self.lca_stamp.fill(0);
+            self.lca_epoch = 0;
+        }
+        let a = self.lca_epoch + 1;
+        let b = self.lca_epoch + 2;
+        self.lca_epoch = b;
+        (a, b)
     }
 }
 
