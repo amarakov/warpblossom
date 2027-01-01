@@ -1,4 +1,5 @@
 use crate::bucket_queue::CircularBucketQueue;
+use crate::types::WarpError;
 
 pub const NONE_U32: u32 = u32::MAX;
 pub const BOUNDARY_SENTINEL: u32 = u32::MAX - 1;
@@ -125,29 +126,42 @@ impl SolverArena {
         self.gc_runs
     }
 
-    pub fn reserve_for_defects(&mut self, n_def: usize) {
-        let target = n_def.saturating_add((n_def / 8).max(256));
-        if self.state.capacity() < target {
-            let extra = target - self.state.len();
-            self.leaf_node.reserve_exact(extra);
-            self.parent_blossom.reserve_exact(extra);
-            self.state.reserve_exact(extra);
-            self.radius_offset.reserve_exact(extra);
-            self.owned_head.reserve_exact(extra);
-            self.match_region.reserve_exact(extra);
-            self.match_my_leaf.reserve_exact(extra);
-            self.match_peer_leaf.reserve_exact(extra);
-            self.tree_id.reserve_exact(extra);
-            self.tree_parent.reserve_exact(extra);
-            self.parent_my_leaf.reserve_exact(extra);
-            self.parent_peer_leaf.reserve_exact(extra);
-            self.tree_next.reserve_exact(extra);
-            self.tree_prev.reserve_exact(extra);
-            self.in_tree_list.reserve_exact(extra);
-            self.shrink_gen.reserve_exact(extra);
-            self.lca_stamp.reserve_exact(extra);
-            self.blossom_span.reserve_exact(extra);
+    #[inline]
+    fn reserve_exact_to<T>(v: &mut Vec<T>, target: usize) {
+        if v.capacity() < target {
+            let extra = target - v.len();
+            if target >= 16_384 || v.capacity() == 0 {
+                v.reserve_exact(extra);
+            } else {
+                v.reserve(extra);
+            }
         }
+    }
+
+    pub fn reserve_regions(&mut self, cap: usize) {
+        Self::reserve_exact_to(&mut self.leaf_node, cap);
+        Self::reserve_exact_to(&mut self.parent_blossom, cap);
+        Self::reserve_exact_to(&mut self.state, cap);
+        Self::reserve_exact_to(&mut self.radius_offset, cap);
+        Self::reserve_exact_to(&mut self.owned_head, cap);
+        Self::reserve_exact_to(&mut self.match_region, cap);
+        Self::reserve_exact_to(&mut self.match_my_leaf, cap);
+        Self::reserve_exact_to(&mut self.match_peer_leaf, cap);
+        Self::reserve_exact_to(&mut self.tree_id, cap);
+        Self::reserve_exact_to(&mut self.tree_parent, cap);
+        Self::reserve_exact_to(&mut self.parent_my_leaf, cap);
+        Self::reserve_exact_to(&mut self.parent_peer_leaf, cap);
+        Self::reserve_exact_to(&mut self.tree_next, cap);
+        Self::reserve_exact_to(&mut self.tree_prev, cap);
+        Self::reserve_exact_to(&mut self.in_tree_list, cap);
+        Self::reserve_exact_to(&mut self.shrink_gen, cap);
+        Self::reserve_exact_to(&mut self.lca_stamp, cap);
+        Self::reserve_exact_to(&mut self.blossom_span, cap);
+    }
+
+    pub fn reserve_for_defects(&mut self, n_def: usize) {
+        let capped = n_def.min(self.defect_region.len());
+        self.reserve_regions(capped.saturating_add(capped / 8));
     }
 
     #[inline]
@@ -458,6 +472,53 @@ impl SolverArena {
     }
 
     #[inline]
+    pub fn checked_current_radius(&self, r: u32, time: i32) -> Result<i64, WarpError> {
+        let ri = r as usize;
+        let off = i64::from(self.radius_offset[ri]);
+        let t = i64::from(time);
+        match self.state[ri] {
+            STATE_PLUS => off.checked_add(t).ok_or(WarpError::WeightOverflow),
+            STATE_MINUS => off.checked_sub(t).ok_or(WarpError::WeightOverflow),
+            _ => Ok(off),
+        }
+    }
+
+    #[inline]
+    pub fn checked_vertex_excess(&self, v: u32, time: i32) -> Result<i64, WarpError> {
+        let vi = v as usize;
+        let top = self.top_owner[vi].wrapping_sub(1);
+        if top == NONE_U32 {
+            return Ok(0);
+        }
+        let rad = self.checked_current_radius(top, time)?;
+        i64::from(self.frozen_excess[vi])
+            .checked_add(rad)
+            .ok_or(WarpError::WeightOverflow)
+    }
+
+    #[inline]
+    pub fn checked_set_region_state(
+        &mut self,
+        r: u32,
+        new_state: u8,
+        time: i32,
+    ) -> Result<(), WarpError> {
+        let ri = r as usize;
+        let cur_r = self.checked_current_radius(r, time)?;
+        let t = i64::from(time);
+        let new_off = match new_state {
+            STATE_PLUS => cur_r.checked_sub(t).ok_or(WarpError::WeightOverflow)?,
+            STATE_MINUS => cur_r.checked_add(t).ok_or(WarpError::WeightOverflow)?,
+            _ => cur_r,
+        };
+        let off_i32 = i32::try_from(new_off).map_err(|_| WarpError::WeightOverflow)?;
+        self.state[ri] = new_state;
+        self.radius_offset[ri] = off_i32;
+        self.shrink_gen[ri] = self.shrink_gen[ri].wrapping_add(1);
+        Ok(())
+    }
+
+    #[inline]
     pub fn unlink_from_tree_list(&mut self, r: u32) {
         let ri = r as usize;
         let old_tid = self.in_tree_list[ri];
@@ -535,6 +596,18 @@ impl SolverArena {
             self.lca_epoch = 1;
         }
         self.lca_epoch
+    }
+
+    #[inline]
+    pub fn next_lca_epoch_pair(&mut self) -> (u32, u32) {
+        if self.lca_epoch >= u32::MAX - 1 {
+            self.lca_stamp.fill(0);
+            self.lca_epoch = 0;
+        }
+        let a = self.lca_epoch + 1;
+        let b = self.lca_epoch + 2;
+        self.lca_epoch = b;
+        (a, b)
     }
 }
 

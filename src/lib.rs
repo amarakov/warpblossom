@@ -23,9 +23,9 @@ use crate::warm_start::{
 use std::time::Instant;
 
 pub use crate::csr::{
-    verify_csr_primal_dual_certificate, CsrBoundaryInput, CsrDualCertificate, CsrEdgeInput,
-    CsrGraph, CsrMatchedEdge, CsrMatchedPair, CsrMatchingSolution, CsrSolveStats, CsrSolver,
-    CsrSolverConfig, CsrWarmStats, EdgeWeightTarget, EdgeWeightUpdate, MAX_CSR_WEIGHT,
+    verify_csr_primal_dual_certificate, CsrBatchDecoder, CsrBoundaryInput, CsrDualCertificate,
+    CsrEdgeInput, CsrGraph, CsrMatchedEdge, CsrMatchedPair, CsrMatchingSolution, CsrSolveStats,
+    CsrSolver, CsrSolverConfig, CsrWarmStats, EdgeWeightTarget, EdgeWeightUpdate, MAX_CSR_WEIGHT,
     NO_BOUNDARY_W2X,
 };
 pub use crate::grid::ImplicitGrid as GridMetric2D;
@@ -54,22 +54,19 @@ impl WarpBlossomSolver {
         config: SolverConfig,
     ) -> Result<Self, WarpError> {
         let grid = ImplicitGrid::new(topology)?;
-        let use_par_default = should_use_parallel(&grid, &config, 1);
-        let arena = if use_par_default {
-            None
-        } else {
-            Some(SolverArena::new(
-                grid.num_nodes() as usize,
-                config.bucket_queue_radix,
-            ))
-        };
         Ok(Self {
             grid,
             weight_mode: weights,
             config,
-            arena,
+            arena: None,
             thread_pool: None,
         })
+    }
+
+    #[doc(hidden)]
+    #[inline]
+    pub fn has_serial_arena(&self) -> bool {
+        self.arena.is_some()
     }
 
     fn ensure_warm_thread_pool(&mut self) {
@@ -158,6 +155,12 @@ impl WarpBlossomSolver {
                 None
             };
             return Ok((sol, cert, snap));
+        }
+
+        self.grid
+            .validate_edge_weights(self.weight_mode, edge_weights)?;
+        if !self.grid.has_open_boundary() && (defects.len() & 1) != 0 {
+            return Err(WarpError::OddDefectCount);
         }
 
         if should_use_parallel(&self.grid, &self.config, defects.len()) {
@@ -712,5 +715,113 @@ mod tests {
             backend.cached_solver.as_ref().unwrap().weight_mode(),
             WeightMode::SmallIntegerWeight { max_edge_weight: 5 }
         );
+    }
+
+    #[test]
+    fn serial_solver_allocates_arena_lazily_on_first_non_empty_solve() {
+        let topo = Topology::TorusGrid2D {
+            width: 32,
+            height: 32,
+        };
+        let cfg = SolverConfig {
+            parallel_threads: 1,
+            tile_grid: None,
+            ..SolverConfig::default()
+        };
+        let mut solver = WarpBlossomSolver::new(topo, WeightMode::UnitWeight, cfg).unwrap();
+        assert!(solver.arena.is_none());
+
+        let (sol0, cert0) = solver.solve_with_certificate(&[], None).unwrap();
+        assert_eq!(sol0.total_weight, 0);
+        assert!(solver.arena.is_none());
+
+        solver.verify_certificate(&[], None, &sol0, &cert0).unwrap();
+        assert!(solver.arena.is_none());
+
+        let (_, warm0) = solver.solve_with_warm_state(&[], None).unwrap();
+        assert!(solver.arena.is_none());
+
+        let defects = [NodeId(0), NodeId(5)];
+        let (sol_warm, _) = solver.re_solve_incremental(&warm0, &defects, None).unwrap();
+        assert_eq!(sol_warm.total_weight, 5);
+        assert!(solver.arena.is_none());
+
+        let placement = WindowPlacement::from_origin(32, 32, 1, 1);
+        let (sol_win, _) = solver
+            .re_solve_window(&warm0, placement, &defects, None)
+            .unwrap();
+        assert_eq!(sol_win.total_weight, 5);
+        assert!(solver.arena.is_none());
+
+        let sol1 = solver.solve(&defects, None).unwrap();
+        assert_eq!(sol1.total_weight, 5);
+        let ptr1 = solver
+            .arena
+            .as_ref()
+            .expect("arena lazily allocated")
+            .owner
+            .as_ptr() as usize;
+
+        let sol2 = solver.solve(&[NodeId(32), NodeId(38)], None).unwrap();
+        assert_eq!(sol2.total_weight, 6);
+        let ptr2 = solver
+            .arena
+            .as_ref()
+            .expect("arena reused")
+            .owner
+            .as_ptr() as usize;
+        assert_eq!(ptr1, ptr2);
+    }
+
+    #[test]
+    fn serial_solver_validation_errors_do_not_allocate_arena() {
+        let topo = Topology::TorusGrid2D {
+            width: 32,
+            height: 32,
+        };
+        let cfg = SolverConfig {
+            parallel_threads: 1,
+            tile_grid: None,
+            ..SolverConfig::default()
+        };
+        let mut unit_solver =
+            WarpBlossomSolver::new(topo, WeightMode::UnitWeight, cfg).unwrap();
+        assert!(!unit_solver.has_serial_arena());
+        assert_eq!(
+            unit_solver.solve(&[NodeId(0)], None),
+            Err(WarpError::OddDefectCount)
+        );
+        assert!(!unit_solver.has_serial_arena());
+
+        let mut weighted_solver = WarpBlossomSolver::new(
+            topo,
+            WeightMode::SmallIntegerWeight { max_edge_weight: 5 },
+            cfg,
+        )
+        .unwrap();
+        assert!(!weighted_solver.has_serial_arena());
+        assert_eq!(
+            weighted_solver.solve(&[NodeId(0), NodeId(1)], None),
+            Err(WarpError::WeightLengthMismatch)
+        );
+        assert!(!weighted_solver.has_serial_arena());
+        let bad_ew = GridEdgeWeights {
+            horizontal: vec![1u16; 10],
+            vertical: vec![1u16; 10],
+        };
+        assert_eq!(
+            weighted_solver.solve(&[NodeId(0), NodeId(1)], Some(&bad_ew)),
+            Err(WarpError::WeightLengthMismatch)
+        );
+        assert!(!weighted_solver.has_serial_arena());
+        let over_ew = GridEdgeWeights {
+            horizontal: vec![9u16; 32 * 32],
+            vertical: vec![1u16; 32 * 32],
+        };
+        assert_eq!(
+            weighted_solver.solve(&[NodeId(0), NodeId(1)], Some(&over_ew)),
+            Err(WarpError::WeightExceedsBound)
+        );
+        assert!(!weighted_solver.has_serial_arena());
     }
 }
