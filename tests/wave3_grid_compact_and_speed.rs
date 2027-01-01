@@ -10,7 +10,7 @@ use warpblossom::parallel_blossom::{
 use warpblossom::serial_blossom::solve_serial;
 use warpblossom::{
     BoundaryMode, DualGridMetric, GridEdgeWeights, NodeId, SeamAxis, SeamShift, SolverConfig,
-    Topology, WarpBlossomSolver, WeightMode, WindowPlacement,
+    Topology, WarpBlossomSolver, WarpError, WeightMode, WindowPlacement,
 };
 
 fn gen_defects(rng: &mut ChaCha8Rng, n: usize, density: f64, require_even: bool) -> Vec<NodeId> {
@@ -956,4 +956,469 @@ fn warm_start_compact_snapshot_nested_blossoms_and_region_zero_roundtrip() {
         &shift_cert,
     )
     .expect("valid seam shift cert");
+}
+
+#[test]
+fn tiled_warm_start_prematch_checks_retained_regions_across_uncut_torus_axes() {
+    let w = 64u32;
+    let h = 64u32;
+    let topo = Topology::TorusGrid2D {
+        width: w,
+        height: h,
+    };
+    let grid = ImplicitGrid::new(topo).expect("grid");
+    let serial_cfg = SolverConfig {
+        parallel_threads: 1,
+        enable_dist1_prematch: true,
+        verify_certificate_debug: true,
+        ..SolverConfig::default()
+    };
+    let node = |x: u32, y: u32| NodeId(y * w + x);
+
+    let init_h = vec![node(63, 10), node(61, 10)];
+    let mut next_h = init_h.clone();
+    next_h.push(node(0, 10));
+    next_h.push(node(1, 10));
+    for i in 0..=10u32 {
+        for j in 0..=8u32 {
+            next_h.push(node(4 + 4 * i, 36 + 2 * j));
+            next_h.push(node(5 + 4 * i, 36 + 2 * j));
+        }
+    }
+    assert_eq!(next_h.len(), 202);
+
+    let mut serial_solver_h =
+        WarpBlossomSolver::new(topo, WeightMode::UnitWeight, serial_cfg)
+            .expect("serial solver h");
+    let (_, warm_h) = serial_solver_h
+        .solve_with_warm_state(&init_h, None)
+        .expect("serial warm h");
+    let (ref_sol_h, ref_cert_h) = serial_solver_h
+        .solve_with_certificate(&next_h, None)
+        .expect("serial ref h");
+    verify_primal_dual_certificate(
+        &grid,
+        WeightMode::UnitWeight,
+        &next_h,
+        None,
+        &ref_sol_h,
+        &ref_cert_h,
+    )
+    .expect("serial ref cert h");
+
+    let warm_cfg_h = SolverConfig {
+        parallel_threads: 2,
+        tile_grid: Some((1, 2)),
+        enable_dist1_prematch: true,
+        verify_certificate_debug: true,
+        ..SolverConfig::default()
+    };
+    let mut warm_solver_h =
+        WarpBlossomSolver::new(topo, WeightMode::UnitWeight, warm_cfg_h).expect("warm solver h");
+    let (sol_h, _, cert_h) = warm_solver_h
+        .re_solve_incremental_with_certificate(&warm_h, &next_h, None)
+        .expect("warm incremental h");
+    verify_primal_dual_certificate(&grid, WeightMode::UnitWeight, &next_h, None, &sol_h, &cert_h)
+        .expect("valid horizontal wrap warm cert");
+    assert_eq!(sol_h.total_weight, ref_sol_h.total_weight);
+    assert_eq!(sol_h.dual_objective_2x, (sol_h.total_weight as i64) * 2);
+
+    let init_v = vec![node(10, 63), node(10, 61)];
+    let mut next_v = init_v.clone();
+    next_v.push(node(10, 0));
+    next_v.push(node(10, 1));
+    for i in 0..=10u32 {
+        for j in 0..=8u32 {
+            next_v.push(node(36 + 2 * j, 4 + 4 * i));
+            next_v.push(node(36 + 2 * j, 5 + 4 * i));
+        }
+    }
+    assert_eq!(next_v.len(), 202);
+
+    let mut serial_solver_v =
+        WarpBlossomSolver::new(topo, WeightMode::UnitWeight, serial_cfg).expect("serial solver v");
+    let (_, warm_v) = serial_solver_v
+        .solve_with_warm_state(&init_v, None)
+        .expect("serial warm v");
+    let (ref_sol_v, ref_cert_v) = serial_solver_v
+        .solve_with_certificate(&next_v, None)
+        .expect("serial ref v");
+    verify_primal_dual_certificate(
+        &grid,
+        WeightMode::UnitWeight,
+        &next_v,
+        None,
+        &ref_sol_v,
+        &ref_cert_v,
+    )
+    .expect("serial ref cert v");
+
+    let warm_cfg_v = SolverConfig {
+        parallel_threads: 2,
+        tile_grid: Some((2, 1)),
+        enable_dist1_prematch: true,
+        verify_certificate_debug: true,
+        ..SolverConfig::default()
+    };
+    let mut warm_solver_v =
+        WarpBlossomSolver::new(topo, WeightMode::UnitWeight, warm_cfg_v).expect("warm solver v");
+    let (sol_v, _, cert_v) = warm_solver_v
+        .re_solve_incremental_with_certificate(&warm_v, &next_v, None)
+        .expect("warm incremental v");
+    verify_primal_dual_certificate(&grid, WeightMode::UnitWeight, &next_v, None, &sol_v, &cert_v)
+        .expect("valid vertical wrap warm cert");
+    assert_eq!(sol_v.total_weight, ref_sol_v.total_weight);
+    assert_eq!(sol_v.dual_objective_2x, (sol_v.total_weight as i64) * 2);
+}
+
+#[test]
+fn weighted_torus_homology_matches_cheapest_wrapping_path() {
+    let wmode = WeightMode::SmallIntegerWeight { max_edge_weight: 9 };
+
+    let h_topo = Topology::TorusGrid2D {
+        width: 4,
+        height: 3,
+    };
+    let h_grid = ImplicitGrid::new(h_topo).expect("h grid");
+    let mut h_horiz = vec![9u16; 4 * 3];
+    h_horiz[0] = 9;
+    h_horiz[1] = 1;
+    h_horiz[2] = 1;
+    h_horiz[3] = 1;
+    let h_ew = GridEdgeWeights {
+        horizontal: h_horiz,
+        vertical: vec![9u16; 4 * 3],
+    };
+    let h_defects = vec![NodeId(0), NodeId(1)];
+    for executor in [ParallelExecutor::SpinPool, ParallelExecutor::Rayon] {
+        let cfg = SolverConfig {
+            parallel_threads: 2,
+            tile_grid: Some((2, 1)),
+            enable_dist1_prematch: false,
+            verify_certificate_debug: true,
+            ..SolverConfig::default()
+        };
+        let (sol, cert) = solve_parallel_with_executor(
+            &h_grid,
+            wmode,
+            &cfg,
+            &h_defects,
+            Some(&h_ew),
+            true,
+            executor,
+            None,
+        )
+        .expect("h parallel");
+        verify_primal_dual_certificate(
+            &h_grid,
+            wmode,
+            &h_defects,
+            Some(&h_ew),
+            &sol,
+            cert.as_ref().expect("cert"),
+        )
+        .expect("h parallel cert");
+        assert_eq!(sol.total_weight, 3);
+        assert_eq!(sol.pairs.len(), 1);
+        assert_eq!(sol.pairs[0].torus_crossing, [true, false]);
+        assert_eq!(sol.homology_winding, Some([true, false]));
+    }
+
+    let warm_cfg = SolverConfig {
+        parallel_threads: 2,
+        tile_grid: Some((2, 1)),
+        enable_dist1_prematch: false,
+        verify_certificate_debug: true,
+        ..SolverConfig::default()
+    };
+    let mut h_solver = WarpBlossomSolver::new(h_topo, wmode, warm_cfg).expect("h solver");
+    let uniform_ew = GridEdgeWeights {
+        horizontal: vec![9u16; 4 * 3],
+        vertical: vec![9u16; 4 * 3],
+    };
+    let (_, h_warm_init) = h_solver
+        .solve_with_warm_state(&h_defects, Some(&uniform_ew))
+        .expect("h warm init");
+    let (h_inc_sol, h_warm2, h_inc_cert) = h_solver
+        .re_solve_incremental_with_certificate(&h_warm_init, &h_defects, Some(&h_ew))
+        .expect("h warm incremental");
+    verify_primal_dual_certificate(&h_grid, wmode, &h_defects, Some(&h_ew), &h_inc_sol, &h_inc_cert)
+        .expect("h warm inc cert");
+    assert_eq!(h_inc_sol.total_weight, 3);
+    assert_eq!(h_inc_sol.pairs[0].torus_crossing, [true, false]);
+    assert_eq!(h_inc_sol.homology_winding, Some([true, false]));
+
+    let h_shifted_defects = vec![NodeId(0), NodeId(3)];
+    let mut h_shifted_horiz = vec![9u16; 4 * 3];
+    h_shifted_horiz[0] = 1;
+    h_shifted_horiz[1] = 1;
+    h_shifted_horiz[2] = 1;
+    h_shifted_horiz[3] = 9;
+    let h_shifted_ew = GridEdgeWeights {
+        horizontal: h_shifted_horiz,
+        vertical: vec![9u16; 4 * 3],
+    };
+    let h_place = WindowPlacement::from_origin(4, 3, 1, 0);
+    let (h_win_sol, _, h_win_cert) = h_solver
+        .re_solve_window_with_certificate(
+            &h_warm2,
+            h_place,
+            &h_shifted_defects,
+            Some(&h_shifted_ew),
+        )
+        .expect("h warm window");
+    verify_primal_dual_certificate(
+        &h_grid,
+        wmode,
+        &h_shifted_defects,
+        Some(&h_shifted_ew),
+        &h_win_sol,
+        &h_win_cert,
+    )
+    .expect("h warm win cert");
+    assert_eq!(h_win_sol.total_weight, 3);
+    assert_eq!(h_win_sol.pairs[0].torus_crossing, [false, false]);
+    assert_eq!(h_win_sol.homology_winding, Some([false, false]));
+
+    let h_win_wrap_ew = GridEdgeWeights {
+        horizontal: vec![9, 1, 1, 1, 9, 9, 9, 9, 9, 9, 9, 9],
+        vertical: vec![9u16; 4 * 3],
+    };
+    let (h_win_wrap_sol, _, h_win_wrap_cert) = h_solver
+        .re_solve_window_with_certificate(
+            &h_warm2,
+            WindowPlacement::from_origin(4, 3, 0, 0),
+            &h_defects,
+            Some(&h_win_wrap_ew),
+        )
+        .expect("h warm window wrap");
+    verify_primal_dual_certificate(
+        &h_grid,
+        wmode,
+        &h_defects,
+        Some(&h_win_wrap_ew),
+        &h_win_wrap_sol,
+        &h_win_wrap_cert,
+    )
+    .expect("h warm win wrap cert");
+    assert_eq!(h_win_wrap_sol.total_weight, 3);
+    assert_eq!(h_win_wrap_sol.pairs[0].torus_crossing, [true, false]);
+    assert_eq!(h_win_wrap_sol.homology_winding, Some([true, false]));
+
+    let mut serial_h_solver = WarpBlossomSolver::new(
+        h_topo,
+        wmode,
+        SolverConfig {
+            parallel_threads: 1,
+            enable_dist1_prematch: false,
+            verify_certificate_debug: true,
+            ..SolverConfig::default()
+        },
+    )
+    .expect("serial h solver");
+    let (_, serial_h_warm) = serial_h_solver
+        .solve_with_warm_state(&h_defects, Some(&h_ew))
+        .expect("serial h warm");
+    let (from_serial_sol, _, from_serial_cert) = h_solver
+        .re_solve_incremental_with_certificate(&serial_h_warm, &h_defects, Some(&h_ew))
+        .expect("warm from serial");
+    verify_primal_dual_certificate(
+        &h_grid,
+        wmode,
+        &h_defects,
+        Some(&h_ew),
+        &from_serial_sol,
+        &from_serial_cert,
+    )
+    .expect("warm from serial cert");
+    assert_eq!(from_serial_sol.total_weight, 3);
+    assert_eq!(from_serial_sol.pairs[0].torus_crossing, [true, false]);
+    assert_eq!(from_serial_sol.homology_winding, Some([true, false]));
+
+    let v_topo = Topology::TorusGrid2D {
+        width: 3,
+        height: 4,
+    };
+    let v_grid = ImplicitGrid::new(v_topo).expect("v grid");
+    let mut v_vert = vec![9u16; 3 * 4];
+    v_vert[0] = 9;
+    v_vert[3] = 1;
+    v_vert[6] = 1;
+    v_vert[9] = 1;
+    let v_ew = GridEdgeWeights {
+        horizontal: vec![9u16; 3 * 4],
+        vertical: v_vert,
+    };
+    let v_defects = vec![NodeId(0), NodeId(3)];
+    for executor in [ParallelExecutor::SpinPool, ParallelExecutor::Rayon] {
+        let cfg = SolverConfig {
+            parallel_threads: 2,
+            tile_grid: Some((1, 2)),
+            enable_dist1_prematch: false,
+            verify_certificate_debug: true,
+            ..SolverConfig::default()
+        };
+        let (sol, cert) = solve_parallel_with_executor(
+            &v_grid,
+            wmode,
+            &cfg,
+            &v_defects,
+            Some(&v_ew),
+            true,
+            executor,
+            None,
+        )
+        .expect("v parallel");
+        verify_primal_dual_certificate(
+            &v_grid,
+            wmode,
+            &v_defects,
+            Some(&v_ew),
+            &sol,
+            cert.as_ref().expect("cert"),
+        )
+        .expect("v parallel cert");
+        assert_eq!(sol.total_weight, 3);
+        assert_eq!(sol.pairs.len(), 1);
+        assert_eq!(sol.pairs[0].torus_crossing, [false, true]);
+        assert_eq!(sol.homology_winding, Some([false, true]));
+    }
+    let mut v_solver = WarpBlossomSolver::new(v_topo, wmode, warm_cfg).expect("v solver");
+    let (_, v_warm) = v_solver
+        .solve_with_warm_state(&v_defects, Some(&v_ew))
+        .expect("v warm");
+    let (v_inc_sol, _, v_inc_cert) = v_solver
+        .re_solve_incremental_with_certificate(&v_warm, &v_defects, Some(&v_ew))
+        .expect("v inc");
+    verify_primal_dual_certificate(&v_grid, wmode, &v_defects, Some(&v_ew), &v_inc_sol, &v_inc_cert)
+        .expect("v inc cert");
+    assert_eq!(v_inc_sol.total_weight, 3);
+    assert_eq!(v_inc_sol.pairs[0].torus_crossing, [false, true]);
+    assert_eq!(v_inc_sol.homology_winding, Some([false, true]));
+
+    let t2_topo = Topology::TorusGrid2D {
+        width: 2,
+        height: 2,
+    };
+    let t2_grid = ImplicitGrid::new(t2_topo).expect("t2 grid");
+    let t2_ew = GridEdgeWeights {
+        horizontal: vec![9, 1, 9, 9],
+        vertical: vec![9, 9, 9, 9],
+    };
+    let t2_defects = vec![NodeId(0), NodeId(1)];
+    let t2_cfg = SolverConfig {
+        parallel_threads: 2,
+        tile_grid: Some((1, 1)),
+        enable_dist1_prematch: false,
+        verify_certificate_debug: true,
+        ..SolverConfig::default()
+    };
+    let (t2_sol, t2_cert) = solve_parallel_with_executor(
+        &t2_grid,
+        wmode,
+        &t2_cfg,
+        &t2_defects,
+        Some(&t2_ew),
+        true,
+        ParallelExecutor::SpinPool,
+        None,
+    )
+    .expect("t2 parallel");
+    verify_primal_dual_certificate(
+        &t2_grid,
+        wmode,
+        &t2_defects,
+        Some(&t2_ew),
+        &t2_sol,
+        t2_cert.as_ref().expect("cert"),
+    )
+    .expect("t2 cert");
+    assert_eq!(t2_sol.total_weight, 1);
+    assert_eq!(t2_sol.pairs[0].torus_crossing, [true, false]);
+    assert_eq!(t2_sol.homology_winding, Some([true, false]));
+}
+
+#[test]
+fn weighted_strip_avoids_doubled_i32_overflow_and_reports_true_overflow() {
+    let wmode = WeightMode::SmallIntegerWeight {
+        max_edge_weight: u16::MAX,
+    };
+    let ok_topo = Topology::PlanarGrid2D {
+        width: 16_386,
+        height: 1,
+        boundary_mode: BoundaryMode::Free,
+    };
+    let ok_grid = ImplicitGrid::new(ok_topo).expect("ok grid");
+    let ok_ew = GridEdgeWeights {
+        horizontal: vec![u16::MAX; 16_385],
+        vertical: Vec::new(),
+    };
+    let ok_defects = [NodeId(0), NodeId(16_385)];
+    for tile_grid in [(1, 1), (2, 1)] {
+        for executor in [ParallelExecutor::SpinPool, ParallelExecutor::Rayon] {
+            let cfg = SolverConfig {
+                parallel_threads: 2,
+                tile_grid: Some(tile_grid),
+                enable_dist1_prematch: false,
+                verify_certificate_debug: true,
+                ..SolverConfig::default()
+            };
+            let (sol, cert) = solve_parallel_with_executor(
+                &ok_grid,
+                wmode,
+                &cfg,
+                &ok_defects,
+                Some(&ok_ew),
+                true,
+                executor,
+                None,
+            )
+            .expect("valid large strip");
+            let cert = cert.expect("cert");
+            verify_primal_dual_certificate(
+                &ok_grid,
+                wmode,
+                &ok_defects,
+                Some(&ok_ew),
+                &sol,
+                &cert,
+            )
+            .expect("valid large strip cert");
+            assert_eq!(sol.total_weight, 1_073_790_975);
+            assert_eq!(sol.dual_objective_2x, 2_147_581_950);
+        }
+    }
+
+    let ov_topo = Topology::PlanarGrid2D {
+        width: 32_770,
+        height: 1,
+        boundary_mode: BoundaryMode::Free,
+    };
+    let ov_grid = ImplicitGrid::new(ov_topo).expect("ov grid");
+    let ov_ew = GridEdgeWeights {
+        horizontal: vec![u16::MAX; 32_769],
+        vertical: Vec::new(),
+    };
+    let ov_defects = [NodeId(0), NodeId(32_769)];
+    for tile_grid in [(1, 1), (2, 1)] {
+        let cfg = SolverConfig {
+            parallel_threads: 2,
+            tile_grid: Some(tile_grid),
+            enable_dist1_prematch: false,
+            verify_certificate_debug: true,
+            ..SolverConfig::default()
+        };
+        let err = solve_parallel_with_executor(
+            &ov_grid,
+            wmode,
+            &cfg,
+            &ov_defects,
+            Some(&ov_ew),
+            false,
+            ParallelExecutor::SpinPool,
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(err, WarpError::WeightOverflow);
+    }
 }

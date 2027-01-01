@@ -63,7 +63,7 @@ impl<T> RadixHeap<T> {
 
     #[inline]
     pub fn push(&mut self, key: u32, val: T) {
-        debug_assert!(key >= self.last_key);
+        assert!(key >= self.last_key, "radix heap key moved backward");
         let b = Self::bucket_index(key ^ self.last_key);
         self.buckets[b].push((key, val));
         self.non_empty |= 1u64 << b;
@@ -204,8 +204,11 @@ impl EventRadixHeap {
 
     #[inline]
     pub fn push_edge(&mut self, key: u64, payload: u64) {
-        debug_assert!(key >= self.last_key);
-        debug_assert!((payload & SHRINK_TAG) == 0);
+        assert!(key >= self.last_key, "radix heap key moved backward");
+        assert!(
+            (payload & SHRINK_TAG) == 0,
+            "radix heap payload high bit is reserved"
+        );
         let diff = key ^ self.last_key;
         if diff == 0 {
             self.edge_now.push(payload);
@@ -227,8 +230,11 @@ impl EventRadixHeap {
 
     #[inline]
     pub fn push_shrink(&mut self, key: u64, payload: u64) {
-        debug_assert!(key >= self.last_key);
-        debug_assert!((payload & SHRINK_TAG) == 0);
+        assert!(key >= self.last_key, "radix heap key moved backward");
+        assert!(
+            (payload & SHRINK_TAG) == 0,
+            "radix heap payload high bit is reserved"
+        );
         let diff = key ^ self.last_key;
         if diff == 0 {
             self.shrink_now.push(payload);
@@ -527,5 +533,37 @@ mod tests {
         heap.clear();
         assert!(heap.bucket_min.iter().all(|&m| m == u32::MAX));
         assert_eq!(heap.last_key(), 0);
+    }
+
+    #[test]
+    #[should_panic(expected = "radix heap payload high bit is reserved")]
+    fn event_radix_heap_rejects_reserved_high_bit_on_push_edge() {
+        let mut heap = EventRadixHeap::new();
+        heap.push_edge(0, SHRINK_TAG);
+    }
+
+    #[test]
+    #[should_panic(expected = "radix heap payload high bit is reserved")]
+    fn event_radix_heap_rejects_reserved_high_bit_on_push_shrink() {
+        let mut heap = EventRadixHeap::new();
+        heap.push_shrink(0, SHRINK_TAG | 1);
+    }
+
+    #[test]
+    #[should_panic(expected = "radix heap key moved backward")]
+    fn event_radix_heap_rejects_backward_key_on_push_edge() {
+        let mut heap = EventRadixHeap::new();
+        heap.push_edge(10, 1);
+        assert_eq!(heap.pop_min(), Some((10, false, 1)));
+        heap.push_edge(9, 2);
+    }
+
+    #[test]
+    #[should_panic(expected = "radix heap key moved backward")]
+    fn radix_heap_rejects_backward_key() {
+        let mut heap: RadixHeap<u32> = RadixHeap::new();
+        heap.push(10, 1);
+        assert_eq!(heap.pop_min(), Some((10, 1)));
+        heap.push(9, 2);
     }
 }

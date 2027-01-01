@@ -7,6 +7,7 @@ use crate::grid::{
     ImplicitGrid, MagicDiv, DIR_BOUNDARY, DIR_DOWN, DIR_LEFT, DIR_RIGHT, DIR_UP,
     MAX_EDGE_EVENT_NODES,
 };
+use crate::radix_heap::RadixHeap;
 use crate::spin_pool::SpinPool;
 use crate::traits::{DualGridMetric, MwpmBackend};
 use crate::types::{
@@ -714,6 +715,18 @@ const fn opposite_dir(dir: u8) -> u8 {
         DIR_RIGHT => DIR_LEFT,
         DIR_UP => DIR_DOWN,
         _ => DIR_UP,
+    }
+}
+
+#[inline]
+const fn checked_event_time<const UNIT_WEIGHT: bool>(time: i32, dt: i32) -> Result<i32, WarpError> {
+    if UNIT_WEIGHT {
+        Ok(time + dt)
+    } else {
+        match time.checked_add(dt) {
+            Some(t) => Ok(t),
+            None => Err(WarpError::WeightOverflow),
+        }
     }
 }
 
@@ -1799,6 +1812,27 @@ impl TileArena {
     }
 
     #[inline]
+    fn current_radius_mode<const UNIT_WEIGHT: bool>(
+        &self,
+        r: u32,
+        time: i32,
+    ) -> Result<i32, WarpError> {
+        if UNIT_WEIGHT {
+            return Ok(self.current_radius(r, time));
+        }
+        let ri = r as usize;
+        match self.state[ri] {
+            STATE_PLUS => self.radius_offset[ri]
+                .checked_add(time)
+                .ok_or(WarpError::WeightOverflow),
+            STATE_MINUS => self.radius_offset[ri]
+                .checked_sub(time)
+                .ok_or(WarpError::WeightOverflow),
+            _ => Ok(self.radius_offset[ri]),
+        }
+    }
+
+    #[inline]
     fn find_top_and_offset(&mut self, r: u32) -> (u32, i32) {
         let ri = r as usize;
         let p_enc = self.uf_parent[ri];
@@ -1871,6 +1905,55 @@ impl TileArena {
         let (top, off) = self.find_top_and_offset(own);
         let ex = backing.frozen_excess(self, v) + off + self.current_radius(top, time);
         (top, ex)
+    }
+
+    #[inline]
+    fn vertex_top_and_excess_mode<const UNIT_WEIGHT: bool, S: NodeBacking>(
+        &mut self,
+        backing: &S,
+        v: u32,
+        time: i32,
+    ) -> Result<(u32, i32), WarpError> {
+        if UNIT_WEIGHT {
+            return Ok(self.vertex_top_and_excess_with(backing, v, time));
+        }
+        let own = backing.owner(self, v);
+        if own == NONE_U32 {
+            return Ok((NONE_U32, 0));
+        }
+        let (top, off) = self.find_top_and_offset(own);
+        let cur_r = self.current_radius_mode::<false>(top, time)?;
+        let ex_i64 = i64::from(backing.frozen_excess(self, v)) + i64::from(off) + i64::from(cur_r);
+        let ex = i32::try_from(ex_i64).map_err(|_| WarpError::WeightOverflow)?;
+        Ok((top, ex))
+    }
+
+    #[inline]
+    fn set_region_state_mode<const UNIT_WEIGHT: bool>(
+        &mut self,
+        r: u32,
+        new_state: u8,
+        time: i32,
+    ) -> Result<(), WarpError> {
+        if UNIT_WEIGHT {
+            self.set_region_state(r, new_state, time);
+            return Ok(());
+        }
+        let ri = r as usize;
+        let cur_r = self.current_radius_mode::<false>(r, time)?;
+        let next_off = match new_state {
+            STATE_PLUS => cur_r.checked_sub(time).ok_or(WarpError::WeightOverflow)?,
+            STATE_MINUS => cur_r.checked_add(time).ok_or(WarpError::WeightOverflow)?,
+            _ => cur_r,
+        };
+        self.state[ri] = new_state;
+        self.radius_offset[ri] = next_off;
+        let slot = self.tree_slot[ri];
+        if is_real_tree_slot(slot) {
+            let gen = self.next_shrink_gen();
+            self.tree_slots[real_tree_slot_index(slot)].shrink_gen = gen;
+        }
+        Ok(())
     }
 
     #[inline]
@@ -2444,7 +2527,7 @@ fn solve_parallel_typed<
         drop(global_nodes);
         root_arena.release_solver_only_buffers(false);
         let (pairs, total_weight, homology_winding) =
-            extract_matching_tiled::<IS_TORUS, UNIT_WEIGHT>(grid, &root_arena);
+            extract_matching_tiled::<IS_TORUS, UNIT_WEIGHT>(grid, &root_arena, edge_weights)?;
         let dual_objective_2x = compute_dual_objective_2x_tiled(&root_arena);
         let mut stats = root_arena.stats;
         stats.num_nodes = n_nodes;
@@ -2476,7 +2559,7 @@ fn solve_parallel_typed<
 
     root_arena.release_solver_only_buffers(true);
     let (pairs, total_weight, homology_winding) =
-        extract_matching_tiled::<IS_TORUS, UNIT_WEIGHT>(grid, &root_arena);
+        extract_matching_tiled::<IS_TORUS, UNIT_WEIGHT>(grid, &root_arena, edge_weights)?;
     let dual_objective_2x = compute_dual_objective_2x_tiled(&root_arena);
     let mut stats = root_arena.stats;
     stats.num_nodes = n_nodes;
@@ -2806,7 +2889,7 @@ fn solve_leaf_tile_shared_owned<
                 allow_wrap_y,
                 u,
                 start_time,
-            );
+            )?;
         }
     }
 
@@ -5861,16 +5944,16 @@ fn resume_merged_arena_with_backing<
                 arena.tree_slots[slot].parent_peer_leaf = m.parent_peer_leaf;
                 arena.add_to_tree_list(tid, m.region);
                 if m.was_plus {
-                    arena.set_region_state(m.region, STATE_PLUS, start_time);
+                    arena.set_region_state_mode::<UNIT_WEIGHT>(m.region, STATE_PLUS, start_time)?;
                     plus_regions.push(m.region);
                 } else {
-                    arena.set_region_state(m.region, STATE_MINUS, start_time);
+                    arena.set_region_state_mode::<UNIT_WEIGHT>(m.region, STATE_MINUS, start_time)?;
                     minus_regions.push(m.region);
                 }
             }
         } else {
             arena.tree_slot[ri] = SINGLETON_TREE_TAG;
-            arena.set_region_state(pt.root, STATE_PLUS, start_time);
+            arena.set_region_state_mode::<UNIT_WEIGHT>(pt.root, STATE_PLUS, start_time)?;
             plus_regions.push(pt.root);
         }
         unmatched_trees += 1;
@@ -5881,7 +5964,7 @@ fn resume_merged_arena_with_backing<
     }
 
     for r in minus_regions {
-        schedule_shrink_event_with_backing(arena, backing, r, start_time);
+        schedule_shrink_event_with_backing::<UNIT_WEIGHT, S>(arena, backing, r, start_time)?;
     }
 
     for r in plus_regions {
@@ -5894,7 +5977,7 @@ fn resume_merged_arena_with_backing<
             allow_wrap_y,
             r,
             start_time,
-        );
+        )?;
     }
 
     run_blossom_loop_with_backing::<IS_TORUS, OPEN_BOUNDARY, UNIT_WEIGHT, S>(
@@ -5964,26 +6047,14 @@ fn run_blossom_loop_with_backing<
         let t_edge = arena.edge_queue.peek_next_time(time);
         let t_shrink = arena.shrink_queue.peek_next_time(time);
         let t_seam = arena.seam_queue.peek_next_time(time);
-        let mut next_t = i32::MAX;
-        if let Some(t) = t_edge {
-            if t < next_t {
-                next_t = t;
-            }
+        let mut next_t: Option<i32> = None;
+        for cand in [t_edge, t_shrink, t_seam].into_iter().flatten() {
+            next_t = Some(next_t.map_or(cand, |cur| cur.min(cand)));
         }
-        if let Some(t) = t_shrink {
-            if t < next_t {
-                next_t = t;
-            }
-        }
-        if let Some(t) = t_seam {
-            if t < next_t {
-                next_t = t;
-            }
-        }
-        if next_t == i32::MAX {
+        let Some(t) = next_t else {
             return Err(WarpError::CertificateInvalid);
-        }
-        time = next_t;
+        };
+        time = t;
         arena.edge_queue.advance_to(time);
         arena.shrink_queue.advance_to(time);
         arena.seam_queue.advance_to(time);
@@ -5999,7 +6070,7 @@ fn run_blossom_loop_with_backing<
                     allow_wrap_y,
                     packed,
                     time,
-                );
+                )?;
                 if arena.should_gc_dead_blossoms() {
                     arena.gc_dead_blossoms();
                 }
@@ -6014,7 +6085,7 @@ fn run_blossom_loop_with_backing<
                     packed,
                     time,
                     &mut unmatched_trees,
-                );
+                )?;
             } else if let Some(packed) = arena.seam_queue.pop_at(time) {
                 handle_seam_event_with_backing::<IS_TORUS, OPEN_BOUNDARY, UNIT_WEIGHT, S>(
                     grid,
@@ -6026,7 +6097,7 @@ fn run_blossom_loop_with_backing<
                     packed,
                     time,
                     &mut unmatched_trees,
-                );
+                )?;
             } else {
                 break;
             }
@@ -6050,7 +6121,7 @@ pub(crate) fn schedule_outgoing_vertex_tiled<
     allow_wrap_y: bool,
     u: u32,
     time: i32,
-) {
+) -> Result<(), WarpError> {
     schedule_outgoing_vertex_with_backing::<IS_TORUS, OPEN_BOUNDARY, UNIT_WEIGHT, LocalNodeBacking>(
         grid,
         edge_weights,
@@ -6060,7 +6131,7 @@ pub(crate) fn schedule_outgoing_vertex_tiled<
         allow_wrap_y,
         u,
         time,
-    );
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6079,8 +6150,8 @@ fn schedule_outgoing_vertex_with_backing<
     allow_wrap_y: bool,
     u: u32,
     time: i32,
-) {
-    let (ru, ex_u) = arena.vertex_top_and_excess_with(backing, u, time);
+) -> Result<(), WarpError> {
+    let (ru, ex_u) = arena.vertex_top_and_excess_mode::<UNIT_WEIGHT, S>(backing, u, time)?;
     debug_assert!(ru != NONE_U32 && arena.state[ru as usize] == STATE_PLUS);
     let rect = arena.rect;
     let gw = grid.width();
@@ -6091,7 +6162,8 @@ fn schedule_outgoing_vertex_with_backing<
         match backing.step_xy::<IS_TORUS>(rect, gw, gh, allow_wrap_x, allow_wrap_y, u, gx, gy, dir)
         {
             TileStep::Interior(v) => {
-                let (rv, ex_v) = arena.vertex_top_and_excess_with(backing, v, time);
+                let (rv, ex_v) =
+                    arena.vertex_top_and_excess_mode::<UNIT_WEIGHT, S>(backing, v, time)?;
                 if rv == ru {
                     continue;
                 }
@@ -6105,19 +6177,20 @@ fn schedule_outgoing_vertex_with_backing<
                 if rv == NONE_U32 {
                     let dt = w_2x - ex_u;
                     debug_assert!(dt >= 0);
-                    arena.edge_queue.push(time + dt, pack_edge_event(u, dir));
+                    let ev_t = checked_event_time::<UNIT_WEIGHT>(time, dt)?;
+                    arena.edge_queue.push(ev_t, pack_edge_event(u, dir));
                 } else {
                     let sv = arena.state[rv as usize];
                     if sv == STATE_FROZEN {
                         let dt = w_2x - ex_u - ex_v;
                         debug_assert!(dt >= 0);
-                        arena.edge_queue.push(time + dt, pack_edge_event(u, dir));
+                        let ev_t = checked_event_time::<UNIT_WEIGHT>(time, dt)?;
+                        arena.edge_queue.push(ev_t, pack_edge_event(u, dir));
                     } else if sv == STATE_PLUS {
                         let slack = w_2x - ex_u - ex_v;
                         debug_assert!(slack >= 0 && (slack & 1) == 0);
-                        arena
-                            .edge_queue
-                            .push(time + (slack >> 1), pack_edge_event(u, dir));
+                        let ev_t = checked_event_time::<UNIT_WEIGHT>(time, slack >> 1)?;
+                        arena.edge_queue.push(ev_t, pack_edge_event(u, dir));
                     }
                 }
             }
@@ -6131,7 +6204,8 @@ fn schedule_outgoing_vertex_with_backing<
                 );
                 let dt = cap - ex_u;
                 debug_assert!(dt >= 0);
-                arena.seam_queue.push(time + dt, pack_edge_event(u, dir));
+                let ev_t = checked_event_time::<UNIT_WEIGHT>(time, dt)?;
+                arena.seam_queue.push(ev_t, pack_edge_event(u, dir));
             }
             TileStep::NoEdge => {}
         }
@@ -6147,10 +6221,10 @@ fn schedule_outgoing_vertex_with_backing<
         );
         let dt = w_2x - ex_u;
         debug_assert!(dt >= 0);
-        arena
-            .edge_queue
-            .push(time + dt, pack_edge_event(u, DIR_BOUNDARY));
+        let ev_t = checked_event_time::<UNIT_WEIGHT>(time, dt)?;
+        arena.edge_queue.push(ev_t, pack_edge_event(u, DIR_BOUNDARY));
     }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6168,7 +6242,7 @@ fn schedule_region_as_plus_with_backing<
     allow_wrap_y: bool,
     root_r: u32,
     time: i32,
-) {
+) -> Result<(), WarpError> {
     arena.dfs_stack.clear();
     arena.dfs_stack.push(root_r);
     while let Some(r) = arena.dfs_stack.pop() {
@@ -6183,7 +6257,7 @@ fn schedule_region_as_plus_with_backing<
                 allow_wrap_y,
                 v,
                 time,
-            );
+            )?;
             v = backing.vert_next(arena, v);
         }
         if arena.is_blossom(r) {
@@ -6195,6 +6269,7 @@ fn schedule_region_as_plus_with_backing<
             }
         }
     }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6212,7 +6287,7 @@ fn notify_plus_neighbors_of_frozen_region_with_backing<
     allow_wrap_y: bool,
     root_r: u32,
     time: i32,
-) {
+) -> Result<(), WarpError> {
     let rect = arena.rect;
     let gw = grid.width();
     let gh = grid.height();
@@ -6221,7 +6296,7 @@ fn notify_plus_neighbors_of_frozen_region_with_backing<
     while let Some(r) = arena.dfs_stack.pop() {
         let mut v = arena.owned_head[r as usize];
         while v != NONE_U32 {
-            let (_, ex_v) = arena.vertex_top_and_excess_with(backing, v, time);
+            let (_, ex_v) = arena.vertex_top_and_excess_mode::<UNIT_WEIGHT, S>(backing, v, time)?;
             let (gy, gx) = backing.divmod_global_xy(grid, arena, v);
             for dir in 0..4u8 {
                 if let TileStep::Interior(u) = backing.step_xy::<IS_TORUS>(
@@ -6235,7 +6310,8 @@ fn notify_plus_neighbors_of_frozen_region_with_backing<
                     gy,
                     dir,
                 ) {
-                    let (ru, ex_u) = arena.vertex_top_and_excess_with(backing, u, time);
+                    let (ru, ex_u) =
+                        arena.vertex_top_and_excess_mode::<UNIT_WEIGHT, S>(backing, u, time)?;
                     if ru != NONE_U32 && arena.state[ru as usize] == STATE_PLUS {
                         let opp = opposite_dir(dir);
                         let w_2x = global_dir_weight_2x_xy::<IS_TORUS, UNIT_WEIGHT>(
@@ -6247,7 +6323,8 @@ fn notify_plus_neighbors_of_frozen_region_with_backing<
                         );
                         let dt = w_2x - ex_u - ex_v;
                         debug_assert!(dt >= 0);
-                        arena.edge_queue.push(time + dt, pack_edge_event(u, opp));
+                        let ev_t = checked_event_time::<UNIT_WEIGHT>(time, dt)?;
+                        arena.edge_queue.push(ev_t, pack_edge_event(u, opp));
                     }
                 }
             }
@@ -6262,27 +6339,38 @@ fn notify_plus_neighbors_of_frozen_region_with_backing<
             }
         }
     }
+    Ok(())
 }
 
 #[inline]
-fn schedule_shrink_event_with_backing<S: NodeBacking>(
+fn schedule_shrink_event_with_backing<const UNIT_WEIGHT: bool, S: NodeBacking>(
     arena: &mut TileArena,
     backing: &S,
     r: u32,
     time: i32,
-) {
+) -> Result<(), WarpError> {
     let ri = r as usize;
     debug_assert_eq!(arena.state[ri], STATE_MINUS);
     let head = arena.owned_head[ri];
+    let cur_r = arena.current_radius_mode::<UNIT_WEIGHT>(r, time)?;
     let dt = if head != NONE_U32 && head != arena.leaf_node[ri] {
-        backing.frozen_excess(arena, head) + arena.current_radius(r, time)
+        if UNIT_WEIGHT {
+            backing.frozen_excess(arena, head) + cur_r
+        } else {
+            backing
+                .frozen_excess(arena, head)
+                .checked_add(cur_r)
+                .ok_or(WarpError::WeightOverflow)?
+        }
     } else {
-        arena.current_radius(r, time)
+        cur_r
     };
     debug_assert!(dt >= 0);
     let slot = arena.tree_slot[ri];
     let gen = arena.tree_slots[real_tree_slot_index(slot)].shrink_gen;
-    arena.shrink_queue.push(time + dt, pack_shrink_event(r, gen));
+    let ev_t = checked_event_time::<UNIT_WEIGHT>(time, dt)?;
+    arena.shrink_queue.push(ev_t, pack_shrink_event(r, gen));
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6300,17 +6388,17 @@ fn handle_shrink_event_with_backing<
     allow_wrap_y: bool,
     packed: u64,
     time: i32,
-) {
+) -> Result<(), WarpError> {
     let (r, gen) = unpack_shrink_event(packed);
     let ri = r as usize;
     if ri >= arena.state.len() || arena.state[ri] != STATE_MINUS || arena.parent_blossom[ri] != 0 {
-        return;
+        return Ok(());
     }
     let slot = arena.tree_slot[ri];
     if !is_real_tree_slot(slot)
         || arena.tree_slots[real_tree_slot_index(slot)].shrink_gen != gen
     {
-        return;
+        return Ok(());
     }
     let si = real_tree_slot_index(slot);
 
@@ -6344,7 +6432,8 @@ fn handle_shrink_event_with_backing<
                 gy,
                 dir,
             ) {
-                let (ru, ex_u) = arena.vertex_top_and_excess_with(backing, u, time);
+                let (ru, ex_u) =
+                    arena.vertex_top_and_excess_mode::<UNIT_WEIGHT, S>(backing, u, time)?;
                 if ru != NONE_U32 && arena.state[ru as usize] == STATE_PLUS {
                     let opp = opposite_dir(dir);
                     let w_2x = global_dir_weight_2x_xy::<IS_TORUS, UNIT_WEIGHT>(
@@ -6356,15 +6445,16 @@ fn handle_shrink_event_with_backing<
                     );
                     let dt = w_2x - ex_u;
                     debug_assert!(dt >= 0);
-                    arena.edge_queue.push(time + dt, pack_edge_event(u, opp));
+                    let ev_t = checked_event_time::<UNIT_WEIGHT>(time, dt)?;
+                    arena.edge_queue.push(ev_t, pack_edge_event(u, opp));
                 }
             }
         }
 
         let next_gen = arena.next_shrink_gen();
         arena.tree_slots[si].shrink_gen = next_gen;
-        schedule_shrink_event_with_backing(arena, backing, r, time);
-        return;
+        schedule_shrink_event_with_backing::<UNIT_WEIGHT, S>(arena, backing, r, time)?;
+        return Ok(());
     }
 
     debug_assert_eq!(arena.current_radius(r, time), 0);
@@ -6378,7 +6468,7 @@ fn handle_shrink_event_with_backing<
             allow_wrap_y,
             r,
             time,
-        );
+        )?;
         arena.stats.blossoms_expanded += 1;
     } else {
         let u_reg = arena.match_region[ri];
@@ -6397,9 +6487,10 @@ fn handle_shrink_event_with_backing<
             leaf_u,
             leaf_w,
             time,
-        );
+        )?;
         arena.stats.blossoms_created += 1;
     }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6418,18 +6509,19 @@ fn handle_seam_event_with_backing<
     packed: u32,
     time: i32,
     unmatched_trees: &mut u32,
-) {
+) -> Result<(), WarpError> {
     let (u, dir) = unpack_edge_event(packed);
-    let (ru, ex_u) = arena.vertex_top_and_excess_with(backing, u, time);
+    let (ru, ex_u) = arena.vertex_top_and_excess_mode::<UNIT_WEIGHT, S>(backing, u, time)?;
     if ru == NONE_U32 || arena.state[ru as usize] != STATE_PLUS {
-        return;
+        return Ok(());
     }
 
     let (gy, gx) = backing.divmod_global_xy(grid, arena, u);
     let cap = global_seam_cap_2x_xy::<IS_TORUS, UNIT_WEIGHT>(grid, gx, gy, dir, edge_weights);
     if ex_u < cap {
-        arena.seam_queue.push(time + (cap - ex_u), packed);
-        return;
+        let ev_t = checked_event_time::<UNIT_WEIGHT>(time, cap - ex_u)?;
+        arena.seam_queue.push(ev_t, packed);
+        return Ok(());
     }
     debug_assert_eq!(ex_u, cap);
 
@@ -6448,7 +6540,7 @@ fn handle_seam_event_with_backing<
             blocking_seam_mask,
             skip_notify,
             time,
-        );
+        )?;
     } else {
         let tid = arena.tree_id_of(ru);
         debug_assert!(arena.tree_root_region[tid as usize] != NONE_U32);
@@ -6463,8 +6555,9 @@ fn handle_seam_event_with_backing<
             blocking_seam_mask,
             skip_notify,
             time,
-        );
+        )?;
     }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6483,11 +6576,11 @@ fn handle_edge_event_with_backing<
     packed: u32,
     time: i32,
     unmatched_trees: &mut u32,
-) {
+) -> Result<(), WarpError> {
     let (u, dir) = unpack_edge_event(packed);
-    let (ru, ex_u) = arena.vertex_top_and_excess_with(backing, u, time);
+    let (ru, ex_u) = arena.vertex_top_and_excess_mode::<UNIT_WEIGHT, S>(backing, u, time)?;
     if ru == NONE_U32 || arena.state[ru as usize] != STATE_PLUS {
-        return;
+        return Ok(());
     }
 
     let rect = arena.rect;
@@ -6496,10 +6589,9 @@ fn handle_edge_event_with_backing<
 
     if OPEN_BOUNDARY && dir == DIR_BOUNDARY {
         if ex_u < w_2x {
-            arena
-                .edge_queue
-                .push(time + (w_2x - ex_u), pack_edge_event(u, DIR_BOUNDARY));
-            return;
+            let ev_t = checked_event_time::<UNIT_WEIGHT>(time, w_2x - ex_u)?;
+            arena.edge_queue.push(ev_t, pack_edge_event(u, DIR_BOUNDARY));
+            return Ok(());
         }
         debug_assert_eq!(ex_u, w_2x);
         let leaf_u = backing.source_leaf(arena, u);
@@ -6516,9 +6608,9 @@ fn handle_edge_event_with_backing<
             leaf_u,
             skip_notify,
             time,
-        );
+        )?;
         arena.stats.augmentations += 1;
-        return;
+        return Ok(());
     }
 
     let TileStep::Interior(v) = backing.step_xy::<IS_TORUS>(
@@ -6532,22 +6624,21 @@ fn handle_edge_event_with_backing<
         gy,
         dir,
     ) else {
-        return;
+        return Ok(());
     };
-    let (rv, ex_v) = arena.vertex_top_and_excess_with(backing, v, time);
+    let (rv, ex_v) = arena.vertex_top_and_excess_mode::<UNIT_WEIGHT, S>(backing, v, time)?;
     if rv == ru {
-        return;
+        return Ok(());
     }
 
     if rv == NONE_U32 {
         if ex_u < w_2x {
-            arena
-                .edge_queue
-                .push(time + (w_2x - ex_u), pack_edge_event(u, dir));
-            return;
+            let ev_t = checked_event_time::<UNIT_WEIGHT>(time, w_2x - ex_u)?;
+            arena.edge_queue.push(ev_t, pack_edge_event(u, dir));
+            return Ok(());
         }
         debug_assert_eq!(ex_u, w_2x);
-        let cur_r = arena.current_radius(ru, time);
+        let cur_r = arena.current_radius_mode::<UNIT_WEIGHT>(ru, time)?;
         let src_u = backing.source_leaf(arena, u);
         backing.set_owner(arena, v, ru);
         backing.set_source_leaf(arena, v, src_u);
@@ -6565,26 +6656,26 @@ fn handle_edge_event_with_backing<
             allow_wrap_y,
             v,
             time,
-        );
-        return;
+        )?;
+        return Ok(());
     }
 
     let sv = arena.state[rv as usize];
     if sv == STATE_MINUS {
-        return;
+        return Ok(());
     }
 
     let slack = w_2x - ex_u - ex_v;
     if slack > 0 {
         if sv == STATE_FROZEN {
-            arena.edge_queue.push(time + slack, pack_edge_event(u, dir));
+            let ev_t = checked_event_time::<UNIT_WEIGHT>(time, slack)?;
+            arena.edge_queue.push(ev_t, pack_edge_event(u, dir));
         } else {
             debug_assert_eq!(slack & 1, 0);
-            arena
-                .edge_queue
-                .push(time + (slack >> 1), pack_edge_event(u, dir));
+            let ev_t = checked_event_time::<UNIT_WEIGHT>(time, slack >> 1)?;
+            arena.edge_queue.push(ev_t, pack_edge_event(u, dir));
         }
-        return;
+        return Ok(());
     }
     debug_assert_eq!(slack, 0);
 
@@ -6609,7 +6700,7 @@ fn handle_edge_event_with_backing<
                 leaf_v,
                 skip_notify,
                 time,
-            );
+            )?;
             arena.stats.augmentations += 1;
         } else {
             grow_tree_with_backing::<IS_TORUS, OPEN_BOUNDARY, UNIT_WEIGHT, S>(
@@ -6624,7 +6715,7 @@ fn handle_edge_event_with_backing<
                 rv,
                 leaf_v,
                 time,
-            );
+            )?;
         }
     } else if !arena.same_active_tree(ru, rv) {
         *unmatched_trees -= 2;
@@ -6642,7 +6733,7 @@ fn handle_edge_event_with_backing<
             leaf_v,
             skip_notify,
             time,
-        );
+        )?;
         arena.stats.augmentations += 1;
     } else {
         shrink_blossom_with_backing::<IS_TORUS, OPEN_BOUNDARY, UNIT_WEIGHT, S>(
@@ -6657,9 +6748,10 @@ fn handle_edge_event_with_backing<
             leaf_u,
             leaf_v,
             time,
-        );
+        )?;
         arena.stats.blossoms_created += 1;
     }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6680,7 +6772,7 @@ fn grow_tree_with_backing<
     frozen_r: u32,
     frozen_leaf: u32,
     time: i32,
-) {
+) -> Result<(), WarpError> {
     let tid = arena.ensure_real_tree_for_plus(plus_r);
     let fi = frozen_r as usize;
     let mate_r = arena.match_region[fi];
@@ -6691,9 +6783,9 @@ fn grow_tree_with_backing<
     arena.tree_slots[f_slot].tree_parent = plus_r;
     arena.tree_slots[f_slot].parent_my_leaf = frozen_leaf;
     arena.tree_slots[f_slot].parent_peer_leaf = plus_leaf;
-    arena.set_region_state(frozen_r, STATE_MINUS, time);
+    arena.set_region_state_mode::<UNIT_WEIGHT>(frozen_r, STATE_MINUS, time)?;
     arena.add_to_tree_list(tid, frozen_r);
-    schedule_shrink_event_with_backing(arena, backing, frozen_r, time);
+    schedule_shrink_event_with_backing::<UNIT_WEIGHT, S>(arena, backing, frozen_r, time)?;
 
     let m_my_leaf = arena.match_my_leaf_of(mate_r);
     let m_peer_leaf = arena.match_my_leaf_of(frozen_r);
@@ -6702,7 +6794,7 @@ fn grow_tree_with_backing<
     arena.tree_slots[m_slot].tree_parent = frozen_r;
     arena.tree_slots[m_slot].parent_my_leaf = m_my_leaf;
     arena.tree_slots[m_slot].parent_peer_leaf = m_peer_leaf;
-    arena.set_region_state(mate_r, STATE_PLUS, time);
+    arena.set_region_state_mode::<UNIT_WEIGHT>(mate_r, STATE_PLUS, time)?;
     arena.add_to_tree_list(tid, mate_r);
     schedule_region_as_plus_with_backing::<IS_TORUS, OPEN_BOUNDARY, UNIT_WEIGHT, S>(
         grid,
@@ -6713,7 +6805,7 @@ fn grow_tree_with_backing<
         allow_wrap_y,
         mate_r,
         time,
-    );
+    )
 }
 
 #[inline]
@@ -6802,7 +6894,12 @@ fn augment_tree_path_tiled(
     }
 }
 
-fn freeze_tree_collect_regions(arena: &mut TileArena, tid: u32, collect: bool, time: i32) {
+fn freeze_tree_collect_regions<const UNIT_WEIGHT: bool>(
+    arena: &mut TileArena,
+    tid: u32,
+    collect: bool,
+    time: i32,
+) -> Result<(), WarpError> {
     let ti = tid as usize;
     arena.tree_root_region[ti] = NONE_U32;
     let mut cur = arena.tree_head[ti];
@@ -6818,7 +6915,7 @@ fn freeze_tree_collect_regions(arena: &mut TileArena, tid: u32, collect: bool, t
         }
         let next = arena.tree_slots[real_tree_slot_index(slot)].tree_next;
         if arena.parent_blossom[ci] == 0 && arena.state[ci] != STATE_DEAD {
-            arena.set_region_state(cur, STATE_FROZEN, time);
+            arena.set_region_state_mode::<UNIT_WEIGHT>(cur, STATE_FROZEN, time)?;
             if collect {
                 arena.requeue_regions.push(cur);
             }
@@ -6826,6 +6923,7 @@ fn freeze_tree_collect_regions(arena: &mut TileArena, tid: u32, collect: bool, t
         arena.release_tree_slot(cur, NO_TREE_SLOT);
         cur = next;
     }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6844,9 +6942,9 @@ fn freeze_tree_with_backing<
     tid: u32,
     skip_notify: bool,
     time: i32,
-) {
+) -> Result<(), WarpError> {
     arena.requeue_regions.clear();
-    freeze_tree_collect_regions(arena, tid, !skip_notify, time);
+    freeze_tree_collect_regions::<UNIT_WEIGHT>(arena, tid, !skip_notify, time)?;
 
     if !skip_notify {
         let n_req = arena.requeue_regions.len();
@@ -6866,9 +6964,10 @@ fn freeze_tree_with_backing<
                 allow_wrap_y,
                 r,
                 time,
-            );
+            )?;
         }
     }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6888,7 +6987,7 @@ fn pause_tree_with_backing<
     blocking_seam_mask: u8,
     skip_notify: bool,
     time: i32,
-) {
+) -> Result<(), WarpError> {
     let ti = tid as usize;
     let root_r = arena.tree_root_region[ti];
     arena.tree_root_region[ti] = NONE_U32;
@@ -6925,7 +7024,7 @@ fn pause_tree_with_backing<
                 parent_my_leaf: pml,
                 parent_peer_leaf: ppl,
             });
-            arena.set_region_state(cur, STATE_FROZEN, time);
+            arena.set_region_state_mode::<UNIT_WEIGHT>(cur, STATE_FROZEN, time)?;
             arena.release_tree_slot(cur, paused_tag);
             if !skip_notify {
                 arena.requeue_regions.push(cur);
@@ -6961,9 +7060,10 @@ fn pause_tree_with_backing<
                 allow_wrap_y,
                 r,
                 time,
-            );
+            )?;
         }
     }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6982,9 +7082,9 @@ fn freeze_singleton_with_backing<
     r: u32,
     skip_notify: bool,
     time: i32,
-) {
+) -> Result<(), WarpError> {
     debug_assert_eq!(arena.tree_slot[r as usize], SINGLETON_TREE_TAG);
-    arena.set_region_state(r, STATE_FROZEN, time);
+    arena.set_region_state_mode::<UNIT_WEIGHT>(r, STATE_FROZEN, time)?;
     arena.set_tree_slot(r, NO_TREE_SLOT);
     if !skip_notify {
         notify_plus_neighbors_of_frozen_region_with_backing::<
@@ -7001,8 +7101,9 @@ fn freeze_singleton_with_backing<
             allow_wrap_y,
             r,
             time,
-        );
+        )?;
     }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -7022,11 +7123,11 @@ fn pause_singleton_with_backing<
     blocking_seam_mask: u8,
     skip_notify: bool,
     time: i32,
-) {
+) -> Result<(), WarpError> {
     debug_assert_eq!(arena.tree_slot[r as usize], SINGLETON_TREE_TAG);
     let paused_idx = arena.paused_trees.len() as u32;
     let paused_tag = PAUSED_TAG | paused_idx;
-    arena.set_region_state(r, STATE_FROZEN, time);
+    arena.set_region_state_mode::<UNIT_WEIGHT>(r, STATE_FROZEN, time)?;
     arena.tree_slot[r as usize] = paused_tag;
     arena.paused_trees.push(PausedTree {
         root: r,
@@ -7049,8 +7150,9 @@ fn pause_singleton_with_backing<
             allow_wrap_y,
             r,
             time,
-        );
+        )?;
     }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -7072,7 +7174,7 @@ fn augment_two_trees_with_backing<
     leaf2: u32,
     skip_notify: bool,
     time: i32,
-) {
+) -> Result<(), WarpError> {
     let s1 = arena.tree_slot[r1 as usize];
     let s2 = arena.tree_slot[r2 as usize];
     if s1 == SINGLETON_TREE_TAG && s2 == SINGLETON_TREE_TAG {
@@ -7086,9 +7188,9 @@ fn augment_two_trees_with_backing<
         arena.match_region[i2] = r1;
         arena.set_match_my_leaf(r2, leaf2);
         rebase_blossom_tiled(arena, r2, leaf2);
-        arena.set_region_state(r1, STATE_FROZEN, time);
+        arena.set_region_state_mode::<UNIT_WEIGHT>(r1, STATE_FROZEN, time)?;
         arena.set_tree_slot(r1, NO_TREE_SLOT);
-        arena.set_region_state(r2, STATE_FROZEN, time);
+        arena.set_region_state_mode::<UNIT_WEIGHT>(r2, STATE_FROZEN, time)?;
         arena.set_tree_slot(r2, NO_TREE_SLOT);
         if !skip_notify {
             notify_plus_neighbors_of_frozen_region_with_backing::<
@@ -7105,7 +7207,7 @@ fn augment_two_trees_with_backing<
                 allow_wrap_y,
                 r1,
                 time,
-            );
+            )?;
             notify_plus_neighbors_of_frozen_region_with_backing::<
                 IS_TORUS,
                 OPEN_BOUNDARY,
@@ -7120,9 +7222,9 @@ fn augment_two_trees_with_backing<
                 allow_wrap_y,
                 r2,
                 time,
-            );
+            )?;
         }
-        return;
+        return Ok(());
     }
 
     let tid1 = if s1 == SINGLETON_TREE_TAG {
@@ -7141,23 +7243,23 @@ fn augment_two_trees_with_backing<
     arena.requeue_regions.clear();
     if tid1 == NONE_U32 {
         debug_assert_eq!(arena.tree_slot[r1 as usize], SINGLETON_TREE_TAG);
-        arena.set_region_state(r1, STATE_FROZEN, time);
+        arena.set_region_state_mode::<UNIT_WEIGHT>(r1, STATE_FROZEN, time)?;
         arena.set_tree_slot(r1, NO_TREE_SLOT);
         if !skip_notify {
             arena.requeue_regions.push(r1);
         }
     } else {
-        freeze_tree_collect_regions(arena, tid1, !skip_notify, time);
+        freeze_tree_collect_regions::<UNIT_WEIGHT>(arena, tid1, !skip_notify, time)?;
     }
     if tid2 == NONE_U32 {
         debug_assert_eq!(arena.tree_slot[r2 as usize], SINGLETON_TREE_TAG);
-        arena.set_region_state(r2, STATE_FROZEN, time);
+        arena.set_region_state_mode::<UNIT_WEIGHT>(r2, STATE_FROZEN, time)?;
         arena.set_tree_slot(r2, NO_TREE_SLOT);
         if !skip_notify {
             arena.requeue_regions.push(r2);
         }
     } else {
-        freeze_tree_collect_regions(arena, tid2, !skip_notify, time);
+        freeze_tree_collect_regions::<UNIT_WEIGHT>(arena, tid2, !skip_notify, time)?;
     }
 
     if !skip_notify {
@@ -7178,9 +7280,10 @@ fn augment_two_trees_with_backing<
                 allow_wrap_y,
                 r,
                 time,
-            );
+            )?;
         }
     }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -7200,7 +7303,7 @@ fn augment_to_boundary_with_backing<
     leaf1: u32,
     skip_notify: bool,
     time: i32,
-) {
+) -> Result<(), WarpError> {
     let s1 = arena.tree_slot[r1 as usize];
     if s1 == SINGLETON_TREE_TAG {
         let i1 = r1 as usize;
@@ -7208,7 +7311,7 @@ fn augment_to_boundary_with_backing<
         arena.match_region[i1] = BOUNDARY_SENTINEL;
         arena.set_match_my_leaf(r1, leaf1);
         rebase_blossom_tiled(arena, r1, leaf1);
-        freeze_singleton_with_backing::<IS_TORUS, OPEN_BOUNDARY, UNIT_WEIGHT, S>(
+        return freeze_singleton_with_backing::<IS_TORUS, OPEN_BOUNDARY, UNIT_WEIGHT, S>(
             grid,
             edge_weights,
             arena,
@@ -7219,7 +7322,6 @@ fn augment_to_boundary_with_backing<
             skip_notify,
             time,
         );
-        return;
     }
     let tid1 = arena.tree_id_of(r1);
     augment_tree_path_tiled(arena, r1, BOUNDARY_SENTINEL, leaf1);
@@ -7233,7 +7335,7 @@ fn augment_to_boundary_with_backing<
         tid1,
         skip_notify,
         time,
-    );
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -7255,7 +7357,7 @@ fn augment_into_frozen_endpoint_with_backing<
     leaf_v: u32,
     skip_notify: bool,
     time: i32,
-) {
+) -> Result<(), WarpError> {
     let s1 = arena.tree_slot[r1 as usize];
     let vi = rv as usize;
     let sv = arena.tree_slot[vi];
@@ -7276,7 +7378,7 @@ fn augment_into_frozen_endpoint_with_backing<
         arena.match_region[i1] = rv;
         arena.set_match_my_leaf(r1, leaf1);
         rebase_blossom_tiled(arena, r1, leaf1);
-        freeze_singleton_with_backing::<IS_TORUS, OPEN_BOUNDARY, UNIT_WEIGHT, S>(
+        return freeze_singleton_with_backing::<IS_TORUS, OPEN_BOUNDARY, UNIT_WEIGHT, S>(
             grid,
             edge_weights,
             arena,
@@ -7287,7 +7389,6 @@ fn augment_into_frozen_endpoint_with_backing<
             skip_notify,
             time,
         );
-        return;
     }
     let tid1 = arena.tree_id_of(r1);
     augment_tree_path_tiled(arena, r1, rv, leaf1);
@@ -7301,7 +7402,7 @@ fn augment_into_frozen_endpoint_with_backing<
         tid1,
         skip_notify,
         time,
-    );
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -7322,7 +7423,7 @@ fn shrink_blossom_with_backing<
     leaf1: u32,
     leaf2: u32,
     time: i32,
-) {
+) -> Result<(), WarpError> {
     let tid = arena.tree_id_of(r1);
     debug_assert_eq!(tid, arena.tree_id_of(r2));
 
@@ -7449,8 +7550,8 @@ fn shrink_blossom_with_backing<
         if arena.state[ci] == STATE_MINUS {
             arena.requeue_regions.push(c);
         }
-        let r_c = arena.current_radius(c, time);
-        arena.set_region_state(c, STATE_FROZEN, time);
+        let r_c = arena.current_radius_mode::<UNIT_WEIGHT>(c, time)?;
+        arena.set_region_state_mode::<UNIT_WEIGHT>(c, STATE_FROZEN, time)?;
         arena.parent_blossom[ci] = b_enc;
         arena.uf_parent[ci] = b_enc;
         arena.set_uf_offset(c, r_c);
@@ -7468,8 +7569,9 @@ fn shrink_blossom_with_backing<
             allow_wrap_y,
             c,
             time,
-        );
+        )?;
     }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -7487,7 +7589,7 @@ fn expand_blossom_with_backing<
     allow_wrap_y: bool,
     b: u32,
     time: i32,
-) {
+) -> Result<(), WarpError> {
     let bi = b as usize;
     let tid = arena.tree_id_of(b);
     let par = arena.tree_parent_top(b);
@@ -7497,7 +7599,7 @@ fn expand_blossom_with_backing<
     let mate_my_leaf = arena.match_my_leaf_of(b);
 
     debug_assert_eq!(arena.owned_head[bi], NONE_U32);
-    arena.set_region_state(b, STATE_DEAD, time);
+    arena.set_region_state_mode::<UNIT_WEIGHT>(b, STATE_DEAD, time)?;
     arena.unlink_from_tree_list(b);
     arena.release_tree_slot(b, NO_TREE_SLOT);
 
@@ -7548,16 +7650,16 @@ fn expand_blossom_with_backing<
         arena.tree_slots[c0_slot].parent_peer_leaf = par_peer_leaf;
         arena.match_region[c0i] = mate;
         arena.set_match_my_leaf(c0, mate_my_leaf);
-        arena.set_region_state(c0, STATE_MINUS, time);
+        arena.set_region_state_mode::<UNIT_WEIGHT>(c0, STATE_MINUS, time)?;
         arena.add_to_tree_list(tid, c0);
-        schedule_shrink_event_with_backing(arena, backing, c0, time);
+        schedule_shrink_event_with_backing::<UNIT_WEIGHT, S>(arena, backing, c0, time)?;
 
         let mut i = 1usize;
         while i < m {
             let c1 = arena.blossom_children_pool[s + i];
             let c2 = arena.blossom_children_pool[s + i + 1];
             let (u_leaf, v_leaf) = arena.blossom_edges_pool[s + i];
-            freeze_expanded_pair_tiled(arena, c1, c2, u_leaf, v_leaf, time);
+            freeze_expanded_pair_tiled::<UNIT_WEIGHT>(arena, c1, c2, u_leaf, v_leaf, time)?;
             arena.path_b.push(c1);
             arena.path_b.push(c2);
             i += 2;
@@ -7587,9 +7689,9 @@ fn expand_blossom_with_backing<
             }
             arena.match_region[mci] = plus_c;
             arena.set_match_my_leaf(minus_c, m_leaf);
-            arena.set_region_state(minus_c, STATE_MINUS, time);
+            arena.set_region_state_mode::<UNIT_WEIGHT>(minus_c, STATE_MINUS, time)?;
             arena.add_to_tree_list(tid, minus_c);
-            schedule_shrink_event_with_backing(arena, backing, minus_c, time);
+            schedule_shrink_event_with_backing::<UNIT_WEIGHT, S>(arena, backing, minus_c, time)?;
 
             let pc_slot = arena.ensure_tree_slot(plus_c);
             arena.tree_slots[pc_slot].tree_id = tid;
@@ -7598,7 +7700,7 @@ fn expand_blossom_with_backing<
             arena.tree_slots[pc_slot].parent_peer_leaf = m_leaf;
             arena.match_region[pci] = minus_c;
             arena.set_match_my_leaf(plus_c, p_leaf);
-            arena.set_region_state(plus_c, STATE_PLUS, time);
+            arena.set_region_state_mode::<UNIT_WEIGHT>(plus_c, STATE_PLUS, time)?;
             arena.add_to_tree_list(tid, plus_c);
             arena.path_a.push(plus_c);
 
@@ -7615,16 +7717,16 @@ fn expand_blossom_with_backing<
         arena.tree_slots[c0_slot].parent_peer_leaf = v1;
         arena.match_region[c0i] = mate;
         arena.set_match_my_leaf(c0, mate_my_leaf);
-        arena.set_region_state(c0, STATE_MINUS, time);
+        arena.set_region_state_mode::<UNIT_WEIGHT>(c0, STATE_MINUS, time)?;
         arena.add_to_tree_list(tid, c0);
-        schedule_shrink_event_with_backing(arena, backing, c0, time);
+        schedule_shrink_event_with_backing::<UNIT_WEIGHT, S>(arena, backing, c0, time)?;
 
         let mut i = j + 1;
         while i < m {
             let c1 = arena.blossom_children_pool[s + i];
             let c2 = arena.blossom_children_pool[s + i + 1];
             let (u_leaf, v_leaf) = arena.blossom_edges_pool[s + i];
-            freeze_expanded_pair_tiled(arena, c1, c2, u_leaf, v_leaf, time);
+            freeze_expanded_pair_tiled::<UNIT_WEIGHT>(arena, c1, c2, u_leaf, v_leaf, time)?;
             arena.path_b.push(c1);
             arena.path_b.push(c2);
             i += 2;
@@ -7654,9 +7756,9 @@ fn expand_blossom_with_backing<
             }
             arena.match_region[mci] = plus_c;
             arena.set_match_my_leaf(minus_c, m_leaf);
-            arena.set_region_state(minus_c, STATE_MINUS, time);
+            arena.set_region_state_mode::<UNIT_WEIGHT>(minus_c, STATE_MINUS, time)?;
             arena.add_to_tree_list(tid, minus_c);
-            schedule_shrink_event_with_backing(arena, backing, minus_c, time);
+            schedule_shrink_event_with_backing::<UNIT_WEIGHT, S>(arena, backing, minus_c, time)?;
 
             let pc_slot = arena.ensure_tree_slot(plus_c);
             arena.tree_slots[pc_slot].tree_id = tid;
@@ -7665,7 +7767,7 @@ fn expand_blossom_with_backing<
             arena.tree_slots[pc_slot].parent_peer_leaf = m_leaf;
             arena.match_region[pci] = minus_c;
             arena.set_match_my_leaf(plus_c, p_leaf);
-            arena.set_region_state(plus_c, STATE_PLUS, time);
+            arena.set_region_state_mode::<UNIT_WEIGHT>(plus_c, STATE_PLUS, time)?;
             arena.add_to_tree_list(tid, plus_c);
             arena.path_a.push(plus_c);
 
@@ -7682,16 +7784,16 @@ fn expand_blossom_with_backing<
         arena.tree_slots[c0_slot].parent_peer_leaf = last_leaf;
         arena.match_region[c0i] = mate;
         arena.set_match_my_leaf(c0, mate_my_leaf);
-        arena.set_region_state(c0, STATE_MINUS, time);
+        arena.set_region_state_mode::<UNIT_WEIGHT>(c0, STATE_MINUS, time)?;
         arena.add_to_tree_list(tid, c0);
-        schedule_shrink_event_with_backing(arena, backing, c0, time);
+        schedule_shrink_event_with_backing::<UNIT_WEIGHT, S>(arena, backing, c0, time)?;
 
         let mut i = 1usize;
         while i < j {
             let c1 = arena.blossom_children_pool[s + i];
             let c2 = arena.blossom_children_pool[s + i + 1];
             let (u_leaf, v_leaf) = arena.blossom_edges_pool[s + i];
-            freeze_expanded_pair_tiled(arena, c1, c2, u_leaf, v_leaf, time);
+            freeze_expanded_pair_tiled::<UNIT_WEIGHT>(arena, c1, c2, u_leaf, v_leaf, time)?;
             arena.path_b.push(c1);
             arena.path_b.push(c2);
             i += 2;
@@ -7710,7 +7812,7 @@ fn expand_blossom_with_backing<
             allow_wrap_y,
             r,
             time,
-        );
+        )?;
     }
     let n_frozen = arena.path_b.len();
     for idx in 0..n_frozen {
@@ -7729,19 +7831,20 @@ fn expand_blossom_with_backing<
             allow_wrap_y,
             r,
             time,
-        );
+        )?;
     }
+    Ok(())
 }
 
 #[inline]
-fn freeze_expanded_pair_tiled(
+fn freeze_expanded_pair_tiled<const UNIT_WEIGHT: bool>(
     arena: &mut TileArena,
     c1: u32,
     c2: u32,
     u_leaf: u32,
     v_leaf: u32,
     time: i32,
-) {
+) -> Result<(), WarpError> {
     let i1 = c1 as usize;
     let i2 = c2 as usize;
     let s1 = arena.tree_slot[i1];
@@ -7753,7 +7856,7 @@ fn freeze_expanded_pair_tiled(
     }
     arena.match_region[i1] = c2;
     arena.set_match_my_leaf(c1, u_leaf);
-    arena.set_region_state(c1, STATE_FROZEN, time);
+    arena.set_region_state_mode::<UNIT_WEIGHT>(c1, STATE_FROZEN, time)?;
 
     let s2 = arena.tree_slot[i2];
     if is_real_tree_slot(s2) {
@@ -7764,7 +7867,7 @@ fn freeze_expanded_pair_tiled(
     }
     arena.match_region[i2] = c1;
     arena.set_match_my_leaf(c2, v_leaf);
-    arena.set_region_state(c2, STATE_FROZEN, time);
+    arena.set_region_state_mode::<UNIT_WEIGHT>(c2, STATE_FROZEN, time)
 }
 
 #[inline]
@@ -7773,12 +7876,13 @@ fn leaf_dual_sum_below_lca_tiled(
     leaf_a: u32,
     leaf_b: u32,
     anc_a: &mut Vec<u32>,
-) -> i32 {
+) -> i64 {
     debug_assert_ne!(leaf_a, leaf_b);
     let pa = arena.parent_blossom[leaf_a as usize];
     let pb = arena.parent_blossom[leaf_b as usize];
     if pa == pb {
-        return arena.radius_offset[leaf_a as usize] + arena.radius_offset[leaf_b as usize];
+        return i64::from(arena.radius_offset[leaf_a as usize])
+            + i64::from(arena.radius_offset[leaf_b as usize]);
     }
     leaf_dual_sum_below_lca_tiled_slow(arena, leaf_a, leaf_b, anc_a)
 }
@@ -7788,8 +7892,8 @@ fn leaf_dual_sum_below_lca_tiled_slow(
     leaf_a: u32,
     leaf_b: u32,
     anc_a: &mut Vec<u32>,
-) -> i32 {
-    let mut sum = 0i32;
+) -> i64 {
+    let mut sum = 0i64;
     anc_a.clear();
     let mut cur = leaf_a;
     while cur != NONE_U32 {
@@ -7803,36 +7907,221 @@ fn leaf_dual_sum_below_lca_tiled_slow(
             lca = cur_b;
             break;
         }
-        sum += arena.radius_offset[cur_b as usize];
+        sum += i64::from(arena.radius_offset[cur_b as usize]);
         cur_b = arena.parent_blossom_of(cur_b);
     }
     for &r in anc_a.iter() {
         if r == lca {
             break;
         }
-        sum += arena.radius_offset[r as usize];
+        sum += i64::from(arena.radius_offset[r as usize]);
     }
     sum
 }
 
-fn leaf_dual_sum_total_tiled(arena: &TileArena, leaf: u32) -> i32 {
-    let mut sum = 0i32;
+fn leaf_dual_sum_total_tiled(arena: &TileArena, leaf: u32) -> i64 {
+    let mut sum = 0i64;
     let mut cur = leaf;
     while cur != NONE_U32 {
-        sum += arena.radius_offset[cur as usize];
+        sum += i64::from(arena.radius_offset[cur as usize]);
         cur = arena.parent_blossom_of(cur);
     }
     sum
 }
 
+#[inline]
+fn manhattan_torus_xy(ax: u32, ay: u32, bx: u32, by: u32, w: u32, h: u32) -> u32 {
+    let dx = ax.abs_diff(bx);
+    let dy = ay.abs_diff(by);
+    dx.min(w - dx) + dy.min(h - dy)
+}
+
+struct WeightedTorusPathFinder {
+    seen_epoch: Vec<u32>,
+    dist: Vec<u32>,
+    cross: Vec<u8>,
+    epoch: u32,
+    heap: RadixHeap<u32>,
+}
+
+impl WeightedTorusPathFinder {
+    fn new(num_nodes: usize) -> Self {
+        Self {
+            seen_epoch: vec![0u32; num_nodes],
+            dist: vec![0u32; num_nodes],
+            cross: vec![0u8; num_nodes],
+            epoch: 0,
+            heap: RadixHeap::new(),
+        }
+    }
+
+    fn crossing_for_pair(
+        &mut self,
+        grid: &ImplicitGrid,
+        ew: &GridEdgeWeights,
+        u: NodeId,
+        v: NodeId,
+        target_weight: u32,
+    ) -> Result<[bool; 2], WarpError> {
+        if u == v {
+            return Ok([false, false]);
+        }
+        let w = grid.width();
+        let h = grid.height();
+        let w_usize = w as usize;
+        let (ay, ax) = grid.divmod_width(u.0);
+        let (by, bx) = grid.divmod_width(v.0);
+        let dx = ax.abs_diff(bx);
+        let dy = ay.abs_diff(by);
+        if dy == 0 && dx == 1 {
+            let min_x = ax.min(bx) as usize;
+            if u32::from(ew.horizontal[(ay as usize) * w_usize + min_x]) == target_weight {
+                return Ok([false, false]);
+            }
+            if w == 2 && u32::from(ew.horizontal[(ay as usize) * w_usize + 1]) == target_weight {
+                return Ok([true, false]);
+            }
+        } else if dy == 0 && dx == w - 1 {
+            if u32::from(ew.horizontal[(ay as usize) * w_usize + (w_usize - 1)]) == target_weight {
+                return Ok([true, false]);
+            }
+        } else if dx == 0 && dy == 1 {
+            let min_y = ay.min(by) as usize;
+            if u32::from(ew.vertical[min_y * w_usize + (ax as usize)]) == target_weight {
+                return Ok([false, false]);
+            }
+            if h == 2 && u32::from(ew.vertical[w_usize + (ax as usize)]) == target_weight {
+                return Ok([false, true]);
+            }
+        } else if dx == 0 && dy == h - 1
+            && u32::from(ew.vertical[((h as usize) - 1) * w_usize + (ax as usize)]) == target_weight
+        {
+            return Ok([false, true]);
+        }
+
+        let epoch = if self.epoch >= u32::MAX - 2 {
+            self.seen_epoch.fill(0);
+            2
+        } else {
+            self.epoch + 2
+        };
+        self.epoch = epoch;
+        self.heap.clear();
+
+        let h0 = manhattan_torus_xy(ax, ay, bx, by, w, h);
+        if h0 > target_weight {
+            return Err(WarpError::CertificateInvalid);
+        }
+        let ui = u.0 as usize;
+        self.seen_epoch[ui] = epoch;
+        self.dist[ui] = 0;
+        self.cross[ui] = 0;
+        self.heap.push(h0, u.0);
+
+        while let Some((_f, cur)) = self.heap.pop_min() {
+            let ci = cur as usize;
+            if self.seen_epoch[ci] == epoch + 1 {
+                continue;
+            }
+            let g = self.dist[ci];
+            let cur_cross = self.cross[ci];
+            self.seen_epoch[ci] = epoch + 1;
+            if cur == v.0 {
+                return if g == target_weight {
+                    Ok([(cur_cross & 1) != 0, (cur_cross & 2) != 0])
+                } else {
+                    Err(WarpError::CertificateInvalid)
+                };
+            }
+            let (cy, cx) = grid.divmod_width(cur);
+            let cy_u = cy as usize;
+            let cx_u = cx as usize;
+            let lx = if cx == 0 { w - 1 } else { cx - 1 };
+            let rx = if cx + 1 == w { 0 } else { cx + 1 };
+            let uy = if cy == 0 { h - 1 } else { cy - 1 };
+            let dy_n = if cy + 1 == h { 0 } else { cy + 1 };
+            let nbrs = [
+                (
+                    lx,
+                    cy,
+                    cy * w + lx,
+                    u32::from(ew.horizontal[cy_u * w_usize + (lx as usize)]),
+                    u8::from(cx == 0),
+                ),
+                (
+                    rx,
+                    cy,
+                    cy * w + rx,
+                    u32::from(ew.horizontal[cy_u * w_usize + cx_u]),
+                    u8::from(cx + 1 == w),
+                ),
+                (
+                    cx,
+                    uy,
+                    uy * w + cx,
+                    u32::from(ew.vertical[(uy as usize) * w_usize + cx_u]),
+                    if cy == 0 { 2u8 } else { 0u8 },
+                ),
+                (
+                    cx,
+                    dy_n,
+                    dy_n * w + cx,
+                    u32::from(ew.vertical[cy_u * w_usize + cx_u]),
+                    if cy + 1 == h { 2u8 } else { 0u8 },
+                ),
+            ];
+            for (nx, ny, next, w_e, step_cross) in nbrs {
+                let ni = next as usize;
+                if self.seen_epoch[ni] == epoch + 1 {
+                    continue;
+                }
+                let Some(new_g) = g.checked_add(w_e) else {
+                    continue;
+                };
+                if new_g > target_weight {
+                    continue;
+                }
+                let hn = manhattan_torus_xy(nx, ny, bx, by, w, h);
+                if hn > target_weight - new_g {
+                    continue;
+                }
+                if self.seen_epoch[ni] < epoch || new_g < self.dist[ni] {
+                    self.seen_epoch[ni] = epoch;
+                    self.dist[ni] = new_g;
+                    self.cross[ni] = cur_cross ^ step_cross;
+                    self.heap.push(new_g + hn, next);
+                }
+            }
+        }
+        Err(WarpError::CertificateInvalid)
+    }
+}
+
+#[inline]
+fn dual_sum_2x_to_weight(sum_2x: i64) -> Result<u32, WarpError> {
+    if sum_2x < 0 || (sum_2x & 1) != 0 {
+        return Err(WarpError::CertificateInvalid);
+    }
+    u32::try_from(sum_2x / 2).map_err(|_| WarpError::WeightOverflow)
+}
+
+pub(crate) type ExtractedMatching = (Vec<MatchedPair>, u64, Option<[bool; 2]>);
+
 pub(crate) fn extract_matching_tiled<const IS_TORUS: bool, const UNIT_WEIGHT: bool>(
     grid: &ImplicitGrid,
     arena: &TileArena,
-) -> (Vec<MatchedPair>, u64, Option<[bool; 2]>) {
+    edge_weights: Option<&GridEdgeWeights>,
+) -> Result<ExtractedMatching, WarpError> {
     let n_regions = arena.state.len();
     let mut pairs = Vec::with_capacity((arena.num_defects as usize).div_ceil(2));
     let mut unpack_stack: Vec<u32> = Vec::new();
     let mut anc_scratch: Vec<u32> = Vec::new();
+    let mut torus_finder = if IS_TORUS && !UNIT_WEIGHT {
+        let ew = edge_weights.ok_or(WarpError::WeightLengthMismatch)?;
+        Some((WeightedTorusPathFinder::new(grid.num_nodes() as usize), ew))
+    } else {
+        None
+    };
     let mut total_weight = 0u64;
     let mut winding = [false, false];
 
@@ -7847,7 +8136,7 @@ pub(crate) fn extract_matching_tiled<const IS_TORUS: bool, const UNIT_WEIGHT: bo
             let weight = if UNIT_WEIGHT {
                 grid.boundary_distance(u.0)
             } else {
-                (leaf_dual_sum_total_tiled(arena, leaf) / 2) as u32
+                dual_sum_2x_to_weight(leaf_dual_sum_total_tiled(arena, leaf))?
             };
             pairs.push(MatchedPair {
                 u,
@@ -7855,7 +8144,9 @@ pub(crate) fn extract_matching_tiled<const IS_TORUS: bool, const UNIT_WEIGHT: bo
                 weight,
                 torus_crossing: [false, false],
             });
-            total_weight += u64::from(weight);
+            total_weight = total_weight
+                .checked_add(u64::from(weight))
+                .ok_or(WarpError::WeightOverflow)?;
             unpack_stack.push(r as u32);
         } else if m != NONE_U32 && (r as u32) < m {
             let lu = arena.match_my_leaf_of(r as u32);
@@ -7865,9 +8156,17 @@ pub(crate) fn extract_matching_tiled<const IS_TORUS: bool, const UNIT_WEIGHT: bo
             let (weight, crossing) = if UNIT_WEIGHT {
                 grid.manhattan_distance(u, v)
             } else {
-                let w =
-                    (leaf_dual_sum_below_lca_tiled(arena, lu, lv, &mut anc_scratch) / 2) as u32;
-                let (_, c) = grid.manhattan_distance(u, v);
+                let w = dual_sum_2x_to_weight(leaf_dual_sum_below_lca_tiled(
+                    arena,
+                    lu,
+                    lv,
+                    &mut anc_scratch,
+                ))?;
+                let c = if let Some((finder, ew)) = torus_finder.as_mut() {
+                    finder.crossing_for_pair(grid, ew, u, v, w)?
+                } else {
+                    [false, false]
+                };
                 (w, c)
             };
             if IS_TORUS {
@@ -7880,7 +8179,9 @@ pub(crate) fn extract_matching_tiled<const IS_TORUS: bool, const UNIT_WEIGHT: bo
                 weight,
                 torus_crossing: crossing,
             });
-            total_weight += u64::from(weight);
+            total_weight = total_weight
+                .checked_add(u64::from(weight))
+                .ok_or(WarpError::WeightOverflow)?;
             unpack_stack.push(r as u32);
             unpack_stack.push(m);
         }
@@ -7904,9 +8205,17 @@ pub(crate) fn extract_matching_tiled<const IS_TORUS: bool, const UNIT_WEIGHT: bo
             let (weight, crossing) = if UNIT_WEIGHT {
                 grid.manhattan_distance(u, v)
             } else {
-                let w =
-                    (leaf_dual_sum_below_lca_tiled(arena, lu, lv, &mut anc_scratch) / 2) as u32;
-                let (_, c) = grid.manhattan_distance(u, v);
+                let w = dual_sum_2x_to_weight(leaf_dual_sum_below_lca_tiled(
+                    arena,
+                    lu,
+                    lv,
+                    &mut anc_scratch,
+                ))?;
+                let c = if let Some((finder, ew)) = torus_finder.as_mut() {
+                    finder.crossing_for_pair(grid, ew, u, v, w)?
+                } else {
+                    [false, false]
+                };
                 (w, c)
             };
             if IS_TORUS {
@@ -7919,7 +8228,9 @@ pub(crate) fn extract_matching_tiled<const IS_TORUS: bool, const UNIT_WEIGHT: bo
                 weight,
                 torus_crossing: crossing,
             });
-            total_weight += u64::from(weight);
+            total_weight = total_weight
+                .checked_add(u64::from(weight))
+                .ok_or(WarpError::WeightOverflow)?;
             unpack_stack.push(c1);
             unpack_stack.push(c2);
             i += 2;
@@ -7927,7 +8238,7 @@ pub(crate) fn extract_matching_tiled<const IS_TORUS: bool, const UNIT_WEIGHT: bo
     }
 
     let homology_winding = if IS_TORUS { Some(winding) } else { None };
-    (pairs, total_weight, homology_winding)
+    Ok((pairs, total_weight, homology_winding))
 }
 
 pub(crate) fn compute_dual_objective_2x_tiled(arena: &TileArena) -> i64 {
@@ -8198,7 +8509,8 @@ mod tests {
         )
         .expect("resume merged");
         assert!(merged.paused_trees.is_empty());
-        let (_pairs, total_weight, _) = extract_matching_tiled::<false, true>(&grid, &merged);
+        let (_pairs, total_weight, _) =
+            extract_matching_tiled::<false, true>(&grid, &merged, None).expect("extract");
         assert_eq!(total_weight, 7);
     }
 
@@ -8265,7 +8577,7 @@ mod tests {
         .expect("subtree solve");
 
         let (pairs, total_weight, homology_winding) =
-            extract_matching_tiled::<true, true>(&grid, &root);
+            extract_matching_tiled::<true, true>(&grid, &root, None).expect("extract");
         let dual_obj = compute_dual_objective_2x_tiled(&root);
         assert_eq!(dual_obj, (total_weight as i64) * 2);
         let sol = MatchingSolution {
@@ -8468,7 +8780,7 @@ mod tests {
         );
 
         let (pairs, total_weight, homology_winding) =
-            extract_matching_tiled::<true, true>(&grid, &merged);
+            extract_matching_tiled::<true, true>(&grid, &merged, None).expect("extract");
         let dual_obj = compute_dual_objective_2x_tiled(&merged);
         assert_eq!(dual_obj, (total_weight as i64) * 2);
         let sol = MatchingSolution {
@@ -8539,7 +8851,8 @@ mod tests {
                     false,
                     u,
                     0,
-                );
+                )
+                .expect("schedule");
             }
             run_blossom_loop::<false, false, true>(&grid, None, &mut arena, false, false, 0, unmatched)
                 .expect("local quad loop");
@@ -8591,7 +8904,7 @@ mod tests {
         assert!(full.paused_trees.is_empty());
 
         let (pairs, total_weight, homology_winding) =
-            extract_matching_tiled::<false, true>(&grid, &full);
+            extract_matching_tiled::<false, true>(&grid, &full, None).expect("extract");
         let dual_obj = compute_dual_objective_2x_tiled(&full);
         assert_eq!(dual_obj, (total_weight as i64) * 2);
         let sol = MatchingSolution {
@@ -8868,7 +9181,8 @@ mod tests {
             true,
             b,
             time,
-        );
+        )
+        .expect("expand blossom");
 
         assert_eq!(arena.state[b as usize], STATE_DEAD);
         assert!(is_no_tree_slot(arena.tree_slot[b as usize]));
@@ -8950,7 +9264,8 @@ mod tests {
                 true,
                 u,
                 0,
-            );
+            )
+            .expect("schedule");
         }
         run_blossom_loop::<true, false, true>(&grid, None, &mut arena, true, true, 0, unmatched)
             .expect("local backing loop");
@@ -8964,7 +9279,7 @@ mod tests {
         );
 
         let (pairs, total_weight, homology_winding) =
-            extract_matching_tiled::<true, true>(&grid, &arena);
+            extract_matching_tiled::<true, true>(&grid, &arena, None).expect("extract");
         let dual_obj = compute_dual_objective_2x_tiled(&arena);
         assert_eq!(dual_obj, (total_weight as i64) * 2);
         let sol = MatchingSolution {
@@ -9031,7 +9346,7 @@ mod tests {
         .expect("open subtree");
         assert!(open_root.gc_runs > 0);
         let (pairs, total_weight, winding) =
-            extract_matching_tiled::<false, true>(&open_grid, &open_root);
+            extract_matching_tiled::<false, true>(&open_grid, &open_root, None).expect("extract");
         let dual_obj = compute_dual_objective_2x_tiled(&open_root);
         let sol = MatchingSolution {
             total_weight,
@@ -9109,7 +9424,7 @@ mod tests {
         .expect("weighted subtree");
         assert!(w_root.gc_runs > 0);
         let (wpairs, wweight, wwinding) =
-            extract_matching_tiled::<true, false>(&w_grid, &w_root);
+            extract_matching_tiled::<true, false>(&w_grid, &w_root, Some(&ew)).expect("extract");
         let wdual = compute_dual_objective_2x_tiled(&w_root);
         let wsol = MatchingSolution {
             total_weight: wweight,
@@ -9244,7 +9559,7 @@ mod tests {
             .expect("resume empty right");
             let defects: Vec<NodeId> = left_defs.iter().copied().map(NodeId).collect();
             let (pairs, total_weight, winding) =
-                extract_matching_tiled::<false, true>(&grid, &merged);
+                extract_matching_tiled::<false, true>(&grid, &merged, None).expect("extract");
             let dual_obj = compute_dual_objective_2x_tiled(&merged);
             let sol = MatchingSolution {
                 total_weight,
@@ -9305,7 +9620,7 @@ mod tests {
             .expect("resume first_dead_only");
             let defects: Vec<NodeId> = all_defs.iter().copied().map(NodeId).collect();
             let (pairs, total_weight, winding) =
-                extract_matching_tiled::<false, true>(&grid, &merged);
+                extract_matching_tiled::<false, true>(&grid, &merged, None).expect("extract");
             let dual_obj = compute_dual_objective_2x_tiled(&merged);
             let sol = MatchingSolution {
                 total_weight,
@@ -9383,7 +9698,7 @@ mod tests {
             .expect("resume second_dead_only");
             let defects: Vec<NodeId> = all_defs.iter().copied().map(NodeId).collect();
             let (pairs, total_weight, winding) =
-                extract_matching_tiled::<false, true>(&grid, &merged);
+                extract_matching_tiled::<false, true>(&grid, &merged, None).expect("extract");
             let dual_obj = compute_dual_objective_2x_tiled(&merged);
             let sol = MatchingSolution {
                 total_weight,
@@ -9580,7 +9895,7 @@ mod tests {
         let mut all_defs: Vec<NodeId> = left_defs.iter().copied().map(NodeId).collect();
         all_defs.extend(right_defs.iter().copied().map(NodeId));
         let (pairs, total_weight, winding) =
-            extract_matching_tiled::<false, true>(&grid, &merged);
+            extract_matching_tiled::<false, true>(&grid, &merged, None).expect("extract");
         let dual_obj = compute_dual_objective_2x_tiled(&merged);
         assert_eq!(dual_obj, (total_weight as i64) * 2);
         assert_eq!(total_weight, 32 * 2 + 1);
@@ -9666,7 +9981,8 @@ mod tests {
             defects_u32.len()
         );
         let defects: Vec<NodeId> = defects_u32.iter().copied().map(NodeId).collect();
-        let (pairs, total_weight, winding) = extract_matching_tiled::<true, true>(&grid, &root);
+        let (pairs, total_weight, winding) =
+            extract_matching_tiled::<true, true>(&grid, &root, None).expect("extract");
         let dual_obj = compute_dual_objective_2x_tiled(&root);
         assert_eq!(dual_obj, (total_weight as i64) * 2);
         let sol = MatchingSolution {
@@ -9762,7 +10078,7 @@ mod tests {
 
         let defects: Vec<NodeId> = open_defs.iter().copied().map(NodeId).collect();
         let (pairs, total_weight, winding) =
-            extract_matching_tiled::<false, true>(&open_grid, &root);
+            extract_matching_tiled::<false, true>(&open_grid, &root, None).expect("extract");
         let dual_obj = compute_dual_objective_2x_tiled(&root);
         assert_eq!(dual_obj, (total_weight as i64) * 2);
         let sol = MatchingSolution {
@@ -10079,7 +10395,7 @@ mod tests {
         assert!(full.paused_trees.is_empty());
 
         let (pairs, total_weight, homology_winding) =
-            extract_matching_tiled::<true, true>(&grid, &full);
+            extract_matching_tiled::<true, true>(&grid, &full, None).expect("extract");
         let dual_obj = compute_dual_objective_2x_tiled(&full);
         assert_eq!(total_weight, 3);
         assert_eq!(dual_obj, (total_weight as i64) * 2);
@@ -10221,7 +10537,7 @@ mod tests {
         assert!(full.paused_trees.is_empty());
 
         let (pairs, total_weight, homology_winding) =
-            extract_matching_tiled::<true, true>(&grid, &full);
+            extract_matching_tiled::<true, true>(&grid, &full, None).expect("extract");
         let dual_obj = compute_dual_objective_2x_tiled(&full);
         assert_eq!(dual_obj, (total_weight as i64) * 2);
         let sol = MatchingSolution {
@@ -10427,7 +10743,8 @@ mod tests {
             assert!(tl_zz.state.len() >= 32_768 && tr_zz.state.len() >= 32_768);
             let merged_zz = merge_shared_tiles(tl_zz, tr_zz, raw_zz, true, exec, 3);
             assert_eq!(merged_zz.count_dead_regions(), 0);
-            let (_, w_zz, _) = extract_matching_tiled::<true, true>(&grid, &merged_zz);
+            let (_, w_zz, _) =
+                extract_matching_tiled::<true, true>(&grid, &merged_zz, None).expect("extract");
             assert_eq!(w_zz, ((left_zero_dead.len() + right_zero_dead.len()) / 2) as u64);
 
             let cfg_no_d1 = SolverConfig {
@@ -10474,7 +10791,8 @@ mod tests {
             .expect("resume zn");
             let mut zn_defects: Vec<NodeId> = left_zero_dead.iter().copied().map(NodeId).collect();
             zn_defects.extend(right_smaller.iter().copied().map(NodeId));
-            let (pairs_zn, w_zn, hw_zn) = extract_matching_tiled::<true, true>(&grid, &merged_zn);
+            let (pairs_zn, w_zn, hw_zn) =
+                extract_matching_tiled::<true, true>(&grid, &merged_zn, None).expect("extract");
             let dual_zn = compute_dual_objective_2x_tiled(&merged_zn);
             assert_eq!(dual_zn, (w_zn as i64) * 2);
             let sol_zn = MatchingSolution {
@@ -10544,7 +10862,7 @@ mod tests {
                 .expect("resume merged");
 
                 let (pairs, total_weight, homology_winding) =
-                    extract_matching_tiled::<true, true>(&grid, &merged);
+                    extract_matching_tiled::<true, true>(&grid, &merged, None).expect("extract");
                 let dual_obj = compute_dual_objective_2x_tiled(&merged);
                 assert_eq!(dual_obj, (total_weight as i64) * 2);
                 let sol = MatchingSolution {

@@ -633,7 +633,7 @@ fn build_axis_tables(
                     for &idx in &[sh.old_seam_index, sh.new_seam_index] {
                         if idx < old_w {
                             let lo = idx.saturating_sub(m);
-                            let hi = (idx + m).min(old_w - 1);
+                            let hi = idx.saturating_add(m).min(old_w - 1);
                             for x in lo..=hi {
                                 old_x_seam_dirty[x as usize] = true;
                             }
@@ -644,7 +644,7 @@ fn build_axis_tables(
                     for &idx in &[sh.old_seam_index, sh.new_seam_index] {
                         if idx < old_h {
                             let lo = idx.saturating_sub(m);
-                            let hi = (idx + m).min(old_h - 1);
+                            let hi = idx.saturating_add(m).min(old_h - 1);
                             for y in lo..=hi {
                                 old_y_seam_dirty[y as usize] = true;
                             }
@@ -883,6 +883,19 @@ pub(crate) fn solve_incremental_warm(
     let placement = warm_state
         .placement
         .unwrap_or_else(|| WindowPlacement::from_origin(new_dims.0, new_dims.1, 0, 0));
+    if placement.torus_width == 0
+        || placement.torus_height == 0
+        || new_dims.0 > placement.torus_width
+        || new_dims.1 > placement.torus_height
+    {
+        return Err(WarpError::TopologyMismatch);
+    }
+    if (matches!(warm_state.topology, Topology::TorusGrid2D { .. })
+        || matches!(grid.topology(), Topology::TorusGrid2D { .. }))
+        && (placement.torus_width != new_dims.0 || placement.torus_height != new_dims.1)
+    {
+        return Err(WarpError::TopologyMismatch);
+    }
     let extra_dirty = shift.map(|s| s.dirty_nodes.as_slice()).unwrap_or(&[]);
 
     solve_mapped_warm(
@@ -921,6 +934,11 @@ pub(crate) fn solve_window_warm(
         || new_placement.torus_height == 0
         || new_w > new_placement.torus_width
         || new_h > new_placement.torus_height
+    {
+        return Err(WarpError::TopologyMismatch);
+    }
+    if matches!(grid.topology(), Topology::TorusGrid2D { .. })
+        && (new_placement.torus_width != new_w || new_placement.torus_height != new_h)
     {
         return Err(WarpError::TopologyMismatch);
     }
@@ -978,6 +996,13 @@ fn solve_mapped_warm(
     build_certificate: bool,
     thread_pool: Option<&rayon::ThreadPool>,
 ) -> Result<(MatchingSolution, WarmState, Option<DualCertificate>), WarpError> {
+    if old_placement.torus_width == 0
+        || old_placement.torus_height == 0
+        || new_placement.torus_width == 0
+        || new_placement.torus_height == 0
+    {
+        return Err(WarpError::TopologyMismatch);
+    }
     grid.validate_edge_weights(weight_mode, new_edge_weights)?;
     let is_torus = grid.is_torus();
     let open_boundary = grid.has_open_boundary();
@@ -1686,7 +1711,7 @@ fn solve_mapped_warm_typed<
     let (arena, retained_pairs, dissolved_pairs, retained_defects, released_defects) = arena;
 
     let (pairs, total_weight, homology_winding) =
-        extract_matching_tiled::<IS_TORUS, UNIT_WEIGHT>(grid, &arena);
+        extract_matching_tiled::<IS_TORUS, UNIT_WEIGHT>(grid, &arena, new_edge_weights)?;
     let dual_objective_2x = compute_dual_objective_2x_tiled(&arena);
     let mut stats = arena.stats;
     stats.num_nodes = n_new;
@@ -2581,9 +2606,17 @@ fn solve_warm_leaf_tile<const IS_TORUS: bool, const OPEN_BOUNDARY: bool, const U
     arena.num_defects = kept_leaf_count + (released_end - released_start);
 
     if released_start < released_end {
+        let allow_wrap_x = IS_TORUS && rect.x0 == 0 && rect.x1 == grid.width();
+        let allow_wrap_y = IS_TORUS && rect.y0 == 0 && rect.y1 == grid.height();
+
         if UNIT_WEIGHT && config.enable_dist1_prematch {
-            arena.stats.dist1_prematched_pairs =
-                prematch_released_dist1_tile_local(&mut arena, released_start, released_end);
+            arena.stats.dist1_prematched_pairs = prematch_released_dist1_tile_local(
+                &mut arena,
+                released_start,
+                released_end,
+                allow_wrap_x,
+                allow_wrap_y,
+            );
         }
 
         let mut unmatched_count = 0usize;
@@ -2604,8 +2637,6 @@ fn solve_warm_leaf_tile<const IS_TORUS: bool, const OPEN_BOUNDARY: bool, const U
         }
 
         if unmatched_trees > 0 {
-            let allow_wrap_x = IS_TORUS && rect.x0 == 0 && rect.x1 == grid.width();
-            let allow_wrap_y = IS_TORUS && rect.y0 == 0 && rect.y1 == grid.height();
             let start_time = 0i32;
 
             for r in released_start..released_end {
@@ -2619,7 +2650,7 @@ fn solve_warm_leaf_tile<const IS_TORUS: bool, const OPEN_BOUNDARY: bool, const U
                         allow_wrap_y,
                         u,
                         start_time,
-                    );
+                    )?;
                 }
             }
 
@@ -3002,7 +3033,7 @@ fn solve_warm_single_tile<
                         allow_wrap_y,
                         u,
                         start_time,
-                    );
+                    )?;
                 }
             }
 
@@ -3023,10 +3054,54 @@ fn solve_warm_single_tile<
     Ok(arena)
 }
 
+#[inline]
+const fn tile_local_neighbors(
+    u: u32,
+    lx: u32,
+    ly: u32,
+    tw: u32,
+    th: u32,
+    allow_wrap_x: bool,
+    allow_wrap_y: bool,
+) -> [Option<u32>; 4] {
+    [
+        if lx > 0 {
+            Some(u - 1)
+        } else if allow_wrap_x {
+            Some(u + tw - 1)
+        } else {
+            None
+        },
+        if lx + 1 < tw {
+            Some(u + 1)
+        } else if allow_wrap_x {
+            Some(u + 1 - tw)
+        } else {
+            None
+        },
+        if ly > 0 {
+            Some(u - tw)
+        } else if allow_wrap_y {
+            Some(u + (th - 1) * tw)
+        } else {
+            None
+        },
+        if ly + 1 < th {
+            Some(u + tw)
+        } else if allow_wrap_y {
+            Some(lx)
+        } else {
+            None
+        },
+    ]
+}
+
 fn prematch_released_dist1_tile_local(
     arena: &mut TileArena,
     released_start: u32,
     released_end: u32,
+    allow_wrap_x: bool,
+    allow_wrap_y: bool,
 ) -> u32 {
     let n_rel = (released_end - released_start) as usize;
     let tw = arena.rect.x1 - arena.rect.x0;
@@ -3038,12 +3113,7 @@ fn prematch_released_dist1_tile_local(
         let r = released_start + (idx as u32);
         let u = arena.leaf_node[r as usize];
         let (ly, lx) = tw_div.divmod(u);
-        let nbrs = [
-            if lx > 0 { Some(u - 1) } else { None },
-            if lx + 1 < tw { Some(u + 1) } else { None },
-            if ly > 0 { Some(u - tw) } else { None },
-            if ly + 1 < th { Some(u + tw) } else { None },
-        ];
+        let nbrs = tile_local_neighbors(u, lx, ly, tw, th, allow_wrap_x, allow_wrap_y);
         for w in nbrs.into_iter().flatten() {
             let own = arena.owner[w as usize];
             if own != NONE_U32 && own < released_start {
@@ -3068,12 +3138,7 @@ fn prematch_released_dist1_tile_local(
         }
         let u = arena.leaf_node[r as usize];
         let (ly, lx) = tw_div.divmod(u);
-        let nbrs = [
-            if lx > 0 { Some(u - 1) } else { None },
-            if lx + 1 < tw { Some(u + 1) } else { None },
-            if ly > 0 { Some(u - tw) } else { None },
-            if ly + 1 < th { Some(u + tw) } else { None },
-        ];
+        let nbrs = tile_local_neighbors(u, lx, ly, tw, th, allow_wrap_x, allow_wrap_y);
         let mut deg = 0u32;
         let mut last_nbr_r = NONE_U32;
         for w in nbrs.into_iter().flatten() {
@@ -3104,12 +3169,7 @@ fn prematch_released_dist1_tile_local(
         }
         let u = arena.leaf_node[r as usize];
         let (ly, lx) = tw_div.divmod(u);
-        let nbrs = [
-            if lx > 0 { Some(u - 1) } else { None },
-            if lx + 1 < tw { Some(u + 1) } else { None },
-            if ly > 0 { Some(u - tw) } else { None },
-            if ly + 1 < th { Some(u + tw) } else { None },
-        ];
+        let nbrs = tile_local_neighbors(u, lx, ly, tw, th, allow_wrap_x, allow_wrap_y);
         for w in nbrs.into_iter().flatten() {
             let vr = arena.defect_region_at(w);
             if vr >= released_start
@@ -3646,6 +3706,79 @@ mod tests {
         let t_shift = build_axis_tables(torus, torus, p0, p0, Some(&shift));
         assert!(t_shift.identity_coords);
         assert!(!t_shift.no_seam_dirty);
+
+        let huge_shift = SeamShift {
+            axis: SeamAxis::VerticalX,
+            old_seam_index: 30,
+            new_seam_index: 31,
+            dirty_margin: u32::MAX,
+            dirty_nodes: Vec::new(),
+        };
+        let t_huge = build_axis_tables(torus, torus, p0, p0, Some(&huge_shift));
+        assert!(t_huge.old_x_seam_dirty.iter().all(|&d| d));
+
+        let huge_shift_y = SeamShift {
+            axis: SeamAxis::HorizontalY,
+            old_seam_index: 22,
+            new_seam_index: 23,
+            dirty_margin: u32::MAX,
+            dirty_nodes: Vec::new(),
+        };
+        let t_huge_y = build_axis_tables(torus, torus, p0, p0, Some(&huge_shift_y));
+        assert!(t_huge_y.old_y_seam_dirty.iter().all(|&d| d));
+
+        let cfg = SolverConfig {
+            parallel_threads: 1,
+            ..SolverConfig::default()
+        };
+        let grid = ImplicitGrid::new(torus).expect("grid");
+        let mut solver = WarpBlossomSolver::new(torus, WeightMode::UnitWeight, cfg)
+            .expect("solver");
+        let (_, warm) = solver
+            .solve_with_warm_state(&[NodeId(0), NodeId(1)], None)
+            .expect("warm");
+        let bad_zero = warm.clone().with_placement(WindowPlacement {
+            torus_width: 0,
+            torus_height: 24,
+            origin_x: 0,
+            origin_y: 0,
+        });
+        assert_eq!(
+            solve_incremental_warm(
+                &grid,
+                WeightMode::UnitWeight,
+                &cfg,
+                &bad_zero,
+                None,
+                &[NodeId(0), NodeId(1)],
+                None,
+                false,
+                None,
+            )
+            .unwrap_err(),
+            WarpError::TopologyMismatch
+        );
+        let bad_mismatch = warm.with_placement(WindowPlacement {
+            torus_width: 64,
+            torus_height: 24,
+            origin_x: 0,
+            origin_y: 0,
+        });
+        assert_eq!(
+            solve_incremental_warm(
+                &grid,
+                WeightMode::UnitWeight,
+                &cfg,
+                &bad_mismatch,
+                None,
+                &[NodeId(0), NodeId(1)],
+                None,
+                false,
+                None,
+            )
+            .unwrap_err(),
+            WarpError::TopologyMismatch
+        );
 
         let planar_free = Topology::PlanarGrid2D {
             width: 32,

@@ -301,18 +301,29 @@ impl SpinPool {
     }
 
     pub fn new(num_workers: usize) -> Self {
-        let count = num_workers.min(MAX_SPIN_WORKERS);
-        let inner = Box::into_raw(Box::new(SpinPoolInner::new(count)));
-        let mut handles = Vec::with_capacity(count);
-        for idx in 0..count {
-            let ptr = InnerPtr(inner);
-            let handle = thread::Builder::new()
+        Self::new_with_spawner(num_workers, |idx, ptr| {
+            thread::Builder::new()
                 .name(format!("warp-spin-{}", idx))
                 .spawn(move || worker_loop(ptr, idx))
-                .expect("spawn spin worker thread");
-            handles.push(handle);
+        })
+        .expect("spawn spin worker thread")
+    }
+
+    fn new_with_spawner<F>(num_workers: usize, mut spawn: F) -> std::io::Result<Self>
+    where
+        F: FnMut(usize, InnerPtr) -> std::io::Result<JoinHandle<()>>,
+    {
+        let count = num_workers.min(MAX_SPIN_WORKERS);
+        let mut pool = Self {
+            inner: Box::into_raw(Box::new(SpinPoolInner::new(count))),
+            handles: Vec::with_capacity(count),
+        };
+        for idx in 0..count {
+            let ptr = InnerPtr(pool.inner);
+            let handle = spawn(idx, ptr)?;
+            pool.handles.push(handle);
         }
-        Self { inner, handles }
+        Ok(pool)
     }
 
     #[inline]
@@ -491,5 +502,29 @@ impl Drop for SpinPool {
         unsafe {
             drop(Box::from_raw(self.inner as *mut SpinPoolInner));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io;
+    use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn spin_pool_partial_spawn_failure_shuts_down_started_workers() {
+        static EXITED: AtomicUsize = AtomicUsize::new(0);
+        EXITED.store(0, Ordering::SeqCst);
+        let res = SpinPool::new_with_spawner(4, |idx, ptr| {
+            if idx == 2 {
+                return Err(io::Error::other("simulated spawn failure"));
+            }
+            thread::Builder::new().spawn(move || {
+                worker_loop(ptr, idx);
+                EXITED.fetch_add(1, Ordering::SeqCst);
+            })
+        });
+        assert!(res.is_err());
+        assert_eq!(EXITED.load(Ordering::SeqCst), 2);
     }
 }
