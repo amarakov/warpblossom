@@ -46,7 +46,7 @@ fn compress_uf_forest_encoded_into(
     radius_offset: &[i32],
     uf_parent_enc: &mut [u32],
     uf_offset: &mut [i32],
-) {
+) -> Result<(), WarpError> {
     let n = state.len();
     let mut done = vec![0u64; n.div_ceil(64)];
     let mut chain: Vec<u32> = Vec::new();
@@ -78,7 +78,9 @@ fn compress_uf_forest_encoded_into(
         };
         while let Some(node) = chain.pop() {
             let ni = node as usize;
-            acc += radius_offset[ni];
+            acc = acc
+                .checked_add(radius_offset[ni])
+                .ok_or(WarpError::WeightOverflow)?;
             uf_parent_enc[ni] = top_enc;
             if uf_offset[ni] != acc {
                 uf_offset[ni] = acc;
@@ -86,15 +88,16 @@ fn compress_uf_forest_encoded_into(
             done[ni >> 6] |= 1u64 << (ni & 63);
         }
     }
+    Ok(())
 }
 
 fn compute_uf_offsets(
     parent_blossom: &[u32],
     state: &[u8],
     radius_offset: &[i32],
-) -> Vec<i32> {
+) -> Vec<i64> {
     let n = state.len();
-    let mut uf_offset = vec![0i32; n];
+    let mut uf_offset = vec![0i64; n];
     let mut done = vec![0u64; n.div_ceil(64)];
     let mut chain: Vec<u32> = Vec::new();
 
@@ -111,13 +114,13 @@ fn compute_uf_offsets(
         let mut acc = if parent_blossom[cur] == NONE_U32 {
             uf_offset[cur] = 0;
             done[cur >> 6] |= 1u64 << (cur & 63);
-            0i32
+            0i64
         } else {
             uf_offset[cur]
         };
         while let Some(node) = chain.pop() {
             let ni = node as usize;
-            acc += radius_offset[ni];
+            acc += i64::from(radius_offset[ni]);
             uf_offset[ni] = acc;
             done[ni >> 6] |= 1u64 << (ni & 63);
         }
@@ -132,16 +135,16 @@ fn find_kept_top_and_total_radius(
     peel: &[u8],
     radius_offset: &[i32],
     r: u32,
-) -> (u32, i32) {
+) -> (u32, i64) {
     let mut cur = r;
-    let mut total_radius = radius_offset[cur as usize];
+    let mut total_radius = i64::from(radius_offset[cur as usize]);
     loop {
         let p = parent_blossom[cur as usize];
         if p == NONE_U32 || peel[p as usize] != 0 {
             return (cur, total_radius);
         }
         cur = p;
-        total_radius += radius_offset[cur as usize];
+        total_radius += i64::from(radius_offset[cur as usize]);
     }
 }
 
@@ -268,7 +271,8 @@ impl WarmArenaSnapshot {
             for (v, slot) in fe.iter_mut().enumerate().take(n_nodes) {
                 let own = arena.owner[v];
                 if own != NONE_U32 {
-                    *slot = arena.frozen_excess[v] - uf_offset[own as usize];
+                    let diff = i64::from(arena.frozen_excess[v]) - uf_offset[own as usize];
+                    *slot = i32::try_from(diff).expect("warm snapshot frozen excess fits in i32");
                 }
             }
             drop(uf_offset);
@@ -1957,8 +1961,8 @@ fn enforce_warm_tile_cuts<const IS_TORUS: bool, const UNIT_WEIGHT: bool>(
                     &snap.radius_offset,
                     edge.oa,
                 );
-                let ex_a = snap.frozen_excess[edge.ua as usize] + rad_a;
-                if ex_a > edge.cap_a {
+                let ex_a = i64::from(snap.frozen_excess[edge.ua as usize]) + rad_a;
+                if ex_a > i64::from(edge.cap_a) {
                     mark_peel(edge.oa, peel, worklist);
                     added = true;
                     NONE_U32
@@ -1976,8 +1980,8 @@ fn enforce_warm_tile_cuts<const IS_TORUS: bool, const UNIT_WEIGHT: bool>(
                     &snap.radius_offset,
                     edge.ob,
                 );
-                let ex_b = snap.frozen_excess[edge.ub as usize] + rad_b;
-                if ex_b > edge.cap_b {
+                let ex_b = i64::from(snap.frozen_excess[edge.ub as usize]) + rad_b;
+                if ex_b > i64::from(edge.cap_b) {
                     mark_peel(edge.ob, peel, worklist);
                     added = true;
                     NONE_U32
@@ -2363,7 +2367,8 @@ fn merge_warm_tile_tree<
                     )
                 },
             );
-            let mut merged = merge_tiles_y(top_res?, bot_res?, grid.width(), grid.height(), IS_TORUS);
+            let mut merged =
+                merge_tiles_y::<UNIT_WEIGHT>(top_res?, bot_res?, grid.width(), grid.height(), IS_TORUS)?;
             resume_merged_arena::<IS_TORUS, OPEN_BOUNDARY, UNIT_WEIGHT>(
                 grid,
                 new_edge_weights,
@@ -2388,7 +2393,13 @@ fn merge_warm_tile_tree<
                     )
                 },
             );
-            let mut merged = merge_tiles_x(left_res?, right_res?, grid.width(), grid.height(), IS_TORUS);
+            let mut merged = merge_tiles_x::<UNIT_WEIGHT>(
+                left_res?,
+                right_res?,
+                grid.width(),
+                grid.height(),
+                IS_TORUS,
+            )?;
             resume_merged_arena::<IS_TORUS, OPEN_BOUNDARY, UNIT_WEIGHT>(
                 grid,
                 new_edge_weights,
@@ -2517,7 +2528,7 @@ fn solve_warm_leaf_tile<const IS_TORUS: bool, const OPEN_BOUNDARY: bool, const U
         &arena.radius_offset[..kr],
         &mut arena.uf_parent[..kr],
         &mut arena.uf_offset[..kr],
-    );
+    )?;
 
     if identity_coords {
         let x0_usize = rect.x0 as usize;
@@ -2824,7 +2835,7 @@ fn solve_warm_single_tile<
         &arena.radius_offset[..kr],
         &mut arena.uf_parent[..kr],
         &mut arena.uf_offset[..kr],
-    );
+    )?;
 
     let use_par_copy = n_new_usize >= 65_536 && config.parallel_threads > 1;
     let reg_map = old_to_new_reg.as_slice();
@@ -3556,12 +3567,12 @@ mod tests {
                 let (top, total_r) =
                     find_kept_top_and_total_radius(&parent_blossom, peel, &radius_offset, r as u32);
                 let mut ref_cur = r as u32;
-                let mut ref_sum = radius_offset[r];
+                let mut ref_sum = i64::from(radius_offset[r]);
                 while parent_blossom[ref_cur as usize] != NONE_U32
                     && peel[parent_blossom[ref_cur as usize] as usize] == 0
                 {
                     ref_cur = parent_blossom[ref_cur as usize];
-                    ref_sum += radius_offset[ref_cur as usize];
+                    ref_sum += i64::from(radius_offset[ref_cur as usize]);
                 }
                 assert_eq!(top, ref_cur);
                 assert_eq!(total_r, ref_sum);
@@ -3598,10 +3609,14 @@ mod tests {
             &radius_offset,
             &mut uf_p_enc,
             &mut uf_o,
-        );
+        )
+        .expect("compress");
         let offsets_only = compute_uf_offsets(&parent_blossom, &state, &radius_offset);
 
-        assert_eq!(uf_o, offsets_only);
+        assert_eq!(
+            uf_o.iter().map(|&v| i64::from(v)).collect::<Vec<_>>(),
+            offsets_only
+        );
         assert_eq!(uf_p_enc[8], 0);
         assert_eq!(uf_o[8], 0);
 
@@ -3653,9 +3668,13 @@ mod tests {
             &big_rad,
             &mut big_uf_p_enc,
             &mut big_uf_o,
-        );
+        )
+        .expect("compress big");
         let big_offsets_only = compute_uf_offsets(&big_parent, &big_state, &big_rad);
-        assert_eq!(big_uf_o, big_offsets_only);
+        assert_eq!(
+            big_uf_o.iter().map(|&v| i64::from(v)).collect::<Vec<_>>(),
+            big_offsets_only
+        );
 
         for r in 0..n_big {
             if big_state[r] == STATE_DEAD {
@@ -3925,5 +3944,108 @@ mod tests {
         assert_eq!(peel[7], 0);
         assert_eq!(peel[3], 0);
         assert_eq!(peel[4], 0);
+    }
+
+    #[test]
+    fn warm_start_nested_blossom_sum_above_i32_max_peels_and_reports_overflow() {
+        let parent_blossom = [1u32, 2, NONE_U32];
+        let state = [STATE_FROZEN; 3];
+        let radius_offset = [1_074_774_000i32, 1_074_839_535, 10];
+        let peel_none = [0u8; 3];
+
+        let (top, sum) = find_kept_top_and_total_radius(&parent_blossom, &peel_none, &radius_offset, 0);
+        assert_eq!(top, 2);
+        assert_eq!(sum, 2_149_613_545i64);
+
+        let uf_wide = compute_uf_offsets(&parent_blossom, &state, &radius_offset);
+        assert_eq!(uf_wide[0], 2_149_613_535i64);
+        assert_eq!(uf_wide[1], 1_074_839_535i64);
+        assert_eq!(uf_wide[2], 0i64);
+
+        let parent_enc: Vec<u32> = parent_blossom.iter().map(|&p| encode_opt_region(p)).collect();
+        let mut uf_p_enc = vec![0u32; 3];
+        let mut uf_o = vec![0i32; 3];
+        assert_eq!(
+            compress_uf_forest_encoded_into(
+                &parent_enc,
+                &state,
+                &radius_offset,
+                &mut uf_p_enc,
+                &mut uf_o,
+            ),
+            Err(WarpError::WeightOverflow)
+        );
+
+        let w = 16u32;
+        let h = 8u32;
+        let n = (w * h) as usize;
+        let topo = Topology::PlanarGrid2D {
+            width: w,
+            height: h,
+            boundary_mode: BoundaryMode::Free,
+        };
+        let grid = ImplicitGrid::new(topo).expect("grid");
+        let p0 = WindowPlacement::from_origin(w, h, 0, 0);
+        let tables = build_axis_tables(topo, topo, p0, p0, None);
+        let mut owner = vec![NONE_U32; n];
+        let mut frozen_excess = vec![0i32; n];
+        owner[(2 * w + 7) as usize] = 0;
+        frozen_excess[(2 * w + 7) as usize] = 0;
+        let snap = WarmArenaSnapshot {
+            width: w,
+            height: h,
+            num_defects: 3,
+            owner,
+            source_leaf: vec![NONE_U32; n],
+            vert_next: vec![NONE_U32; n],
+            frozen_excess,
+            defect_region: Vec::new(),
+            leaf_node: vec![
+                2 * w + 7,
+                2 * w + 6,
+                2 * w + 5,
+                BLOSSOM_TAG,
+                BLOSSOM_TAG | 1,
+            ],
+            parent_blossom: vec![3, 3, 3, 4, NONE_U32],
+            state: vec![STATE_FROZEN; 5],
+            radius_offset: vec![1_074_774_000, 1, 1, 1_074_839_535, 10],
+            owned_head: vec![NONE_U32; 5],
+            match_region: vec![NONE_U32; 5],
+            compact_blossom_meta: vec![
+                CompactBlossomMeta {
+                    start: 0,
+                    len: 3,
+                    match_my_leaf: NONE_U32,
+                },
+                CompactBlossomMeta {
+                    start: 3,
+                    len: 1,
+                    match_my_leaf: NONE_U32,
+                },
+            ],
+            blossom_children_pool: vec![0, 1, 2, 3],
+            blossom_edges_pool: vec![(0, 1), (1, 2), (2, 0), (0, 0)],
+            edge_weights: None,
+        };
+        let partner = vec![NONE_U32; 5];
+        let x_cuts = [0u32, 8, 16];
+        let y_cuts = [0u32, 8];
+        let mut peel = vec![0u8; 5];
+        let mut worklist = Vec::new();
+        enforce_warm_tile_cuts::<false, true>(
+            &grid,
+            None,
+            &snap,
+            &tables,
+            &partner,
+            &x_cuts,
+            &y_cuts,
+            &mut peel,
+            &mut worklist,
+        );
+        assert_eq!(peel[0], 1);
+        assert_eq!(peel[3], 1);
+        assert_eq!(peel[4], 1);
     }
 }

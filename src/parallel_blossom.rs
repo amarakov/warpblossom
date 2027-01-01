@@ -1469,7 +1469,7 @@ impl TileArena {
         self.state.iter().filter(|&&s| s == STATE_DEAD).count()
     }
 
-    fn repair_dead_uf_parents(&mut self) {
+    fn repair_dead_uf_parents<const UNIT_WEIGHT: bool>(&mut self) -> Result<(), WarpError> {
         let n_reg = self.state.len();
         for r in 0..n_reg {
             if self.state[r] != STATE_DEAD {
@@ -1477,19 +1477,22 @@ impl TileArena {
                 if p_enc != 0 {
                     let p = (p_enc - 1) as usize;
                     if self.state[p] == STATE_DEAD || self.uf_parent[p] != 0 {
-                        let _ = self.find_top_and_offset(r as u32);
+                        let _ = self.find_top_and_offset_mode::<UNIT_WEIGHT>(r as u32)?;
                     }
                 }
             }
         }
+        Ok(())
     }
 
-    pub(crate) fn gc_dead_blossoms(&mut self) {
+    pub(crate) fn gc_dead_blossoms_mode<const UNIT_WEIGHT: bool>(
+        &mut self,
+    ) -> Result<(), WarpError> {
         let n_reg = self.state.len();
         if n_reg == 0 {
             self.unreclaimed_dead_blossoms = 0;
             self.unreclaimed_dead_pool_entries = 0;
-            return;
+            return Ok(());
         }
 
         self.ensure_tree_slot_len();
@@ -1595,7 +1598,7 @@ impl TileArena {
             }
         }
 
-        self.repair_dead_uf_parents();
+        self.repair_dead_uf_parents::<UNIT_WEIGHT>()?;
 
         let live_blossoms = self.live_blossoms;
         let live_pool_len = self.live_pool_entries;
@@ -1649,13 +1652,14 @@ impl TileArena {
         self.unreclaimed_dead_blossoms = 0;
         self.unreclaimed_dead_pool_entries = 0;
         self.gc_runs += 1;
+        Ok(())
     }
 
-    fn compact_local_tile(&mut self) {
+    fn compact_local_tile<const UNIT_WEIGHT: bool>(&mut self) -> Result<(), WarpError> {
         self.release_ephemeral_buffers();
         self.tree_slot = Vec::new();
         if self.unreclaimed_dead_blossoms > 0 {
-            self.repair_dead_uf_parents();
+            self.repair_dead_uf_parents::<UNIT_WEIGHT>()?;
             self.uf_stack = Vec::new();
         }
         let n_reg = self.state.len();
@@ -1663,7 +1667,7 @@ impl TileArena {
         if dead == 0 {
             self.unreclaimed_dead_blossoms = 0;
             self.unreclaimed_dead_pool_entries = 0;
-            return;
+            return Ok(());
         }
 
         let live_count = n_reg - dead;
@@ -1799,6 +1803,7 @@ impl TileArena {
 
         self.unreclaimed_dead_blossoms = 0;
         self.unreclaimed_dead_pool_entries = 0;
+        Ok(())
     }
 
     #[inline]
@@ -1832,21 +1837,36 @@ impl TileArena {
         }
     }
 
+    #[cfg(test)]
     #[inline]
     fn find_top_and_offset(&mut self, r: u32) -> (u32, i32) {
+        match self.find_top_and_offset_mode::<true>(r) {
+            Ok(v) => v,
+            Err(_) => unreachable!(),
+        }
+    }
+
+    #[inline]
+    fn find_top_and_offset_mode<const UNIT_WEIGHT: bool>(
+        &mut self,
+        r: u32,
+    ) -> Result<(u32, i32), WarpError> {
         let ri = r as usize;
         let p_enc = self.uf_parent[ri];
         if p_enc == 0 {
-            return (r, 0);
+            return Ok((r, 0));
         }
         let p = p_enc - 1;
         if self.state[p as usize] != STATE_DEAD && self.uf_parent[p as usize] == 0 {
-            return (p, self.uf_offset[ri]);
+            return Ok((p, self.uf_offset[ri]));
         }
-        self.find_top_and_offset_slow(r)
+        self.find_top_and_offset_slow_mode::<UNIT_WEIGHT>(r)
     }
 
-    fn find_top_and_offset_slow(&mut self, start_r: u32) -> (u32, i32) {
+    fn find_top_and_offset_slow_mode<const UNIT_WEIGHT: bool>(
+        &mut self,
+        start_r: u32,
+    ) -> Result<(u32, i32), WarpError> {
         self.uf_stack.clear();
         let mut cur = start_r;
         let (top, mut acc) = loop {
@@ -1878,12 +1898,16 @@ impl TileArena {
         };
         let top_enc = top + 1;
         while let Some((node, edge_off)) = self.uf_stack.pop() {
-            acc += edge_off;
+            acc = if UNIT_WEIGHT {
+                acc + edge_off
+            } else {
+                acc.checked_add(edge_off).ok_or(WarpError::WeightOverflow)?
+            };
             let ni = node as usize;
             self.uf_parent[ni] = top_enc;
             self.uf_offset[ni] = acc;
         }
-        (top, acc)
+        Ok((top, acc))
     }
 
     #[inline]
@@ -1902,7 +1926,10 @@ impl TileArena {
         if own == NONE_U32 {
             return (NONE_U32, 0);
         }
-        let (top, off) = self.find_top_and_offset(own);
+        let (top, off) = match self.find_top_and_offset_mode::<true>(own) {
+            Ok(pair) => pair,
+            Err(_) => unreachable!(),
+        };
         let ex = backing.frozen_excess(self, v) + off + self.current_radius(top, time);
         (top, ex)
     }
@@ -1921,7 +1948,7 @@ impl TileArena {
         if own == NONE_U32 {
             return Ok((NONE_U32, 0));
         }
-        let (top, off) = self.find_top_and_offset(own);
+        let (top, off) = self.find_top_and_offset_mode::<false>(own)?;
         let cur_r = self.current_radius_mode::<false>(top, time)?;
         let ex_i64 = i64::from(backing.frozen_excess(self, v)) + i64::from(off) + i64::from(cur_r);
         let ex = i32::try_from(ex_i64).map_err(|_| WarpError::WeightOverflow)?;
@@ -2056,18 +2083,18 @@ impl TileArena {
     }
 
     #[inline]
-    fn tree_parent_top(&mut self, r: u32) -> u32 {
+    fn tree_parent_top_mode<const UNIT_WEIGHT: bool>(&mut self, r: u32) -> Result<u32, WarpError> {
         let slot = self.tree_slot[r as usize];
         if !is_real_tree_slot(slot) {
-            return NONE_U32;
+            return Ok(NONE_U32);
         }
         let si = real_tree_slot_index(slot);
         let p = self.tree_slots[si].tree_parent;
         if p == NONE_U32 {
-            return NONE_U32;
+            return Ok(NONE_U32);
         }
         let peer_leaf = self.tree_slots[si].parent_peer_leaf;
-        self.find_top_and_offset(peer_leaf).0
+        Ok(self.find_top_and_offset_mode::<UNIT_WEIGHT>(peer_leaf)?.0)
     }
 
     #[inline]
@@ -2727,14 +2754,14 @@ fn solve_subtree_shared_owned<
                 )
             };
 
-            let mut merged = merge_shared_tiles(
+            let mut merged = merge_shared_tiles_mode::<UNIT_WEIGHT>(
                 first_res?,
                 second_res?,
                 global_nodes,
                 IS_TORUS,
                 executor,
                 max_workers,
-            );
+            )?;
 
             let mut backing = SharedGlobalBacking::new(global_nodes, merged.rect);
             resume_merged_arena_with_backing::<IS_TORUS, OPEN_BOUNDARY, UNIT_WEIGHT, _>(
@@ -4448,14 +4475,27 @@ fn merge_demand_zero_i32_exec(
     merged
 }
 
+#[cfg(test)]
 fn merge_shared_tiles(
+    first: TileArena,
+    second: TileArena,
+    raw: GlobalNodeRaw<'_>,
+    is_torus: bool,
+    executor: ParallelExecutor,
+    max_workers: usize,
+) -> TileArena {
+    merge_shared_tiles_mode::<true>(first, second, raw, is_torus, executor, max_workers)
+        .expect("merge shared tiles")
+}
+
+fn merge_shared_tiles_mode<const UNIT_WEIGHT: bool>(
     mut first: TileArena,
     mut second: TileArena,
     raw: GlobalNodeRaw<'_>,
     is_torus: bool,
     executor: ParallelExecutor,
     max_workers: usize,
-) -> TileArena {
+) -> Result<TileArena, WarpError> {
     let merged_rect = TileRect {
         x0: first.rect.x0.min(second.rect.x0),
         x1: first.rect.x1.max(second.rect.x1),
@@ -4476,41 +4516,42 @@ fn merge_shared_tiles(
     first.tree_slot = Vec::new();
     second.tree_slot = Vec::new();
 
-    let (
-        (mut first_chunks, mut first_live, mut first_live_blossoms, mut first_live_pool),
-        (mut second_chunks, mut second_live, mut sec_live_blossoms, mut sec_live_pool),
-    ) = exec_join(
+    let (first_res, second_res) = exec_join(
         executor,
         max_workers,
-        || {
+        || -> Result<_, WarpError> {
             if first.unreclaimed_dead_blossoms > 0 {
-                first.repair_dead_uf_parents();
+                first.repair_dead_uf_parents::<UNIT_WEIGHT>()?;
                 first.uf_stack = Vec::new();
             }
-            compute_live_chunk_offsets_full(
+            Ok(compute_live_chunk_offsets_full(
                 &first.state,
                 &first.leaf_node,
                 &first.compact_blossom_meta,
                 first.live_blossoms > 0,
                 executor,
                 max_workers,
-            )
+            ))
         },
-        || {
+        || -> Result<_, WarpError> {
             if second.unreclaimed_dead_blossoms > 0 {
-                second.repair_dead_uf_parents();
+                second.repair_dead_uf_parents::<UNIT_WEIGHT>()?;
                 second.uf_stack = Vec::new();
             }
-            compute_live_chunk_offsets_full(
+            Ok(compute_live_chunk_offsets_full(
                 &second.state,
                 &second.leaf_node,
                 &second.compact_blossom_meta,
                 second.live_blossoms > 0,
                 executor,
                 max_workers,
-            )
+            ))
         },
     );
+    let (mut first_chunks, mut first_live, mut first_live_blossoms, mut first_live_pool) =
+        first_res?;
+    let (mut second_chunks, mut second_live, mut sec_live_blossoms, mut sec_live_pool) =
+        second_res?;
 
     debug_assert_eq!(first_live_blossoms, first.live_blossoms);
     debug_assert_eq!(first_live_pool, first.live_pool_entries);
@@ -5113,7 +5154,7 @@ fn merge_shared_tiles(
         .max(second.stats.tile_merge_rounds)
         + 1;
 
-    first
+    Ok(first)
 }
 
 fn extend_remap_reg(dst: &mut Vec<u32>, src: Vec<u32>, r_off: u32, headroom: usize) {
@@ -5229,19 +5270,19 @@ fn merge_remapped_paused_trees(
     dst.paused_trees = merged;
 }
 
-pub(crate) fn merge_tiles_y(
+pub(crate) fn merge_tiles_y<const UNIT_WEIGHT: bool>(
     mut top: TileArena,
     mut bot: TileArena,
     grid_w: u32,
     grid_h: u32,
     is_torus: bool,
-) -> TileArena {
+) -> Result<TileArena, WarpError> {
     debug_assert_eq!(top.rect.x0, bot.rect.x0);
     debug_assert_eq!(top.rect.x1, bot.rect.x1);
     debug_assert_eq!(top.rect.y1, bot.rect.y0);
 
-    top.compact_local_tile();
-    bot.compact_local_tile();
+    top.compact_local_tile::<UNIT_WEIGHT>()?;
+    bot.compact_local_tile::<UNIT_WEIGHT>()?;
 
     let merged_rect = TileRect {
         x0: top.rect.x0,
@@ -5434,7 +5475,7 @@ pub(crate) fn merge_tiles_y(
     top.stats.augmentations += bot.stats.augmentations;
     top.stats.tile_merge_rounds = top.stats.tile_merge_rounds.max(bot.stats.tile_merge_rounds) + 1;
 
-    top
+    Ok(top)
 }
 
 fn merge_row_reg(
@@ -5559,19 +5600,19 @@ fn merge_row_i32(left: &[i32], right: &[i32], lw: usize, rw: usize, th: usize) -
     out
 }
 
-pub(crate) fn merge_tiles_x(
+pub(crate) fn merge_tiles_x<const UNIT_WEIGHT: bool>(
     mut left: TileArena,
     mut right: TileArena,
     grid_w: u32,
     grid_h: u32,
     is_torus: bool,
-) -> TileArena {
+) -> Result<TileArena, WarpError> {
     debug_assert_eq!(left.rect.y0, right.rect.y0);
     debug_assert_eq!(left.rect.y1, right.rect.y1);
     debug_assert_eq!(left.rect.x1, right.rect.x0);
 
-    left.compact_local_tile();
-    right.compact_local_tile();
+    left.compact_local_tile::<UNIT_WEIGHT>()?;
+    right.compact_local_tile::<UNIT_WEIGHT>()?;
 
     let merged_rect = TileRect {
         x0: left.rect.x0,
@@ -5799,7 +5840,7 @@ pub(crate) fn merge_tiles_x(
         .max(right.stats.tile_merge_rounds)
         + 1;
 
-    left
+    Ok(left)
 }
 
 pub(crate) fn resume_merged_arena<
@@ -6072,7 +6113,7 @@ fn run_blossom_loop_with_backing<
                     time,
                 )?;
                 if arena.should_gc_dead_blossoms() {
-                    arena.gc_dead_blossoms();
+                    arena.gc_dead_blossoms_mode::<UNIT_WEIGHT>()?;
                 }
             } else if let Some(packed) = arena.edge_queue.pop_at(time) {
                 handle_edge_event_with_backing::<IS_TORUS, OPEN_BOUNDARY, UNIT_WEIGHT, S>(
@@ -6472,7 +6513,7 @@ fn handle_shrink_event_with_backing<
         arena.stats.blossoms_expanded += 1;
     } else {
         let u_reg = arena.match_region[ri];
-        let w_reg = arena.tree_parent_top(r);
+        let w_reg = arena.tree_parent_top_mode::<UNIT_WEIGHT>(r)?;
         let leaf_u = arena.match_peer_leaf_of(r);
         let leaf_w = arena.parent_peer_leaf_of(r);
         shrink_blossom_with_backing::<IS_TORUS, OPEN_BOUNDARY, UNIT_WEIGHT, S>(
@@ -6860,12 +6901,12 @@ fn rebase_blossom_tiled_slow(arena: &mut TileArena, root_b: u32, root_leaf: u32)
     }
 }
 
-fn augment_tree_path_tiled(
+fn augment_tree_path_tiled<const UNIT_WEIGHT: bool>(
     arena: &mut TileArena,
     start_plus: u32,
     init_mate: u32,
     init_my_leaf: u32,
-) {
+) -> Result<(), WarpError> {
     let mut cur = start_plus;
     let mut new_mate = init_mate;
     let mut my_leaf = init_my_leaf;
@@ -6881,7 +6922,7 @@ fn augment_tree_path_tiled(
             break;
         }
         let oi = old_mate as usize;
-        let next_plus = arena.tree_parent_top(old_mate);
+        let next_plus = arena.tree_parent_top_mode::<UNIT_WEIGHT>(old_mate)?;
         let om_leaf = arena.parent_my_leaf_of(old_mate);
         let np_leaf = arena.parent_peer_leaf_of(old_mate);
         arena.match_region[oi] = next_plus;
@@ -6892,6 +6933,7 @@ fn augment_tree_path_tiled(
         my_leaf = np_leaf;
         cur = next_plus;
     }
+    Ok(())
 }
 
 fn freeze_tree_collect_regions<const UNIT_WEIGHT: bool>(
@@ -7010,7 +7052,7 @@ fn pause_tree_with_backing<
         let next = arena.tree_slots[si].tree_next;
         if arena.parent_blossom[ci] == 0 && arena.state[ci] != STATE_DEAD {
             let was_plus = arena.state[ci] == STATE_PLUS;
-            let par_top = arena.tree_parent_top(cur);
+            let par_top = arena.tree_parent_top_mode::<UNIT_WEIGHT>(cur)?;
             let (pml, ppl) = if par_top != NONE_U32 {
                 let s = &arena.tree_slots[si];
                 (s.parent_my_leaf, s.parent_peer_leaf)
@@ -7237,8 +7279,8 @@ fn augment_two_trees_with_backing<
     } else {
         arena.tree_slots[real_tree_slot_index(s2)].tree_id
     };
-    augment_tree_path_tiled(arena, r1, r2, leaf1);
-    augment_tree_path_tiled(arena, r2, r1, leaf2);
+    augment_tree_path_tiled::<UNIT_WEIGHT>(arena, r1, r2, leaf1)?;
+    augment_tree_path_tiled::<UNIT_WEIGHT>(arena, r2, r1, leaf2)?;
 
     arena.requeue_regions.clear();
     if tid1 == NONE_U32 {
@@ -7324,7 +7366,7 @@ fn augment_to_boundary_with_backing<
         );
     }
     let tid1 = arena.tree_id_of(r1);
-    augment_tree_path_tiled(arena, r1, BOUNDARY_SENTINEL, leaf1);
+    augment_tree_path_tiled::<UNIT_WEIGHT>(arena, r1, BOUNDARY_SENTINEL, leaf1)?;
     freeze_tree_with_backing::<IS_TORUS, OPEN_BOUNDARY, UNIT_WEIGHT, S>(
         grid,
         edge_weights,
@@ -7391,7 +7433,7 @@ fn augment_into_frozen_endpoint_with_backing<
         );
     }
     let tid1 = arena.tree_id_of(r1);
-    augment_tree_path_tiled(arena, r1, rv, leaf1);
+    augment_tree_path_tiled::<UNIT_WEIGHT>(arena, r1, rv, leaf1)?;
     freeze_tree_with_backing::<IS_TORUS, OPEN_BOUNDARY, UNIT_WEIGHT, S>(
         grid,
         edge_weights,
@@ -7440,7 +7482,7 @@ fn shrink_blossom_with_backing<
                     break cur_a;
                 }
                 arena.tree_slots[sa].lca_stamp = epoch_a;
-                cur_a = arena.tree_parent_top(cur_a);
+                cur_a = arena.tree_parent_top_mode::<UNIT_WEIGHT>(cur_a)?;
             }
             if cur_b != NONE_U32 {
                 let sb = real_tree_slot_index(arena.tree_slot[cur_b as usize]);
@@ -7448,7 +7490,7 @@ fn shrink_blossom_with_backing<
                     break cur_b;
                 }
                 arena.tree_slots[sb].lca_stamp = epoch_b;
-                cur_b = arena.tree_parent_top(cur_b);
+                cur_b = arena.tree_parent_top_mode::<UNIT_WEIGHT>(cur_b)?;
             }
             debug_assert!(cur_a != NONE_U32 || cur_b != NONE_U32);
         }
@@ -7458,7 +7500,7 @@ fn shrink_blossom_with_backing<
     let mut cur = r1;
     while cur != lca {
         arena.path_a.push(cur);
-        cur = arena.tree_parent_top(cur);
+        cur = arena.tree_parent_top_mode::<UNIT_WEIGHT>(cur)?;
     }
     arena.path_a.push(lca);
     arena.path_a.reverse();
@@ -7467,7 +7509,7 @@ fn shrink_blossom_with_backing<
     let mut cur = r2;
     while cur != lca {
         arena.path_b.push(cur);
-        cur = arena.tree_parent_top(cur);
+        cur = arena.tree_parent_top_mode::<UNIT_WEIGHT>(cur)?;
     }
 
     arena.new_children.clear();
@@ -7497,7 +7539,7 @@ fn shrink_blossom_with_backing<
     let cycle_len = arena.new_children.len();
     debug_assert!(cycle_len >= 3 && (cycle_len & 1) == 1);
 
-    let lca_par = arena.tree_parent_top(lca);
+    let lca_par = arena.tree_parent_top_mode::<UNIT_WEIGHT>(lca)?;
     let lca_pml = arena.parent_my_leaf_of(lca);
     let lca_ppl = arena.parent_peer_leaf_of(lca);
     let lca_match = arena.match_region[lca as usize];
@@ -7592,7 +7634,7 @@ fn expand_blossom_with_backing<
 ) -> Result<(), WarpError> {
     let bi = b as usize;
     let tid = arena.tree_id_of(b);
-    let par = arena.tree_parent_top(b);
+    let par = arena.tree_parent_top_mode::<UNIT_WEIGHT>(b)?;
     let par_my_leaf = arena.parent_my_leaf_of(b);
     let par_peer_leaf = arena.parent_peer_leaf_of(b);
     let mate = arena.match_region[bi];
@@ -8886,17 +8928,17 @@ mod tests {
         assert!(tl.count_dead_regions() + tr.count_dead_regions() > 0);
         assert!(bl.count_dead_regions() + br.count_dead_regions() > 0);
 
-        let mut top = merge_tiles_x(tl, tr, w, h, false);
+        let mut top = merge_tiles_x::<true>(tl, tr, w, h, false).expect("merge top");
         assert_eq!(top.count_dead_regions(), 0);
         assert!(top.state.capacity() >= top.state.len() + 256);
         assert!(top.compact_blossom_meta.capacity() >= top.compact_blossom_meta.len() + 256);
         resume_merged_arena::<false, false, true>(&grid, None, &mut top).expect("resume top");
 
-        let mut bot = merge_tiles_x(bl, br, w, h, false);
+        let mut bot = merge_tiles_x::<true>(bl, br, w, h, false).expect("merge bot");
         assert_eq!(bot.count_dead_regions(), 0);
         resume_merged_arena::<false, false, true>(&grid, None, &mut bot).expect("resume bot");
 
-        let mut full = merge_tiles_y(top, bot, w, h, false);
+        let mut full = merge_tiles_y::<true>(top, bot, w, h, false).expect("merge full");
         assert_eq!(full.count_dead_regions(), 0);
         assert!(full.state.capacity() >= full.state.len() + 256);
         assert!(full.compact_blossom_meta.capacity() >= full.compact_blossom_meta.len() + 256);
@@ -9017,7 +9059,7 @@ mod tests {
         let saved_next_a = arena.tree_slots[slot_a].tree_next;
         arena.tree_slots[slot_a].tree_next = b;
 
-        arena.gc_dead_blossoms();
+        arena.gc_dead_blossoms_mode::<true>().expect("gc");
 
         let slot_a2 = real_tree_slot_index(arena.tree_slot[a as usize]);
         assert_eq!(arena.tree_slots[slot_a2].tree_next, NONE_U32);
@@ -10906,5 +10948,48 @@ mod tests {
         assert_eq!(choose_tile_grid(10_000, 10_000, &cfg(12)), (4, 3));
         assert_eq!(choose_tile_grid(10_000, 10_000, &cfg(14)), (7, 2));
         assert_eq!(choose_tile_grid(10_000, 10_000, &cfg(16)), (4, 4));
+    }
+
+    #[test]
+    fn weighted_find_top_and_offset_and_repair_dead_uf_parents_report_overflow() {
+        let rect = TileRect {
+            x0: 0,
+            x1: 8,
+            y0: 0,
+            y1: 8,
+        };
+        let mut arena = TileArena::new_shared_for_mode(rect, 64, 4, false);
+        let a = arena.push_region(0, STATE_FROZEN, 1_074_774_000, 0, NONE_U32);
+        let b1 = arena.push_region(BLOSSOM_TAG, STATE_FROZEN, 1_074_839_535, NONE_U32, NONE_U32);
+        let b2 = arena.push_region(BLOSSOM_TAG | 1, STATE_FROZEN, 10, NONE_U32, NONE_U32);
+        arena.set_parent_blossom(a, b1);
+        arena.set_uf_parent(a, b1);
+        arena.set_uf_offset(a, 1_074_774_000);
+        arena.set_parent_blossom(b1, b2);
+        arena.set_uf_parent(b1, b2);
+        arena.set_uf_offset(b1, 1_074_839_535);
+
+        assert_eq!(
+            arena.find_top_and_offset_mode::<false>(a),
+            Err(WarpError::WeightOverflow)
+        );
+
+        let mut arena_dead = TileArena::new_shared_for_mode(rect, 64, 4, false);
+        let da = arena_dead.push_region(0, STATE_FROZEN, 1_074_774_000, 0, NONE_U32);
+        let dead_p = arena_dead.push_region(NONE_U32, STATE_DEAD, 0, NONE_U32, NONE_U32);
+        let db1 =
+            arena_dead.push_region(BLOSSOM_TAG, STATE_FROZEN, 1_074_839_535, NONE_U32, NONE_U32);
+        let db2 =
+            arena_dead.push_region(BLOSSOM_TAG | 1, STATE_FROZEN, 10, NONE_U32, NONE_U32);
+        arena_dead.set_parent_blossom(da, db1);
+        arena_dead.set_uf_parent(da, dead_p);
+        arena_dead.set_uf_offset(da, 0);
+        arena_dead.set_parent_blossom(db1, db2);
+        arena_dead.set_uf_parent(db1, db2);
+        arena_dead.set_uf_offset(db1, 1_074_839_535);
+        assert_eq!(
+            arena_dead.repair_dead_uf_parents::<false>(),
+            Err(WarpError::WeightOverflow)
+        );
     }
 }
