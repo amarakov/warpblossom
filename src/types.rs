@@ -222,6 +222,10 @@ impl WindowPlacement {
         origin_x: u32,
         origin_y: u32,
     ) -> Self {
+        assert!(
+            torus_width > 0 && torus_height > 0,
+            "torus dimensions must be positive"
+        );
         Self {
             torus_width,
             torus_height,
@@ -237,11 +241,15 @@ impl WindowPlacement {
         anchor_x: u32,
         anchor_y: u32,
     ) -> Self {
+        assert!(
+            torus_width > 0 && torus_height > 0,
+            "torus dimensions must be positive"
+        );
         Self {
             torus_width,
             torus_height,
-            origin_x: (anchor_x + 1) % torus_width,
-            origin_y: (anchor_y + 1) % torus_height,
+            origin_x: (((anchor_x as u64) + 1) % (torus_width as u64)) as u32,
+            origin_y: (((anchor_y as u64) + 1) % (torus_height as u64)) as u32,
         }
     }
 }
@@ -392,3 +400,30 @@ impl fmt::Display for WarpError {
 }
 
 impl std::error::Error for WarpError {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn window_placement_from_kw_anchor_handles_u32_max() {
+        let p = WindowPlacement::from_kw_anchor(3, 3, u32::MAX, u32::MAX);
+        assert_eq!(p.origin_x, 1);
+        assert_eq!(p.origin_y, 1);
+        let p2 = WindowPlacement::from_kw_anchor(5, 7, u32::MAX, u32::MAX - 1);
+        assert_eq!(p2.origin_x, 1);
+        assert_eq!(p2.origin_y, 3);
+    }
+
+    #[test]
+    #[should_panic(expected = "torus dimensions must be positive")]
+    fn window_placement_from_origin_rejects_zero() {
+        let _ = WindowPlacement::from_origin(0, 4, 0, 0);
+    }
+
+    #[test]
+    #[should_panic(expected = "torus dimensions must be positive")]
+    fn window_placement_from_kw_anchor_rejects_zero() {
+        let _ = WindowPlacement::from_kw_anchor(4, 0, 0, 0);
+    }
+}

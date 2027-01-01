@@ -124,7 +124,7 @@ impl<T> CircularBucketQueue<T> {
 
     #[inline]
     pub fn push(&mut self, time: i32, item: T) {
-        debug_assert!(time >= self.current_time);
+        assert!(time >= self.current_time, "bucket queue time moved backward");
         let dt = i64::from(time) - i64::from(self.current_time);
         if dt < i64::from(self.radix) {
             let slot = (time as usize) & self.mask;
@@ -138,11 +138,19 @@ impl<T> CircularBucketQueue<T> {
 
     #[inline]
     pub fn has_at(&self, time: i32) -> bool {
+        let dt = i64::from(time) - i64::from(self.current_time);
+        if dt < 0 || dt >= i64::from(self.radix) {
+            return false;
+        }
         !self.ring[(time as usize) & self.mask].is_empty()
     }
 
     #[inline]
     pub fn pop_at(&mut self, time: i32) -> Option<T> {
+        let dt = i64::from(time) - i64::from(self.current_time);
+        if dt < 0 || dt >= i64::from(self.radix) {
+            return None;
+        }
         let slot = (time as usize) & self.mask;
         let bucket = &mut self.ring[slot];
         let item = bucket.pop()?;
@@ -196,5 +204,42 @@ impl<T> CircularBucketQueue<T> {
             }
         }
         self.overflow.peek().map(|entry| entry.0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bucket_queue_rejects_out_of_window_aliasing_and_overflow_queries() {
+        let mut q = CircularBucketQueue::new(4);
+        assert_eq!(q.radix(), 4);
+        q.push(1, 11u32);
+        q.push(5, 55u32);
+        assert!(!q.has_at(-1));
+        assert_eq!(q.pop_at(-1), None);
+        assert!(!q.has_at(5));
+        assert_eq!(q.pop_at(5), None);
+        assert!(!q.has_at(4));
+        assert_eq!(q.pop_at(4), None);
+        assert!(q.has_at(1));
+        assert_eq!(q.pop_at(1), Some(11));
+        assert!(!q.has_at(5));
+        assert_eq!(q.pop_at(5), None);
+        assert_eq!(q.overflow_len(), 1);
+        q.advance_to(2);
+        assert_eq!(q.overflow_len(), 0);
+        assert!(q.has_at(5));
+        assert_eq!(q.pop_at(5), Some(55));
+        assert!(q.is_empty());
+    }
+
+    #[test]
+    #[should_panic(expected = "bucket queue time moved backward")]
+    fn bucket_queue_rejects_push_before_current_time() {
+        let mut q = CircularBucketQueue::new(4);
+        q.advance_to(3);
+        q.push(2, 7u32);
     }
 }
