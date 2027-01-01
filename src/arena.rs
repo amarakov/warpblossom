@@ -1,4 +1,5 @@
 use crate::bucket_queue::CircularBucketQueue;
+use crate::types::WarpError;
 
 pub const NONE_U32: u32 = u32::MAX;
 pub const BOUNDARY_SENTINEL: u32 = u32::MAX - 1;
@@ -468,6 +469,53 @@ impl SolverArena {
             _ => cur_r,
         };
         self.shrink_gen[ri] = self.shrink_gen[ri].wrapping_add(1);
+    }
+
+    #[inline]
+    pub fn checked_current_radius(&self, r: u32, time: i32) -> Result<i64, WarpError> {
+        let ri = r as usize;
+        let off = i64::from(self.radius_offset[ri]);
+        let t = i64::from(time);
+        match self.state[ri] {
+            STATE_PLUS => off.checked_add(t).ok_or(WarpError::WeightOverflow),
+            STATE_MINUS => off.checked_sub(t).ok_or(WarpError::WeightOverflow),
+            _ => Ok(off),
+        }
+    }
+
+    #[inline]
+    pub fn checked_vertex_excess(&self, v: u32, time: i32) -> Result<i64, WarpError> {
+        let vi = v as usize;
+        let top = self.top_owner[vi].wrapping_sub(1);
+        if top == NONE_U32 {
+            return Ok(0);
+        }
+        let rad = self.checked_current_radius(top, time)?;
+        i64::from(self.frozen_excess[vi])
+            .checked_add(rad)
+            .ok_or(WarpError::WeightOverflow)
+    }
+
+    #[inline]
+    pub fn checked_set_region_state(
+        &mut self,
+        r: u32,
+        new_state: u8,
+        time: i32,
+    ) -> Result<(), WarpError> {
+        let ri = r as usize;
+        let cur_r = self.checked_current_radius(r, time)?;
+        let t = i64::from(time);
+        let new_off = match new_state {
+            STATE_PLUS => cur_r.checked_sub(t).ok_or(WarpError::WeightOverflow)?,
+            STATE_MINUS => cur_r.checked_add(t).ok_or(WarpError::WeightOverflow)?,
+            _ => cur_r,
+        };
+        let off_i32 = i32::try_from(new_off).map_err(|_| WarpError::WeightOverflow)?;
+        self.state[ri] = new_state;
+        self.radius_offset[ri] = off_i32;
+        self.shrink_gen[ri] = self.shrink_gen[ri].wrapping_add(1);
+        Ok(())
     }
 
     #[inline]

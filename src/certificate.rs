@@ -85,10 +85,15 @@ pub fn verify_primal_dual_certificate(
                 if is_torus {
                     calc_winding[0] ^= pair.torus_crossing[0];
                     calc_winding[1] ^= pair.torus_crossing[1];
+                } else if pair.torus_crossing != [false, false] {
+                    return Err(WarpError::CertificateInvalid);
                 }
             }
             None => {
                 if !open_boundary {
+                    return Err(WarpError::CertificateInvalid);
+                }
+                if pair.torus_crossing != [false, false] {
                     return Err(WarpError::CertificateInvalid);
                 }
                 if unit_weight && pair.weight != grid.boundary_distance(pair.u.0) {

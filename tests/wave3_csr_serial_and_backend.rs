@@ -1136,6 +1136,15 @@ fn weighted_grid_certificate_rejects_impossible_matchings_and_wrong_torus_parity
         .expect("valid cert");
 
     let mut fake_sol = sol_ok.clone();
+    fake_sol.pairs[0].torus_crossing = [true, false];
+    assert_eq!(
+        solver2
+            .verify_certificate(&defs2, Some(&ew7), &fake_sol, &cert_ok)
+            .unwrap_err(),
+        WarpError::CertificateInvalid
+    );
+
+    let mut fake_sol = sol_ok.clone();
     fake_sol.total_weight = 1;
     fake_sol.dual_objective_2x = 2;
     fake_sol.pairs[0].weight = 1;
@@ -1183,6 +1192,15 @@ fn weighted_grid_certificate_rejects_impossible_matchings_and_wrong_torus_parity
     solver_bnd
         .verify_certificate(&defs_bnd, Some(&ew_bnd), &sb_ok, &cb_ok)
         .expect("bnd valid cert");
+
+    let mut sb_bad_cross = sb_ok.clone();
+    sb_bad_cross.pairs[0].torus_crossing = [true, false];
+    assert_eq!(
+        solver_bnd
+            .verify_certificate(&defs_bnd, Some(&ew_bnd), &sb_bad_cross, &cb_ok)
+            .unwrap_err(),
+        WarpError::CertificateInvalid
+    );
 
     let mut sb_fake = sb_ok;
     sb_fake.total_weight = 1;
@@ -1462,4 +1480,37 @@ fn csr_reweight_and_repair_with_certificate_validates_defects_before_mutating() 
     assert_eq!(sol2.total_weight, 9);
     verify_csr_primal_dual_certificate(solver.graph(), &defs, &sol2, &cert2)
         .expect("verify repaired");
+}
+
+#[test]
+fn serial_weighted_49205_four_defects_state_minus_offset_no_overflow() {
+    let width = 49_205u32;
+    let topo = Topology::PlanarGrid2D {
+        width,
+        height: 1,
+        boundary_mode: BoundaryMode::Free,
+    };
+    let wm = WeightMode::SmallIntegerWeight {
+        max_edge_weight: 65_535,
+    };
+    let ew = GridEdgeWeights {
+        horizontal: vec![65_535u16; (width - 1) as usize],
+        vertical: vec![],
+    };
+    let cfg = SolverConfig {
+        parallel_threads: 1,
+        tile_grid: None,
+        ..SolverConfig::default()
+    };
+    let mut solver = WarpBlossomSolver::new(topo, wm, cfg).expect("solver");
+    let defs = [NodeId(0), NodeId(16_400), NodeId(32_801), NodeId(49_204)];
+    let (sol, cert) = solver
+        .solve_with_certificate(&defs, Some(&ew))
+        .expect("49205 solve");
+    let expected = (16_400u64 + 16_403u64) * 65_535u64;
+    assert_eq!(sol.total_weight, expected);
+    assert_eq!(sol.dual_objective_2x, (expected as i64) * 2);
+    solver
+        .verify_certificate(&defs, Some(&ew), &sol, &cert)
+        .expect("49205 cert");
 }
