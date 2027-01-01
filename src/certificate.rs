@@ -5,7 +5,8 @@ use crate::traits::DualGridMetric;
 use crate::types::{
     DualCertificate, GridEdgeWeights, MatchingSolution, NodeId, WarpError, WeightMode,
 };
-use std::collections::HashMap;
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap};
 
 const BUCKET_MAX_EXCESS: i32 = 256;
 const BUCKET_SHRINK_THRESHOLD: usize = 4096;
@@ -456,35 +457,403 @@ pub fn verify_primal_dual_certificate(
             b_depth,
             deepest_blossom,
         ),
-        (true, false, false) => verify_grid_moats::<true, false, false>(
-            grid,
-            defects,
-            edge_weights,
-            certificate,
-            b_parent,
-            b_depth,
-            deepest_blossom,
-        ),
-        (false, false, false) => verify_grid_moats::<false, false, false>(
-            grid,
-            defects,
-            edge_weights,
-            certificate,
-            b_parent,
-            b_depth,
-            deepest_blossom,
-        ),
-        (false, true, false) => verify_grid_moats::<false, true, false>(
-            grid,
-            defects,
-            edge_weights,
-            certificate,
-            b_parent,
-            b_depth,
-            deepest_blossom,
-        ),
+        (true, false, false) => {
+            verify_grid_moats::<true, false, false>(
+                grid,
+                defects,
+                edge_weights,
+                certificate,
+                b_parent,
+                b_depth,
+                deepest_blossom,
+            )?;
+            verify_grid_primal_paths::<true, false>(grid, edge_weights, solution)
+        }
+        (false, false, false) => {
+            verify_grid_moats::<false, false, false>(
+                grid,
+                defects,
+                edge_weights,
+                certificate,
+                b_parent,
+                b_depth,
+                deepest_blossom,
+            )?;
+            verify_grid_primal_paths::<false, false>(grid, edge_weights, solution)
+        }
+        (false, true, false) => {
+            verify_grid_moats::<false, true, false>(
+                grid,
+                defects,
+                edge_weights,
+                certificate,
+                b_parent,
+                b_depth,
+                deepest_blossom,
+            )?;
+            verify_grid_primal_paths::<false, true>(grid, edge_weights, solution)
+        }
         (true, true, _) => Err(WarpError::InvalidDimensions),
     }
+}
+
+fn verify_grid_primal_paths<const IS_TORUS: bool, const OPEN_BOUNDARY: bool>(
+    grid: &ImplicitGrid,
+    edge_weights: Option<&GridEdgeWeights>,
+    solution: &MatchingSolution,
+) -> Result<(), WarpError> {
+    let n_nodes = grid.num_nodes() as usize;
+    let state_count = if IS_TORUS { n_nodes * 4 } else { n_nodes };
+    let w = grid.width();
+    let h = grid.height();
+
+    let mut dist_u32: Vec<u32> = Vec::new();
+    let mut touched_u32: Vec<u32> = Vec::new();
+    let mut radix_heap: RadixHeap<u32> = RadixHeap::new();
+
+    for pair in &solution.pairs {
+        let u = pair.u.0;
+        let target = u64::from(pair.weight);
+        let (uy, ux) = grid.divmod_width(u);
+
+        match pair.v {
+            None => {
+                if OPEN_BOUNDARY
+                    && (ux == 0 || ux + 1 == w || uy == 0 || uy + 1 == h)
+                    && u64::from(
+                        (grid.dir_weight_2x_xy::<IS_TORUS, false>(
+                            ux,
+                            uy,
+                            DIR_BOUNDARY,
+                            edge_weights,
+                        ) / 2) as u32,
+                    ) <= target
+                {
+                    continue;
+                }
+            }
+            Some(v) => {
+                let v_id = v.0;
+                let target_parity = if IS_TORUS {
+                    (pair.torus_crossing[0] as u8) | ((pair.torus_crossing[1] as u8) << 1)
+                } else {
+                    0
+                };
+                let mut direct = false;
+                if IS_TORUS {
+                    let row_base = uy * w;
+                    let lx = if ux == 0 { w - 1 } else { ux - 1 };
+                    let rx = if ux + 1 == w { 0 } else { ux + 1 };
+                    let uy_n = if uy == 0 { h - 1 } else { uy - 1 };
+                    let dy_n = if uy + 1 == h { 0 } else { uy + 1 };
+                    let neighbors = [
+                        (row_base + lx, DIR_LEFT, u8::from(ux == 0)),
+                        (row_base + rx, DIR_RIGHT, u8::from(ux + 1 == w)),
+                        (uy_n * w + ux, DIR_UP, if uy == 0 { 2u8 } else { 0u8 }),
+                        (dy_n * w + ux, DIR_DOWN, if uy + 1 == h { 2u8 } else { 0u8 }),
+                    ];
+                    for (nx, dir, p_flip) in neighbors {
+                        if nx == v_id && p_flip == target_parity {
+                            let ew = (grid.dir_weight_2x_xy::<true, false>(
+                                ux,
+                                uy,
+                                dir,
+                                edge_weights,
+                            ) / 2) as u32;
+                            if u64::from(ew) <= target {
+                                direct = true;
+                                break;
+                            }
+                        }
+                    }
+                } else {
+                    let neighbors = [
+                        if ux > 0 { Some((u - 1, DIR_LEFT)) } else { None },
+                        if ux + 1 < w {
+                            Some((u + 1, DIR_RIGHT))
+                        } else {
+                            None
+                        },
+                        if uy > 0 { Some((u - w, DIR_UP)) } else { None },
+                        if uy + 1 < h {
+                            Some((u + w, DIR_DOWN))
+                        } else {
+                            None
+                        },
+                    ];
+                    for item in neighbors {
+                        let Some((nx, dir)) = item else {
+                            continue;
+                        };
+                        if nx == v_id {
+                            let ew = (grid.dir_weight_2x_xy::<false, false>(
+                                ux,
+                                uy,
+                                dir,
+                                edge_weights,
+                            ) / 2) as u32;
+                            if u64::from(ew) <= target {
+                                direct = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if direct {
+                    continue;
+                }
+            }
+        }
+
+        let target_parity = if IS_TORUS {
+            (pair.torus_crossing[0] as usize) | ((pair.torus_crossing[1] as usize) << 1)
+        } else {
+            0
+        };
+        let target_state = pair.v.map(|v| {
+            if IS_TORUS {
+                ((v.0 as usize) << 2) | target_parity
+            } else {
+                v.0 as usize
+            }
+        });
+        let start_state = if IS_TORUS { (u as usize) << 2 } else { u as usize };
+
+        let reachable = if target < u64::from(u32::MAX) {
+            let target_u32 = target as u32;
+            if dist_u32.is_empty() {
+                dist_u32.resize(state_count, u32::MAX);
+            }
+            radix_heap.clear();
+            touched_u32.clear();
+            dist_u32[start_state] = 0;
+            touched_u32.push(start_state as u32);
+            radix_heap.push(0, start_state as u32);
+
+            let mut found = false;
+            while let Some((d_cur, s_u32)) = radix_heap.pop_min() {
+                let s = s_u32 as usize;
+                if d_cur > dist_u32[s] {
+                    continue;
+                }
+                if d_cur > target_u32 {
+                    break;
+                }
+                let node = if IS_TORUS { s_u32 >> 2 } else { s_u32 };
+                let parity = if IS_TORUS { s & 3 } else { 0 };
+                let (y, x) = grid.divmod_width(node);
+                match target_state {
+                    Some(ts) => {
+                        if s == ts {
+                            found = true;
+                            break;
+                        }
+                    }
+                    None => {
+                        if OPEN_BOUNDARY && (x == 0 || x + 1 == w || y == 0 || y + 1 == h) {
+                            let bw = (grid.dir_weight_2x_xy::<IS_TORUS, false>(
+                                x,
+                                y,
+                                DIR_BOUNDARY,
+                                edge_weights,
+                            ) / 2) as u32;
+                            if u64::from(d_cur) + u64::from(bw) <= target {
+                                found = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if IS_TORUS {
+                    let row_base = y * w;
+                    let lx = if x == 0 { w - 1 } else { x - 1 };
+                    let rx = if x + 1 == w { 0 } else { x + 1 };
+                    let uy_n = if y == 0 { h - 1 } else { y - 1 };
+                    let dy_n = if y + 1 == h { 0 } else { y + 1 };
+                    let neighbors = [
+                        (row_base + lx, DIR_LEFT, usize::from(x == 0)),
+                        (row_base + rx, DIR_RIGHT, usize::from(x + 1 == w)),
+                        (uy_n * w + x, DIR_UP, if y == 0 { 2usize } else { 0usize }),
+                        (dy_n * w + x, DIR_DOWN, if y + 1 == h { 2usize } else { 0usize }),
+                    ];
+                    for (nx, dir, p_flip) in neighbors {
+                        let ew = (grid.dir_weight_2x_xy::<true, false>(
+                            x,
+                            y,
+                            dir,
+                            edge_weights,
+                        ) / 2) as u32;
+                        let nd = u64::from(d_cur) + u64::from(ew);
+                        if nd <= target {
+                            let ns = ((nx as usize) << 2) | (parity ^ p_flip);
+                            let nd_u32 = nd as u32;
+                            if nd_u32 < dist_u32[ns] {
+                                if dist_u32[ns] == u32::MAX {
+                                    touched_u32.push(ns as u32);
+                                }
+                                dist_u32[ns] = nd_u32;
+                                radix_heap.push(nd_u32, ns as u32);
+                            }
+                        }
+                    }
+                } else {
+                    let neighbors = [
+                        if x > 0 { Some((node - 1, DIR_LEFT)) } else { None },
+                        if x + 1 < w {
+                            Some((node + 1, DIR_RIGHT))
+                        } else {
+                            None
+                        },
+                        if y > 0 { Some((node - w, DIR_UP)) } else { None },
+                        if y + 1 < h {
+                            Some((node + w, DIR_DOWN))
+                        } else {
+                            None
+                        },
+                    ];
+                    for item in neighbors {
+                        let Some((nx, dir)) = item else {
+                            continue;
+                        };
+                        let ew = (grid.dir_weight_2x_xy::<false, false>(
+                            x,
+                            y,
+                            dir,
+                            edge_weights,
+                        ) / 2) as u32;
+                        let nd = u64::from(d_cur) + u64::from(ew);
+                        if nd <= target {
+                            let ns = nx as usize;
+                            let nd_u32 = nd as u32;
+                            if nd_u32 < dist_u32[ns] {
+                                if dist_u32[ns] == u32::MAX {
+                                    touched_u32.push(ns as u32);
+                                }
+                                dist_u32[ns] = nd_u32;
+                                radix_heap.push(nd_u32, ns as u32);
+                            }
+                        }
+                    }
+                }
+            }
+
+            for &t in &touched_u32 {
+                dist_u32[t as usize] = u32::MAX;
+            }
+            touched_u32.clear();
+            radix_heap.clear();
+            found
+        } else {
+            let mut dist_u64 = vec![u64::MAX; state_count];
+            let mut heap: BinaryHeap<Reverse<(u64, usize)>> = BinaryHeap::new();
+            dist_u64[start_state] = 0;
+            heap.push(Reverse((0, start_state)));
+            let mut found = false;
+            while let Some(Reverse((d_cur, s))) = heap.pop() {
+                if d_cur > dist_u64[s] {
+                    continue;
+                }
+                if d_cur > target {
+                    break;
+                }
+                let node = if IS_TORUS { (s >> 2) as u32 } else { s as u32 };
+                let parity = if IS_TORUS { s & 3 } else { 0 };
+                let (y, x) = grid.divmod_width(node);
+                match target_state {
+                    Some(ts) => {
+                        if s == ts {
+                            found = true;
+                            break;
+                        }
+                    }
+                    None => {
+                        if OPEN_BOUNDARY && (x == 0 || x + 1 == w || y == 0 || y + 1 == h) {
+                            let bw = (grid.dir_weight_2x_xy::<IS_TORUS, false>(
+                                x,
+                                y,
+                                DIR_BOUNDARY,
+                                edge_weights,
+                            ) / 2) as u32;
+                            if d_cur.saturating_add(u64::from(bw)) <= target {
+                                found = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if IS_TORUS {
+                    let row_base = y * w;
+                    let lx = if x == 0 { w - 1 } else { x - 1 };
+                    let rx = if x + 1 == w { 0 } else { x + 1 };
+                    let uy_n = if y == 0 { h - 1 } else { y - 1 };
+                    let dy_n = if y + 1 == h { 0 } else { y + 1 };
+                    let neighbors = [
+                        (row_base + lx, DIR_LEFT, usize::from(x == 0)),
+                        (row_base + rx, DIR_RIGHT, usize::from(x + 1 == w)),
+                        (uy_n * w + x, DIR_UP, if y == 0 { 2usize } else { 0usize }),
+                        (dy_n * w + x, DIR_DOWN, if y + 1 == h { 2usize } else { 0usize }),
+                    ];
+                    for (nx, dir, p_flip) in neighbors {
+                        let ew = (grid.dir_weight_2x_xy::<true, false>(
+                            x,
+                            y,
+                            dir,
+                            edge_weights,
+                        ) / 2) as u32;
+                        let nd = d_cur.saturating_add(u64::from(ew));
+                        if nd <= target {
+                            let ns = ((nx as usize) << 2) | (parity ^ p_flip);
+                            if nd < dist_u64[ns] {
+                                dist_u64[ns] = nd;
+                                heap.push(Reverse((nd, ns)));
+                            }
+                        }
+                    }
+                } else {
+                    let neighbors = [
+                        if x > 0 { Some((node - 1, DIR_LEFT)) } else { None },
+                        if x + 1 < w {
+                            Some((node + 1, DIR_RIGHT))
+                        } else {
+                            None
+                        },
+                        if y > 0 { Some((node - w, DIR_UP)) } else { None },
+                        if y + 1 < h {
+                            Some((node + w, DIR_DOWN))
+                        } else {
+                            None
+                        },
+                    ];
+                    for item in neighbors {
+                        let Some((nx, dir)) = item else {
+                            continue;
+                        };
+                        let ew = (grid.dir_weight_2x_xy::<false, false>(
+                            x,
+                            y,
+                            dir,
+                            edge_weights,
+                        ) / 2) as u32;
+                        let nd = d_cur.saturating_add(u64::from(ew));
+                        if nd <= target {
+                            let ns = nx as usize;
+                            if nd < dist_u64[ns] {
+                                dist_u64[ns] = nd;
+                                heap.push(Reverse((nd, ns)));
+                            }
+                        }
+                    }
+                }
+            }
+            found
+        };
+
+        if !reachable {
+            return Err(WarpError::CertificateInvalid);
+        }
+    }
+
+    Ok(())
 }
 
 fn verify_grid_moats<

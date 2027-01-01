@@ -159,7 +159,8 @@ impl SolverArena {
     }
 
     pub fn reserve_for_defects(&mut self, n_def: usize) {
-        self.reserve_regions(n_def.saturating_add(n_def / 8));
+        let capped = n_def.min(self.defect_region.len());
+        self.reserve_regions(capped.saturating_add(capped / 8));
     }
 
     #[inline]

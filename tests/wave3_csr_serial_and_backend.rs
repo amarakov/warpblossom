@@ -1000,3 +1000,466 @@ fn csr_batch_decoder_and_arena_trim_memory_after_burst_shot() {
     );
     assert!(scr_s2 <= 8_192);
 }
+
+#[test]
+fn csr_solver_graph_mut_replace_larger_and_smaller_syncs_arena() {
+    let g2 = CsrGraph::build(
+        2,
+        &[CsrEdgeInput {
+            u: 0,
+            v: 1,
+            weight: 3,
+            obs_mask: 1,
+        }],
+        &[],
+    )
+    .expect("g2");
+    let mut solver = CsrSolver::new(g2, CsrSolverConfig::default());
+    let (s2, c2) = solver
+        .solve_with_certificate(&[NodeId(0), NodeId(1)])
+        .expect("solve g2");
+    assert_eq!(s2.total_weight, 3);
+    verify_csr_primal_dual_certificate(solver.graph(), &[NodeId(0), NodeId(1)], &s2, &c2)
+        .expect("verify g2");
+
+    let mut edges20 = Vec::new();
+    for i in 0..19u32 {
+        edges20.push(CsrEdgeInput {
+            u: i,
+            v: i + 1,
+            weight: 2,
+            obs_mask: u64::from(i & 1),
+        });
+    }
+    let g20 = CsrGraph::build(20, &edges20, &[]).expect("g20");
+    *solver.graph_mut() = g20;
+    assert_eq!(
+        solver
+            .reweight_and_repair_in_place(&[EdgeWeightUpdate {
+                target: EdgeWeightTarget::Edge(0),
+                new_weight: 5,
+            }])
+            .unwrap_err(),
+        WarpError::CertificateInvalid
+    );
+    let defs20 = [NodeId(0), NodeId(19)];
+    let s20 = solver.solve(&defs20).expect("solve g20");
+    assert_eq!(s20.total_weight, 38);
+    let (s20c, c20) = solver.solve_with_certificate(&defs20).expect("cert g20");
+    assert_eq!(s20c.total_weight, 38);
+    verify_csr_primal_dual_certificate(solver.graph(), &defs20, &s20c, &c20).expect("verify g20");
+    let (w20, obs20) = solver.solve_weight_and_obs(&defs20).expect("wo g20");
+    assert_eq!(w20, 38);
+    assert_eq!(obs20, s20c.obs_mask);
+    let (sr20, _ws20, cr20) = solver
+        .reweight_and_repair_with_certificate(
+            &defs20,
+            &[EdgeWeightUpdate {
+                target: EdgeWeightTarget::Edge(5),
+                new_weight: 7,
+            }],
+        )
+        .expect("repair g20");
+    assert_eq!(sr20.total_weight, 43);
+    verify_csr_primal_dual_certificate(solver.graph(), &defs20, &sr20, &cr20)
+        .expect("verify repair g20");
+
+    let g4 = CsrGraph::build(
+        4,
+        &[
+            CsrEdgeInput {
+                u: 0,
+                v: 1,
+                weight: 4,
+                obs_mask: 0,
+            },
+            CsrEdgeInput {
+                u: 1,
+                v: 2,
+                weight: 5,
+                obs_mask: 2,
+            },
+            CsrEdgeInput {
+                u: 2,
+                v: 3,
+                weight: 6,
+                obs_mask: 1,
+            },
+        ],
+        &[],
+    )
+    .expect("g4");
+    *solver.graph_mut() = g4;
+    let defs4 = [NodeId(0), NodeId(3)];
+    let (s4, c4) = solver.solve_with_certificate(&defs4).expect("solve g4");
+    assert_eq!(s4.total_weight, 15);
+    assert_eq!(s4.obs_mask, 3);
+    verify_csr_primal_dual_certificate(solver.graph(), &defs4, &s4, &c4).expect("verify g4");
+    let (w4, obs4) = solver.solve_weight_and_obs(&defs4).expect("wo g4");
+    assert_eq!((w4, obs4), (15, 3));
+    let (sr4, _ws4) = solver
+        .reweight_and_repair_in_place(&[EdgeWeightUpdate {
+            target: EdgeWeightTarget::Edge(1),
+            new_weight: 1,
+        }])
+        .expect("repair g4");
+    assert_eq!(sr4.total_weight, 11);
+}
+
+#[test]
+fn weighted_grid_certificate_rejects_impossible_matchings_and_wrong_torus_parity() {
+    let topo2 = Topology::PlanarGrid2D {
+        width: 2,
+        height: 1,
+        boundary_mode: BoundaryMode::Free,
+    };
+    let wm = WeightMode::SmallIntegerWeight {
+        max_edge_weight: 65_535,
+    };
+    let ew7 = GridEdgeWeights {
+        horizontal: vec![7],
+        vertical: vec![],
+    };
+    let cfg = SolverConfig {
+        parallel_threads: 1,
+        tile_grid: None,
+        ..SolverConfig::default()
+    };
+    let mut solver2 = WarpBlossomSolver::new(topo2, wm, cfg).expect("solver2");
+    let defs2 = [NodeId(0), NodeId(1)];
+    let (sol_ok, cert_ok) = solver2
+        .solve_with_certificate(&defs2, Some(&ew7))
+        .expect("valid solve");
+    assert_eq!(sol_ok.total_weight, 7);
+    solver2
+        .verify_certificate(&defs2, Some(&ew7), &sol_ok, &cert_ok)
+        .expect("valid cert");
+
+    let mut fake_sol = sol_ok.clone();
+    fake_sol.total_weight = 1;
+    fake_sol.dual_objective_2x = 2;
+    fake_sol.pairs[0].weight = 1;
+    let mut fake_cert = cert_ok.clone();
+    fake_cert.primal_weight = 1;
+    fake_cert.dual_objective_2x = 2;
+    fake_cert.node_duals_2x = vec![1, 1];
+    assert_eq!(
+        solver2
+            .verify_certificate(&defs2, Some(&ew7), &fake_sol, &fake_cert)
+            .unwrap_err(),
+        WarpError::CertificateInvalid
+    );
+
+    let mut zero_sol = sol_ok;
+    zero_sol.total_weight = 0;
+    zero_sol.dual_objective_2x = 0;
+    zero_sol.pairs[0].weight = 0;
+    let mut zero_cert = cert_ok;
+    zero_cert.primal_weight = 0;
+    zero_cert.dual_objective_2x = 0;
+    zero_cert.node_duals_2x = vec![0, 0];
+    assert_eq!(
+        solver2
+            .verify_certificate(&defs2, Some(&ew7), &zero_sol, &zero_cert)
+            .unwrap_err(),
+        WarpError::CertificateInvalid
+    );
+
+    let topo_bnd = Topology::PlanarGrid2D {
+        width: 3,
+        height: 3,
+        boundary_mode: BoundaryMode::OpenBoundaryVirtualNodes,
+    };
+    let ew_bnd = GridEdgeWeights {
+        horizontal: vec![10; 6],
+        vertical: vec![10; 6],
+    };
+    let mut solver_bnd = WarpBlossomSolver::new(topo_bnd, wm, cfg).expect("solver_bnd");
+    let defs_bnd = [NodeId(4)];
+    let (sb_ok, cb_ok) = solver_bnd
+        .solve_with_certificate(&defs_bnd, Some(&ew_bnd))
+        .expect("bnd solve");
+    assert_eq!(sb_ok.total_weight, 11);
+    solver_bnd
+        .verify_certificate(&defs_bnd, Some(&ew_bnd), &sb_ok, &cb_ok)
+        .expect("bnd valid cert");
+
+    let mut sb_fake = sb_ok;
+    sb_fake.total_weight = 1;
+    sb_fake.dual_objective_2x = 2;
+    sb_fake.pairs[0].weight = 1;
+    let mut cb_fake = cb_ok;
+    cb_fake.primal_weight = 1;
+    cb_fake.dual_objective_2x = 2;
+    let mut fake_duals = vec![0i32; 9];
+    fake_duals[4] = 2;
+    cb_fake.node_duals_2x = fake_duals;
+    assert_eq!(
+        solver_bnd
+            .verify_certificate(&defs_bnd, Some(&ew_bnd), &sb_fake, &cb_fake)
+            .unwrap_err(),
+        WarpError::CertificateInvalid
+    );
+
+    let topo_tor = Topology::TorusGrid2D {
+        width: 4,
+        height: 3,
+    };
+    let mut horiz = vec![9u16; 12];
+    horiz[0] = 9;
+    horiz[1] = 1;
+    horiz[2] = 1;
+    horiz[3] = 1;
+    let ew_tor = GridEdgeWeights {
+        horizontal: horiz,
+        vertical: vec![9u16; 12],
+    };
+    let mut solver_tor = WarpBlossomSolver::new(topo_tor, wm, cfg).expect("solver_tor");
+    let defs_tor = [NodeId(0), NodeId(1)];
+    let (st_ok, ct_ok) = solver_tor
+        .solve_with_certificate(&defs_tor, Some(&ew_tor))
+        .expect("tor solve");
+    assert_eq!(st_ok.total_weight, 3);
+    assert_eq!(st_ok.pairs[0].torus_crossing, [true, false]);
+    assert_eq!(st_ok.homology_winding, Some([true, false]));
+    solver_tor
+        .verify_certificate(&defs_tor, Some(&ew_tor), &st_ok, &ct_ok)
+        .expect("tor valid cert");
+
+    let mut st_bad_parity = st_ok;
+    st_bad_parity.pairs[0].torus_crossing = [false, false];
+    st_bad_parity.homology_winding = Some([false, false]);
+    assert_eq!(
+        solver_tor
+            .verify_certificate(&defs_tor, Some(&ew_tor), &st_bad_parity, &ct_ok)
+            .unwrap_err(),
+        WarpError::CertificateInvalid
+    );
+}
+
+#[test]
+fn csr_certificate_rejects_tampered_obs_mask() {
+    let g = CsrGraph::build(
+        2,
+        &[CsrEdgeInput {
+            u: 0,
+            v: 1,
+            weight: 1,
+            obs_mask: 0,
+        }],
+        &[],
+    )
+    .expect("graph");
+    let defs = [NodeId(0), NodeId(1)];
+    let mut solver = CsrSolver::new(g.clone(), CsrSolverConfig::default());
+    let (sol, cert) = solver.solve_with_certificate(&defs).expect("solve");
+    verify_csr_primal_dual_certificate(&g, &defs, &sol, &cert).expect("valid cert");
+
+    let mut bad_sol = sol.clone();
+    bad_sol.obs_mask = 1;
+    bad_sol.pairs[0].obs_mask = 1;
+    assert_eq!(
+        verify_csr_primal_dual_certificate(&g, &defs, &bad_sol, &cert).unwrap_err(),
+        WarpError::CertificateInvalid
+    );
+
+    let mut bad_xor = sol;
+    bad_xor.obs_mask = 1;
+    assert_eq!(
+        verify_csr_primal_dual_certificate(&g, &defs, &bad_xor, &cert).unwrap_err(),
+        WarpError::CertificateInvalid
+    );
+}
+
+#[test]
+fn csr_parallel_equal_cost_chain_27_nodes_bounded() {
+    let n = 27u32;
+    let mut edges = Vec::new();
+    for i in 0..(n - 1) {
+        edges.push(CsrEdgeInput {
+            u: i,
+            v: i + 1,
+            weight: 1,
+            obs_mask: 0,
+        });
+        edges.push(CsrEdgeInput {
+            u: i,
+            v: i + 1,
+            weight: 1,
+            obs_mask: 1u64 << i,
+        });
+    }
+    let g = CsrGraph::build(n, &edges, &[]).expect("chain graph");
+    let defs = [NodeId(0), NodeId(n - 1)];
+    let mut solver = CsrSolver::new(g.clone(), CsrSolverConfig::default());
+    let (sol, edge_list) = solver.decode_to_edges(&defs).expect("decode_to_edges");
+    assert_eq!(sol.total_weight, u64::from(n - 1));
+    assert_eq!(edge_list.len(), (n - 1) as usize);
+
+    let (sol_c, cert_c) = solver.solve_with_certificate(&defs).expect("cert");
+    assert_eq!(sol_c.total_weight, u64::from(n - 1));
+    verify_csr_primal_dual_certificate(&g, &defs, &sol_c, &cert_c).expect("verify chain");
+
+    let mut impossible = sol_c;
+    impossible.obs_mask = 1u64 << 60;
+    impossible.pairs[0].obs_mask = 1u64 << 60;
+    assert_eq!(
+        verify_csr_primal_dual_certificate(&g, &defs, &impossible, &cert_c).unwrap_err(),
+        WarpError::CertificateInvalid
+    );
+}
+
+#[test]
+fn eager_reservation_capped_on_duplicate_defects() {
+    let g = CsrGraph::build(
+        2,
+        &[CsrEdgeInput {
+            u: 0,
+            v: 1,
+            weight: 1,
+            obs_mask: 0,
+        }],
+        &[],
+    )
+    .expect("graph");
+    let mut csr_solver = CsrSolver::new(g, CsrSolverConfig::default());
+    let dup_1m = vec![NodeId(0); 1_000_000];
+    assert_eq!(
+        csr_solver.solve(&dup_1m).unwrap_err(),
+        WarpError::DuplicateDefect
+    );
+    assert!(csr_solver.arena_region_capacity() <= 16);
+
+    let mut oob_first = dup_1m.clone();
+    oob_first[1] = NodeId(99);
+    assert_eq!(
+        csr_solver.solve(&oob_first).unwrap_err(),
+        WarpError::OutOfBoundsNode
+    );
+
+    let grid = ImplicitGrid::new(Topology::PlanarGrid2D {
+        width: 2,
+        height: 1,
+        boundary_mode: BoundaryMode::Free,
+    })
+    .expect("grid");
+    let mut arena = SolverArena::new(2, 16);
+    assert_eq!(
+        solve_serial(
+            &grid,
+            WeightMode::UnitWeight,
+            &SolverConfig::default(),
+            &mut arena,
+            &dup_1m,
+            None,
+            false,
+        )
+        .unwrap_err(),
+        WarpError::DuplicateDefect
+    );
+    assert!(arena.state.capacity() <= 16);
+    assert_eq!(
+        solve_serial(
+            &grid,
+            WeightMode::UnitWeight,
+            &SolverConfig::default(),
+            &mut arena,
+            &oob_first,
+            None,
+            false,
+        )
+        .unwrap_err(),
+        WarpError::OutOfBoundsNode
+    );
+}
+
+#[test]
+fn serial_weighted_strip_above_i32_half_max_exact() {
+    let width = 16_386u32;
+    let topo = Topology::PlanarGrid2D {
+        width,
+        height: 1,
+        boundary_mode: BoundaryMode::Free,
+    };
+    let wm = WeightMode::SmallIntegerWeight {
+        max_edge_weight: 65_535,
+    };
+    let ew = GridEdgeWeights {
+        horizontal: vec![65_535u16; (width - 1) as usize],
+        vertical: vec![],
+    };
+    let cfg = SolverConfig {
+        parallel_threads: 1,
+        tile_grid: None,
+        ..SolverConfig::default()
+    };
+    let mut solver = WarpBlossomSolver::new(topo, wm, cfg).expect("strip solver");
+    let defs = [NodeId(0), NodeId(width - 1)];
+    let (sol, cert) = solver
+        .solve_with_certificate(&defs, Some(&ew))
+        .expect("strip solve");
+    assert_eq!(sol.total_weight, 1_073_790_975);
+    assert_eq!(sol.dual_objective_2x, 2_147_581_950);
+    assert_eq!(sol.pairs[0].weight, 1_073_790_975);
+    solver
+        .verify_certificate(&defs, Some(&ew), &sol, &cert)
+        .expect("strip cert");
+}
+
+#[test]
+fn csr_reweight_and_repair_with_certificate_validates_defects_before_mutating() {
+    let g = CsrGraph::build(
+        4,
+        &[
+            CsrEdgeInput {
+                u: 0,
+                v: 1,
+                weight: 5,
+                obs_mask: 0,
+            },
+            CsrEdgeInput {
+                u: 1,
+                v: 2,
+                weight: 5,
+                obs_mask: 0,
+            },
+            CsrEdgeInput {
+                u: 2,
+                v: 3,
+                weight: 5,
+                obs_mask: 0,
+            },
+        ],
+        &[],
+    )
+    .expect("graph");
+    let mut solver = CsrSolver::new(g, CsrSolverConfig::default());
+    let defs = [NodeId(0), NodeId(1)];
+    let sol = solver.solve(&defs).expect("solve");
+    assert_eq!(sol.total_weight, 5);
+
+    let err = solver
+        .reweight_and_repair_with_certificate(
+            &[NodeId(2), NodeId(3)],
+            &[EdgeWeightUpdate {
+                target: EdgeWeightTarget::Edge(0),
+                new_weight: 9,
+            }],
+        )
+        .unwrap_err();
+    assert_eq!(err, WarpError::CertificateInvalid);
+    assert_eq!(solver.graph().edge_weight(0), 5);
+
+    let (sol2, _ws, cert2) = solver
+        .reweight_and_repair_with_certificate(
+            &defs,
+            &[EdgeWeightUpdate {
+                target: EdgeWeightTarget::Edge(0),
+                new_weight: 9,
+            }],
+        )
+        .expect("valid repair");
+    assert_eq!(sol2.total_weight, 9);
+    verify_csr_primal_dual_certificate(solver.graph(), &defs, &sol2, &cert2)
+        .expect("verify repaired");
+}

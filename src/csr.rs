@@ -803,15 +803,15 @@ impl CsrGraph {
             let mut scratch = Vec::new();
             let mut out = Vec::with_capacity(num_shots);
             for shot in packed_shots.chunks_exact(shot_stride) {
-                let pair = solve_weight_and_obs_bitpacked_with_arena(
+                let res = solve_weight_and_obs_bitpacked_with_arena(
                     self,
                     &config,
                     &mut arena,
                     &mut scratch,
                     shot,
-                )?;
+                );
                 maybe_trim_defect_scratch(&mut scratch);
-                out.push(pair);
+                out.push(res?);
             }
             return Ok(out);
         }
@@ -1127,15 +1127,15 @@ impl CsrBatchDecoder {
                 .get_or_insert_with(|| Box::new(CsrArena::new(n_nodes)));
             let mut out = Vec::with_capacity(num_shots);
             for shot in packed_syndromes.chunks_exact(byte_stride) {
-                let pair = solve_weight_and_obs_bitpacked_with_arena(
+                let res = solve_weight_and_obs_bitpacked_with_arena(
                     &self.graph,
                     &self.config,
                     arena,
                     &mut worker.scratch,
                     shot,
-                )?;
+                );
                 maybe_trim_defect_scratch(&mut worker.scratch);
-                out.push(pair);
+                out.push(res?);
             }
             return Ok(out);
         }
@@ -2014,9 +2014,34 @@ impl CsrSolver {
     }
 
     #[inline]
+    fn ensure_arena_matches_graph(&mut self) {
+        let n = self.graph.num_nodes as usize;
+        let scratch_mismatch = match self.arena.dijk_scratch.as_ref() {
+            Some(s) => s.dist.len() != n,
+            None => false,
+        };
+        if self.arena.nodes_hot.len() != n
+            || self.arena.nodes_cold.len() != n
+            || scratch_mismatch
+        {
+            self.arena = CsrArena::new(n);
+            self.weight_undo_log.clear();
+            self.min_inc_dirty_nodes.clear();
+            self.min_inc_dirty_bits.clear();
+            self.has_live_solution = false;
+        } else if !self.min_inc_dirty_bits.is_empty()
+            && self.min_inc_dirty_bits.len() != n.div_ceil(64)
+        {
+            self.min_inc_dirty_nodes.clear();
+            self.min_inc_dirty_bits.clear();
+        }
+    }
+
+    #[inline]
     fn mark_min_inc_dirty(&mut self, u: u32) {
-        if self.min_inc_dirty_bits.is_empty() {
-            let words = (self.graph.num_nodes as usize).div_ceil(64);
+        let words = (self.graph.num_nodes as usize).div_ceil(64);
+        if self.min_inc_dirty_bits.len() != words {
+            self.min_inc_dirty_bits.clear();
             self.min_inc_dirty_bits.resize(words, 0);
         }
         let ui = u as usize;
@@ -2119,6 +2144,7 @@ impl CsrSolver {
     }
 
     pub fn commit_weights(&mut self) {
+        self.ensure_arena_matches_graph();
         self.flush_min_inc_dirty();
         for entry in self.weight_undo_log.drain(..) {
             if let EdgeWeightTarget::Edge(eid) = entry.target {
@@ -2205,6 +2231,8 @@ impl CsrSolver {
     #[inline]
     pub fn graph_mut(&mut self) -> &mut CsrGraph {
         self.commit_weights();
+        self.min_inc_dirty_nodes.clear();
+        self.min_inc_dirty_bits.clear();
         self.has_live_solution = false;
         &mut self.graph
     }
@@ -2218,6 +2246,7 @@ impl CsrSolver {
         &mut self,
         updates: &[EdgeWeightUpdate],
     ) -> Result<(), WarpError> {
+        self.ensure_arena_matches_graph();
         self.validate_updates(updates)?;
         self.has_live_solution = false;
         for &upd in updates {
@@ -2228,6 +2257,7 @@ impl CsrSolver {
     }
 
     pub fn revert_weights(&mut self) {
+        self.ensure_arena_matches_graph();
         while let Some(entry) = self.weight_undo_log.pop() {
             match entry.target {
                 EdgeWeightTarget::Edge(eid) => {
@@ -2256,6 +2286,7 @@ impl CsrSolver {
         &mut self,
         defects: &[NodeId],
     ) -> Result<CsrSolveStats, WarpError> {
+        self.ensure_arena_matches_graph();
         self.flush_min_inc_dirty();
         self.has_live_solution = false;
         let stats = run_fresh_solve_with_arena::<RECORD_TIMING>(
@@ -2374,6 +2405,7 @@ impl CsrSolver {
     }
 
     pub fn extract_current_matched_edges(&mut self) -> Result<Vec<CsrMatchedEdge>, WarpError> {
+        self.ensure_arena_matches_graph();
         if !self.has_live_solution {
             return Err(WarpError::CertificateInvalid);
         }
@@ -2398,6 +2430,7 @@ impl CsrSolver {
         updates: &[EdgeWeightUpdate],
     ) -> Result<CsrWarmStats, WarpError> {
         let start_instant = Instant::now();
+        self.ensure_arena_matches_graph();
         if !self.has_live_solution {
             return Err(WarpError::CertificateInvalid);
         }
@@ -2823,11 +2856,53 @@ impl CsrSolver {
         Ok((total_weight, obs_mask, wstats))
     }
 
+    fn validate_defects_match_arena(&self, defects: &[NodeId]) -> Result<(), WarpError> {
+        let n_nodes = self.graph.num_nodes;
+        if !self.graph.has_any_boundary && (defects.len() & 1) != 0 {
+            return Err(WarpError::OddDefectCount);
+        }
+        let n_def = self.arena.num_defects as usize;
+        let fast_match = defects.len() == n_def
+            && defects
+                .iter()
+                .enumerate()
+                .all(|(i, &d)| d.0 < n_nodes && self.arena.regions_cold[i].leaf_node == d.0);
+        if fast_match {
+            return Ok(());
+        }
+        let mut seen = vec![0u8; n_nodes as usize];
+        for &d in defects {
+            if d.0 >= n_nodes {
+                return Err(WarpError::OutOfBoundsNode);
+            }
+            let di = d.0 as usize;
+            if seen[di] != 0 {
+                return Err(WarpError::DuplicateDefect);
+            }
+            seen[di] = 1;
+        }
+        if defects.len() != n_def {
+            return Err(WarpError::CertificateInvalid);
+        }
+        for &d in defects {
+            if self.arena.nodes_cold[d.0 as usize].defect_region == NONE_U32 {
+                return Err(WarpError::CertificateInvalid);
+            }
+        }
+        Ok(())
+    }
+
     pub fn reweight_and_repair_with_certificate(
         &mut self,
         defects: &[NodeId],
         updates: &[EdgeWeightUpdate],
     ) -> Result<(CsrMatchingSolution, CsrWarmStats, CsrDualCertificate), WarpError> {
+        self.ensure_arena_matches_graph();
+        if !self.has_live_solution {
+            return Err(WarpError::CertificateInvalid);
+        }
+        self.validate_defects_match_arena(defects)?;
+        self.validate_updates(updates)?;
         let (sol, wstats) = self.reweight_and_repair_in_place(updates)?;
         let cert = build_csr_certificate(
             &self.arena,
@@ -2967,6 +3042,14 @@ fn run_fresh_solve_with_arena<const RECORD_TIMING: bool>(
     arena.clear_previous_solve();
 
     let n_nodes = graph.num_nodes;
+    let n_nodes_usize = n_nodes as usize;
+    assert_eq!(arena.nodes_hot.len(), n_nodes_usize);
+    assert_eq!(arena.nodes_cold.len(), n_nodes_usize);
+    assert_eq!(graph.row_ptr.len(), n_nodes_usize + 1);
+    assert_eq!(graph.bnd_weight_2x.len(), n_nodes_usize);
+    assert_eq!(graph.bnd_obs.len(), n_nodes_usize);
+    assert_eq!(graph.min_inc_w2x.len(), n_nodes_usize);
+    assert_eq!(graph.row_dirty_count.len(), n_nodes_usize);
     if !graph.has_any_boundary && (defects.len() & 1) != 0 {
         return Err(WarpError::OddDefectCount);
     }
@@ -2988,9 +3071,10 @@ fn run_fresh_solve_with_arena<const RECORD_TIMING: bool>(
         return Ok(stats);
     }
 
-    let region_cap = n_def.saturating_add(n_def / 8);
+    let reserve_def = n_def.min(n_nodes_usize);
+    let region_cap = reserve_def.saturating_add(reserve_def / 8);
     arena.reserve_regions(region_cap);
-    reserve_region_vec(&mut arena.leaf_blossom_touched, n_def);
+    reserve_region_vec(&mut arena.leaf_blossom_touched, reserve_def);
 
     for (idx, &d) in defects.iter().enumerate() {
         if d.0 >= n_nodes {
@@ -4869,14 +4953,216 @@ fn extract_pair_edges(
             }
         }
     }
+    let n_nodes = graph.num_nodes as usize;
+    let needs_new = match arena.dijk_scratch.as_ref() {
+        Some(s) => s.dist.len() != n_nodes,
+        None => true,
+    };
+    if needs_new {
+        arena.dijk_scratch = Some(Box::new(DijkScratch::new(n_nodes)));
+    }
+    let scratch = arena.dijk_scratch.as_deref_mut().expect("initialized");
+    extract_pair_edges_with_scratch(graph, scratch, u, v_opt, target_weight, target_obs, Some(out))
+}
+
+fn try_gf2_parallel_edge_obs_fix(
+    graph: &CsrGraph,
+    scratch: &DijkScratch,
+    u: u32,
+    end_v: u32,
+    is_bnd: bool,
+    target_obs: u64,
+    mut out: Option<&mut Vec<CsrMatchedEdge>>,
+) -> bool {
+    let mut steps: Vec<(u32, u32, i32, u32, u64)> = Vec::new();
+    let mut cur = end_v;
+    let mut base_obs = if is_bnd {
+        graph.bnd_obs[end_v as usize]
+    } else {
+        0
+    };
+    while cur != u {
+        let ci = cur as usize;
+        let eid = scratch.prev_eid[ci];
+        let prev = scratch.prev_v[ci];
+        let w_2x = {
+            let lo = graph.row_ptr[prev as usize] as usize;
+            let hi = graph.row_ptr[prev as usize + 1] as usize;
+            let mut found_w = -1i32;
+            for (off, &e) in graph.adj[lo..hi].iter().enumerate() {
+                if graph.adj_edge_id[lo + off] == eid {
+                    found_w = e.w_2x;
+                    break;
+                }
+            }
+            found_w
+        };
+        if w_2x < 0 {
+            return false;
+        }
+        let eo = graph.edge_obs[eid as usize];
+        base_obs ^= eo;
+        steps.push((prev, cur, w_2x, eid, eo));
+        cur = prev;
+    }
+
+    let delta = target_obs ^ base_obs;
+    if delta == 0 {
+        if let Some(ref mut out_vec) = out {
+            if is_bnd {
+                out_vec.push(CsrMatchedEdge::Boundary(end_v));
+            }
+            for &(_, _, _, eid, _) in &steps {
+                out_vec.push(CsrMatchedEdge::Edge(eid));
+            }
+        }
+        return true;
+    }
+
+    let mut basis_vec = [0u64; 64];
+    let mut basis_mask = [0u64; 64];
+    let mut basis_choice: [(usize, u32); 64] = [(0, 0); 64];
+    let mut basis_len = 0usize;
+
+    for (s_idx, &(x, y, w_2x, chosen_eid, chosen_obs)) in steps.iter().enumerate() {
+        let lo = graph.row_ptr[x as usize] as usize;
+        let hi = graph.row_ptr[x as usize + 1] as usize;
+        for (off, &e) in graph.adj[lo..hi].iter().enumerate() {
+            if e.to() != y || e.w_2x != w_2x {
+                continue;
+            }
+            let alt_eid = graph.adj_edge_id[lo + off];
+            if alt_eid == chosen_eid {
+                continue;
+            }
+            let diff = graph.edge_obs[alt_eid as usize] ^ chosen_obs;
+            if diff == 0 {
+                continue;
+            }
+            let mut v = diff;
+            let mut m = if basis_len < 64 {
+                1u64 << basis_len
+            } else {
+                0
+            };
+            if basis_len >= 64 {
+                break;
+            }
+            let mut inserted = false;
+            for bit in (0..64).rev() {
+                if (v & (1u64 << bit)) == 0 {
+                    continue;
+                }
+                if basis_vec[bit] == 0 {
+                    basis_vec[bit] = v;
+                    basis_mask[bit] = m;
+                    basis_choice[basis_len] = (s_idx, alt_eid);
+                    basis_len += 1;
+                    inserted = true;
+                    break;
+                }
+                v ^= basis_vec[bit];
+                m ^= basis_mask[bit];
+            }
+            if inserted && basis_len == 64 {
+                break;
+            }
+        }
+    }
+
+    let mut rem = delta;
+    let mut used = 0u64;
+    for bit in (0..64).rev() {
+        if (rem & (1u64 << bit)) == 0 {
+            continue;
+        }
+        if basis_vec[bit] == 0 {
+            return false;
+        }
+        rem ^= basis_vec[bit];
+        used ^= basis_mask[bit];
+    }
+    if rem != 0 {
+        return false;
+    }
+
+    let mut chosen_override: Vec<Option<u32>> = vec![None; steps.len()];
+    let mut um = used;
+    while um != 0 {
+        let b_idx = um.trailing_zeros() as usize;
+        um &= um - 1;
+        let (s_idx, alt_eid) = basis_choice[b_idx];
+        if chosen_override[s_idx].is_some() {
+            return false;
+        }
+        chosen_override[s_idx] = Some(alt_eid);
+    }
+
+    if let Some(ref mut out_vec) = out {
+        if is_bnd {
+            out_vec.push(CsrMatchedEdge::Boundary(end_v));
+        }
+        for (s_idx, &(_, _, _, orig_eid, _)) in steps.iter().enumerate() {
+            let eid = chosen_override[s_idx].unwrap_or(orig_eid);
+            out_vec.push(CsrMatchedEdge::Edge(eid));
+        }
+    }
+    true
+}
+
+const MAX_OBS_BFS_STATES: usize = 250_000;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ObsBfsOutcome {
+    Found,
+    NotFound,
+    LimitExceeded,
+}
+
+fn extract_pair_edges_with_scratch(
+    graph: &CsrGraph,
+    scratch: &mut DijkScratch,
+    u: u32,
+    v_opt: Option<u32>,
+    target_weight: u32,
+    target_obs: u64,
+    mut out: Option<&mut Vec<CsrMatchedEdge>>,
+) -> Result<(), WarpError> {
+    let target_w2x = i64::from(target_weight) * 2;
+    let ui = u as usize;
+    match v_opt {
+        None => {
+            if graph.bnd_weight_2x[ui] != NO_BOUNDARY_W2X
+                && i64::from(graph.bnd_weight_2x[ui]) == target_w2x
+                && graph.bnd_obs[ui] == target_obs
+            {
+                if let Some(ref mut out_vec) = out {
+                    out_vec.push(CsrMatchedEdge::Boundary(u));
+                }
+                return Ok(());
+            }
+        }
+        Some(v) => {
+            let lo = graph.row_ptr[ui] as usize;
+            let hi = graph.row_ptr[ui + 1] as usize;
+            for (off, &e) in graph.adj[lo..hi].iter().enumerate() {
+                if e.to() == v && i64::from(e.w_2x) == target_w2x {
+                    let eid = graph.adj_edge_id[lo + off];
+                    if graph.edge_obs[eid as usize] == target_obs {
+                        if let Some(ref mut out_vec) = out {
+                            out_vec.push(CsrMatchedEdge::Edge(eid));
+                        }
+                        return Ok(());
+                    }
+                }
+            }
+        }
+    }
 
     if target_weight == u32::MAX {
         return Err(WarpError::WeightOverflow);
     }
     let target_u64 = u64::from(target_weight);
-    let scratch = arena
-        .dijk_scratch
-        .get_or_insert_with(|| Box::new(DijkScratch::new(graph.num_nodes as usize)));
     scratch.heap.clear();
     scratch.touched.clear();
     scratch.dist[ui] = 0;
@@ -4886,6 +5172,7 @@ fn extract_pair_edges(
     scratch.heap.push(0, u);
 
     let mut fast_found: Option<(u32, bool)> = None;
+    let mut any_sp_end: Option<(u32, bool)> = None;
 
     while let Some((d_cur, x)) = scratch.heap.pop_min() {
         let xi = x as usize;
@@ -4898,6 +5185,9 @@ fn extract_pair_edges(
         match v_opt {
             Some(target_v) => {
                 if x == target_v && d_cur == target_weight {
+                    if any_sp_end.is_none() {
+                        any_sp_end = Some((x, false));
+                    }
                     let mut obs = 0u64;
                     let mut cur = x;
                     while cur != u {
@@ -4916,6 +5206,9 @@ fn extract_pair_edges(
                 if bw2 != NO_BOUNDARY_W2X
                     && u64::from(d_cur) + u64::from((bw2 / 2) as u32) == target_u64
                 {
+                    if any_sp_end.is_none() {
+                        any_sp_end = Some((x, true));
+                    }
                     let mut obs = graph.bnd_obs[xi];
                     let mut cur = x;
                     while cur != u {
@@ -4952,16 +5245,40 @@ fn extract_pair_edges(
     }
 
     let result = if let Some((end_v, is_bnd)) = fast_found {
-        if is_bnd {
-            out.push(CsrMatchedEdge::Boundary(end_v));
-        }
-        let mut cur = end_v;
-        while cur != u {
-            let ci = cur as usize;
-            out.push(CsrMatchedEdge::Edge(scratch.prev_eid[ci]));
-            cur = scratch.prev_v[ci];
+        if let Some(ref mut out_vec) = out {
+            if is_bnd {
+                out_vec.push(CsrMatchedEdge::Boundary(end_v));
+            }
+            let mut cur = end_v;
+            while cur != u {
+                let ci = cur as usize;
+                out_vec.push(CsrMatchedEdge::Edge(scratch.prev_eid[ci]));
+                cur = scratch.prev_v[ci];
+            }
         }
         Ok(())
+    } else if let Some((end_v, is_bnd)) = any_sp_end {
+        if try_gf2_parallel_edge_obs_fix(
+            graph,
+            scratch,
+            u,
+            end_v,
+            is_bnd,
+            target_obs,
+            out.as_deref_mut(),
+        ) {
+            Ok(())
+        } else {
+            extract_pair_edges_exact_obs_fallback(
+                graph,
+                scratch,
+                u,
+                v_opt,
+                target_weight,
+                target_obs,
+                out,
+            )
+        }
     } else {
         extract_pair_edges_exact_obs_fallback(
             graph,
@@ -4994,8 +5311,8 @@ fn run_obs_bfs_phase(
     target_u64: u64,
     target_obs: u64,
     mode: ObsBfsMode,
-    out: &mut Vec<CsrMatchedEdge>,
-) -> bool {
+    mut out: Option<&mut Vec<CsrMatchedEdge>>,
+) -> ObsBfsOutcome {
     scratch.bfs_queue.clear();
     scratch.bfs_states.clear();
     scratch.bfs_seen.clear();
@@ -5084,7 +5401,12 @@ fn run_obs_bfs_phase(
             let eid = graph.adj_edge_id[lo + off];
             let next_obs = cur_obs ^ graph.edge_obs[eid as usize];
             if scratch.bfs_seen.insert((y, next_obs)) {
-                let next_idx = scratch.bfs_states.len() as u32;
+                if scratch.bfs_states.len() >= MAX_OBS_BFS_STATES {
+                    return ObsBfsOutcome::LimitExceeded;
+                }
+                let Ok(next_idx) = u32::try_from(scratch.bfs_states.len()) else {
+                    return ObsBfsOutcome::LimitExceeded;
+                };
                 scratch.bfs_states.push(ObsBfsState {
                     node: y,
                     parent_idx: s_idx,
@@ -5097,43 +5419,45 @@ fn run_obs_bfs_phase(
     }
 
     if let Some((goal_idx, is_bnd)) = goal {
-        let end_node = scratch.bfs_states[goal_idx as usize].node;
-        if is_bnd {
-            out.push(CsrMatchedEdge::Boundary(end_node));
-        }
-        if mode == ObsBfsMode::UnrestrictedXorCancel {
-            scratch.cancel_edges.clear();
-            let mut cur = goal_idx;
-            while cur != 0 {
-                let st = scratch.bfs_states[cur as usize];
-                scratch.cancel_edges.push(st.prev_eid);
-                cur = st.parent_idx;
+        if let Some(ref mut out_vec) = out {
+            let end_node = scratch.bfs_states[goal_idx as usize].node;
+            if is_bnd {
+                out_vec.push(CsrMatchedEdge::Boundary(end_node));
             }
-            scratch.cancel_edges.sort_unstable();
-            let len = scratch.cancel_edges.len();
-            let mut i = 0usize;
-            while i < len {
-                let eid = scratch.cancel_edges[i];
-                let mut j = i + 1;
-                while j < len && scratch.cancel_edges[j] == eid {
-                    j += 1;
+            if mode == ObsBfsMode::UnrestrictedXorCancel {
+                scratch.cancel_edges.clear();
+                let mut cur = goal_idx;
+                while cur != 0 {
+                    let st = scratch.bfs_states[cur as usize];
+                    scratch.cancel_edges.push(st.prev_eid);
+                    cur = st.parent_idx;
                 }
-                if ((j - i) & 1) == 1 {
-                    out.push(CsrMatchedEdge::Edge(eid));
+                scratch.cancel_edges.sort_unstable();
+                let len = scratch.cancel_edges.len();
+                let mut i = 0usize;
+                while i < len {
+                    let eid = scratch.cancel_edges[i];
+                    let mut j = i + 1;
+                    while j < len && scratch.cancel_edges[j] == eid {
+                        j += 1;
+                    }
+                    if ((j - i) & 1) == 1 {
+                        out_vec.push(CsrMatchedEdge::Edge(eid));
+                    }
+                    i = j;
                 }
-                i = j;
-            }
-        } else {
-            let mut cur = goal_idx;
-            while cur != 0 {
-                let st = scratch.bfs_states[cur as usize];
-                out.push(CsrMatchedEdge::Edge(st.prev_eid));
-                cur = st.parent_idx;
+            } else {
+                let mut cur = goal_idx;
+                while cur != 0 {
+                    let st = scratch.bfs_states[cur as usize];
+                    out_vec.push(CsrMatchedEdge::Edge(st.prev_eid));
+                    cur = st.parent_idx;
+                }
             }
         }
-        true
+        ObsBfsOutcome::Found
     } else {
-        false
+        ObsBfsOutcome::NotFound
     }
 }
 
@@ -5145,7 +5469,7 @@ fn run_obs_zero_dfs_phase(
     v_opt: Option<u32>,
     target_u64: u64,
     target_obs: u64,
-    out: &mut Vec<CsrMatchedEdge>,
+    mut out: Option<&mut Vec<CsrMatchedEdge>>,
 ) -> bool {
     const MAX_ZERO_DFS_STEPS: usize = 1_000_000;
     let n_nodes = graph.num_nodes as usize;
@@ -5254,12 +5578,14 @@ fn run_obs_zero_dfs_phase(
     }
 
     if found {
-        if is_bnd_goal {
-            let end_node = scratch.dfs_frames.last().expect("non-empty").node;
-            out.push(CsrMatchedEdge::Boundary(end_node));
-        }
-        for i in (1..scratch.dfs_frames.len()).rev() {
-            out.push(CsrMatchedEdge::Edge(scratch.dfs_frames[i].edge_eid));
+        if let Some(ref mut out_vec) = out {
+            if is_bnd_goal {
+                let end_node = scratch.dfs_frames.last().expect("non-empty").node;
+                out_vec.push(CsrMatchedEdge::Boundary(end_node));
+            }
+            for i in (1..scratch.dfs_frames.len()).rev() {
+                out_vec.push(CsrMatchedEdge::Edge(scratch.dfs_frames[i].edge_eid));
+            }
         }
     }
     for frame in scratch.dfs_frames.drain(..) {
@@ -5275,7 +5601,7 @@ fn extract_pair_edges_exact_obs_fallback(
     v_opt: Option<u32>,
     target_weight: u32,
     target_obs: u64,
-    out: &mut Vec<CsrMatchedEdge>,
+    mut out: Option<&mut Vec<CsrMatchedEdge>>,
 ) -> Result<(), WarpError> {
     let n_nodes = graph.num_nodes as usize;
     let target_u64 = u64::from(target_weight);
@@ -5369,15 +5695,18 @@ fn extract_pair_edges_exact_obs_fallback(
     }
 
     let found = if !saw_zero_weight_sp_edge {
-        run_obs_bfs_phase(
-            graph,
-            scratch,
-            u,
-            v_opt,
-            target_u64,
-            target_obs,
-            ObsBfsMode::PositiveOnly,
-            out,
+        matches!(
+            run_obs_bfs_phase(
+                graph,
+                scratch,
+                u,
+                v_opt,
+                target_u64,
+                target_obs,
+                ObsBfsMode::PositiveOnly,
+                out.as_deref_mut(),
+            ),
+            ObsBfsOutcome::Found
         )
     } else {
         scratch.ensure_hops(n_nodes);
@@ -5405,7 +5734,7 @@ fn extract_pair_edges_exact_obs_fallback(
             }
         }
 
-        let mut ok = run_obs_bfs_phase(
+        let mut phase = run_obs_bfs_phase(
             graph,
             scratch,
             u,
@@ -5413,10 +5742,10 @@ fn extract_pair_edges_exact_obs_fallback(
             target_u64,
             target_obs,
             ObsBfsMode::StrictHopDag,
-            out,
+            out.as_deref_mut(),
         );
-        if !ok {
-            ok = run_obs_bfs_phase(
+        if phase == ObsBfsOutcome::NotFound {
+            phase = run_obs_bfs_phase(
                 graph,
                 scratch,
                 u,
@@ -5424,22 +5753,34 @@ fn extract_pair_edges_exact_obs_fallback(
                 target_u64,
                 target_obs,
                 ObsBfsMode::ZeroSuffixSimple,
-                out,
+                out.as_deref_mut(),
             );
         }
-        if !ok {
-            ok = run_obs_zero_dfs_phase(graph, scratch, u, v_opt, target_u64, target_obs, out);
-        }
-        if !ok {
-            ok = run_obs_bfs_phase(
+        let mut ok = phase == ObsBfsOutcome::Found;
+        if phase == ObsBfsOutcome::NotFound {
+            ok = run_obs_zero_dfs_phase(
                 graph,
                 scratch,
                 u,
                 v_opt,
                 target_u64,
                 target_obs,
-                ObsBfsMode::UnrestrictedXorCancel,
-                out,
+                out.as_deref_mut(),
+            );
+        }
+        if !ok && phase != ObsBfsOutcome::LimitExceeded {
+            ok = matches!(
+                run_obs_bfs_phase(
+                    graph,
+                    scratch,
+                    u,
+                    v_opt,
+                    target_u64,
+                    target_obs,
+                    ObsBfsMode::UnrestrictedXorCancel,
+                    out,
+                ),
+                ObsBfsOutcome::Found
             );
         }
         ok
@@ -5595,6 +5936,7 @@ pub fn verify_csr_primal_dual_certificate(
     let n_def = defects.len();
     let mut matched_count = vec![0u8; n_def];
     let mut sum_weight = 0u64;
+    let mut calc_obs = 0u64;
 
     for pair in &solution.pairs {
         let ui = pair.u.0 as usize;
@@ -5618,6 +5960,7 @@ pub fn verify_csr_primal_dual_certificate(
                 }
             }
         }
+        calc_obs ^= pair.obs_mask;
         sum_weight = sum_weight
             .checked_add(u64::from(pair.weight))
             .ok_or(WarpError::WeightOverflow)?;
@@ -5627,7 +5970,10 @@ pub fn verify_csr_primal_dual_certificate(
         return Err(WarpError::CertificateInvalid);
     }
     drop(matched_count);
-    if sum_weight != solution.total_weight || sum_weight != certificate.primal_weight {
+    if sum_weight != solution.total_weight
+        || sum_weight != certificate.primal_weight
+        || calc_obs != solution.obs_mask
+    {
         return Err(WarpError::CertificateInvalid);
     }
 
@@ -5902,19 +6248,21 @@ fn verify_csr_primal_paths(
     solution: &CsrMatchingSolution,
 ) -> Result<(), WarpError> {
     let n_nodes = graph.num_nodes as usize;
-    let mut dist: Vec<u64> = Vec::new();
-    let mut touched: Vec<u32> = Vec::new();
-    let mut heap: RadixHeap<u32> = RadixHeap::new();
+    let mut scratch_opt: Option<Box<DijkScratch>> = None;
 
     for pair in &solution.pairs {
         let u = pair.u.0;
         let ui = u as usize;
         let target = u64::from(pair.weight);
+        let target_obs = pair.obs_mask;
 
         match pair.v {
             None => {
                 let bw2 = graph.bnd_weight_2x[ui];
-                if bw2 != NO_BOUNDARY_W2X && u64::from((bw2 / 2) as u32) <= target {
+                if bw2 != NO_BOUNDARY_W2X
+                    && u64::from((bw2 / 2) as u32) <= target
+                    && graph.bnd_obs[ui] == target_obs
+                {
                     continue;
                 }
             }
@@ -5923,8 +6271,11 @@ fn verify_csr_primal_paths(
                 let lo = graph.row_ptr[ui] as usize;
                 let hi = graph.row_ptr[ui + 1] as usize;
                 let mut direct = false;
-                for &e in &graph.adj[lo..hi] {
-                    if e.to() == v_id && u64::from((e.w_2x / 2) as u32) <= target {
+                for (off, &e) in graph.adj[lo..hi].iter().enumerate() {
+                    if e.to() == v_id
+                        && u64::from((e.w_2x / 2) as u32) <= target
+                        && graph.edge_obs[graph.adj_edge_id[lo + off] as usize] == target_obs
+                    {
                         direct = true;
                         break;
                     }
@@ -5935,67 +6286,16 @@ fn verify_csr_primal_paths(
             }
         }
 
-        if dist.is_empty() {
-            dist.resize(n_nodes, u64::MAX);
-        }
-        heap.clear();
-        touched.clear();
-        dist[ui] = 0;
-        touched.push(u);
-        heap.push(0, u);
-
-        let mut reachable = false;
-        while let Some((d_cur_u32, x)) = heap.pop_min() {
-            let d_cur = u64::from(d_cur_u32);
-            let xi = x as usize;
-            if d_cur > dist[xi] {
-                continue;
-            }
-            if d_cur > target {
-                break;
-            }
-            match pair.v {
-                Some(target_v) => {
-                    if x == target_v.0 {
-                        reachable = true;
-                        break;
-                    }
-                }
-                None => {
-                    let bw2 = graph.bnd_weight_2x[xi];
-                    if bw2 != NO_BOUNDARY_W2X
-                        && d_cur.saturating_add(u64::from((bw2 / 2) as u32)) <= target
-                    {
-                        reachable = true;
-                        break;
-                    }
-                }
-            }
-            let lo = graph.row_ptr[xi] as usize;
-            let hi = graph.row_ptr[xi + 1] as usize;
-            for &e in &graph.adj[lo..hi] {
-                let y = e.to();
-                let yi = y as usize;
-                let nd = d_cur.saturating_add(u64::from((e.w_2x / 2) as u32));
-                if nd <= target && nd < dist[yi] {
-                    if dist[yi] == u64::MAX {
-                        touched.push(y);
-                    }
-                    dist[yi] = nd;
-                    heap.push(nd as u32, y);
-                }
-            }
-        }
-
-        for &t in &touched {
-            dist[t as usize] = u64::MAX;
-        }
-        touched.clear();
-        heap.clear();
-
-        if !reachable {
-            return Err(WarpError::CertificateInvalid);
-        }
+        let scratch = scratch_opt.get_or_insert_with(|| Box::new(DijkScratch::new(n_nodes)));
+        extract_pair_edges_with_scratch(
+            graph,
+            scratch,
+            u,
+            pair.v.map(|x| x.0),
+            pair.weight,
+            target_obs,
+            None,
+        )?;
     }
 
     Ok(())
