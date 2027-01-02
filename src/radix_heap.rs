@@ -404,6 +404,46 @@ impl EventRadixHeap {
         self.len = 0;
         self.peak_len = 0;
     }
+
+    pub(crate) fn heap_bytes(&self) -> usize {
+        use std::mem::size_of;
+        let wheel_bytes: usize = self
+            .wheel
+            .iter()
+            .map(|v| v.capacity() * size_of::<u64>())
+            .sum();
+        let bucket_bytes: usize = self
+            .buckets
+            .iter()
+            .map(|v| v.capacity() * size_of::<(u64, u64)>())
+            .sum();
+        self.shrink_now.capacity() * size_of::<u64>()
+            + self.edge_now.capacity() * size_of::<u64>()
+            + wheel_bytes
+            + bucket_bytes
+    }
+
+    pub(crate) fn shrink_to_fit(&mut self) {
+        self.shrink_now.clear();
+        self.shrink_now.shrink_to_fit();
+        self.edge_now.clear();
+        self.edge_now.shrink_to_fit();
+        for slot in &mut self.wheel {
+            slot.clear();
+            slot.shrink_to_fit();
+        }
+        for (b, bucket) in self.buckets.iter_mut().enumerate() {
+            bucket.clear();
+            bucket.shrink_to_fit();
+            self.bucket_min[b] = u64::MAX;
+        }
+        self.wheel_mask = 0;
+        self.wheel_has_shrink = 0;
+        self.non_empty = 0;
+        self.last_key = 0;
+        self.len = 0;
+        self.peak_len = 0;
+    }
 }
 
 #[cfg(test)]
