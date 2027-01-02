@@ -1,3 +1,4 @@
+use crate::radix_heap::RadixHeap;
 use crate::traits::DualGridMetric;
 use crate::types::{
     BoundaryMode, DualCoord, GridEdgeWeights, NodeId, Topology, WarpError, WeightMode,
@@ -373,4 +374,247 @@ impl DualGridMetric for ImplicitGrid {
     fn edge_weight(&self, _a: NodeId, _b: NodeId) -> u16 {
         1
     }
+}
+
+#[inline]
+pub(crate) fn manhattan_torus_xy(ax: u32, ay: u32, bx: u32, by: u32, w: u32, h: u32) -> u32 {
+    let dx = ax.abs_diff(bx);
+    let dy = ay.abs_diff(by);
+    dx.min(w - dx) + dy.min(h - dy)
+}
+
+#[inline]
+pub(crate) fn direct_weighted_torus_crossing(
+    grid: &ImplicitGrid,
+    ew: &GridEdgeWeights,
+    u: NodeId,
+    v: NodeId,
+    target_weight: u32,
+) -> Option<[bool; 2]> {
+    if u == v {
+        return (target_weight == 0).then_some([false, false]);
+    }
+    let w = grid.width();
+    let h = grid.height();
+    let w_usize = w as usize;
+    let (ay, ax) = grid.divmod_width(u.0);
+    let (by, bx) = grid.divmod_width(v.0);
+    let dx = ax.abs_diff(bx);
+    let dy = ay.abs_diff(by);
+    if dy == 0 && dx == 1 {
+        let min_x = ax.min(bx) as usize;
+        if u32::from(ew.horizontal[(ay as usize) * w_usize + min_x]) == target_weight {
+            return Some([false, false]);
+        }
+        if w == 2
+            && target_weight < 3
+            && u32::from(ew.horizontal[(ay as usize) * w_usize + 1]) == target_weight
+        {
+            return Some([true, false]);
+        }
+    } else if dy == 0
+        && dx == w - 1
+        && target_weight < w - 1
+        && u32::from(ew.horizontal[(ay as usize) * w_usize + (w_usize - 1)]) == target_weight
+    {
+        return Some([true, false]);
+    } else if dx == 0 && dy == 1 {
+        let min_y = ay.min(by) as usize;
+        if u32::from(ew.vertical[min_y * w_usize + (ax as usize)]) == target_weight {
+            return Some([false, false]);
+        }
+        if h == 2
+            && target_weight < 3
+            && u32::from(ew.vertical[w_usize + (ax as usize)]) == target_weight
+        {
+            return Some([false, true]);
+        }
+    } else if dx == 0
+        && dy == h - 1
+        && target_weight < h - 1
+        && u32::from(ew.vertical[((h as usize) - 1) * w_usize + (ax as usize)]) == target_weight
+    {
+        return Some([false, true]);
+    }
+    None
+}
+
+pub(crate) struct WeightedTorusPathFinder {
+    seen_epoch: Vec<u32>,
+    dist: Vec<u32>,
+    cross: Vec<u8>,
+    epoch: u32,
+    heap: RadixHeap<u32>,
+}
+
+impl WeightedTorusPathFinder {
+    pub(crate) fn new(num_nodes: usize) -> Self {
+        Self {
+            seen_epoch: vec![0u32; num_nodes],
+            dist: vec![0u32; num_nodes],
+            cross: vec![0u8; num_nodes],
+            epoch: 0,
+            heap: RadixHeap::new(),
+        }
+    }
+
+    pub(crate) fn crossing_after_direct(
+        &mut self,
+        grid: &ImplicitGrid,
+        ew: &GridEdgeWeights,
+        u: NodeId,
+        v: NodeId,
+        target_weight: u32,
+    ) -> Result<[bool; 2], WarpError> {
+        let w = grid.width();
+        let h = grid.height();
+        let w_usize = w as usize;
+        let (ay, ax) = grid.divmod_width(u.0);
+        let (by, bx) = grid.divmod_width(v.0);
+        let h0 = manhattan_torus_xy(ax, ay, bx, by, w, h);
+        if h0 > target_weight {
+            return Err(WarpError::CertificateInvalid);
+        }
+
+        let epoch = if self.epoch == u32::MAX {
+            self.seen_epoch.fill(0);
+            1
+        } else {
+            self.epoch + 1
+        };
+        self.epoch = epoch;
+        self.heap.clear();
+
+        let ui = u.0 as usize;
+        self.seen_epoch[ui] = epoch;
+        self.dist[ui] = 0;
+        self.cross[ui] = 1u8;
+        self.heap.push(h0, u.0 << 2);
+
+        let mut best_cross: Option<u8> = None;
+
+        while let Some((f, packed)) = self.heap.pop_min() {
+            if f > target_weight {
+                break;
+            }
+            let cur = packed >> 2;
+            let p = (packed & 3) as u8;
+            let ci = cur as usize;
+            if self.seen_epoch[ci] != epoch {
+                continue;
+            }
+            let (cy, cx) = grid.divmod_width(cur);
+            let g = self.dist[ci];
+            let hc = manhattan_torus_xy(cx, cy, bx, by, w, h);
+            if f != g + hc {
+                continue;
+            }
+            let settled_bit = 1u8 << (4 + p);
+            if (self.cross[ci] & settled_bit) != 0 {
+                continue;
+            }
+            self.cross[ci] |= settled_bit;
+            if cur == v.0 {
+                let is_better = match best_cross {
+                    None => true,
+                    Some(b) => p < b,
+                };
+                if g == target_weight && is_better {
+                    best_cross = Some(p);
+                    if p == 0 {
+                        return Ok([false, false]);
+                    }
+                }
+                continue;
+            }
+            let cy_u = cy as usize;
+            let cx_u = cx as usize;
+            let lx = if cx == 0 { w - 1 } else { cx - 1 };
+            let rx = if cx + 1 == w { 0 } else { cx + 1 };
+            let uy = if cy == 0 { h - 1 } else { cy - 1 };
+            let dy_n = if cy + 1 == h { 0 } else { cy + 1 };
+            let nbrs = [
+                (
+                    lx,
+                    cy,
+                    cy * w + lx,
+                    u32::from(ew.horizontal[cy_u * w_usize + (lx as usize)]),
+                    u8::from(cx == 0),
+                ),
+                (
+                    rx,
+                    cy,
+                    cy * w + rx,
+                    u32::from(ew.horizontal[cy_u * w_usize + cx_u]),
+                    u8::from(cx + 1 == w),
+                ),
+                (
+                    cx,
+                    uy,
+                    uy * w + cx,
+                    u32::from(ew.vertical[(uy as usize) * w_usize + cx_u]),
+                    if cy == 0 { 2u8 } else { 0u8 },
+                ),
+                (
+                    cx,
+                    dy_n,
+                    dy_n * w + cx,
+                    u32::from(ew.vertical[cy_u * w_usize + cx_u]),
+                    if cy + 1 == h { 2u8 } else { 0u8 },
+                ),
+            ];
+            for (nx, ny, next, w_e, step_cross) in nbrs {
+                let Some(new_g) = g.checked_add(w_e) else {
+                    continue;
+                };
+                if new_g > target_weight {
+                    continue;
+                }
+                let hn = manhattan_torus_xy(nx, ny, bx, by, w, h);
+                if hn > target_weight - new_g {
+                    continue;
+                }
+                let new_p = p ^ step_cross;
+                let disc_bit = 1u8 << new_p;
+                let ni = next as usize;
+                if self.seen_epoch[ni] != epoch || new_g < self.dist[ni] {
+                    self.seen_epoch[ni] = epoch;
+                    self.dist[ni] = new_g;
+                    self.cross[ni] = disc_bit;
+                    self.heap.push(new_g + hn, (next << 2) | u32::from(new_p));
+                } else if new_g == self.dist[ni] && (self.cross[ni] & disc_bit) == 0 {
+                    self.cross[ni] |= disc_bit;
+                    self.heap.push(new_g + hn, (next << 2) | u32::from(new_p));
+                }
+            }
+        }
+
+        best_cross
+            .map(|p| [(p & 1) != 0, (p & 2) != 0])
+            .ok_or(WarpError::CertificateInvalid)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn allocated_bytes(&self) -> usize {
+        self.seen_epoch.len() * std::mem::size_of::<u32>()
+            + self.dist.len() * std::mem::size_of::<u32>()
+            + self.cross.len() * std::mem::size_of::<u8>()
+    }
+}
+
+#[inline]
+pub(crate) fn weighted_torus_crossing_lazy(
+    grid: &ImplicitGrid,
+    ew: &GridEdgeWeights,
+    finder: &mut Option<WeightedTorusPathFinder>,
+    u: NodeId,
+    v: NodeId,
+    target_weight: u32,
+) -> Result<[bool; 2], WarpError> {
+    if let Some(cross) = direct_weighted_torus_crossing(grid, ew, u, v, target_weight) {
+        return Ok(cross);
+    }
+    finder
+        .get_or_insert_with(|| WeightedTorusPathFinder::new(grid.num_nodes() as usize))
+        .crossing_after_direct(grid, ew, u, v, target_weight)
 }

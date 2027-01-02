@@ -1040,7 +1040,7 @@ fn csr_solver_graph_mut_replace_larger_and_smaller_syncs_arena() {
                 new_weight: 5,
             }])
             .unwrap_err(),
-        WarpError::CertificateInvalid
+        WarpError::NoLiveSolution
     );
     let defs20 = [NodeId(0), NodeId(19)];
     let s20 = solver.solve(&defs20).expect("solve g20");
@@ -1323,7 +1323,7 @@ fn csr_parallel_equal_cost_chain_27_nodes_bounded() {
     impossible.pairs[0].obs_mask = 1u64 << 60;
     assert_eq!(
         verify_csr_primal_dual_certificate(&g, &defs, &impossible, &cert_c).unwrap_err(),
-        WarpError::CertificateInvalid
+        WarpError::SearchLimitExceeded
     );
 }
 

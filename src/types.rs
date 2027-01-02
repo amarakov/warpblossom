@@ -208,13 +208,51 @@ pub struct DualCertificate {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct WindowPlacement {
-    pub torus_width: u32,
-    pub torus_height: u32,
-    pub origin_x: u32,
-    pub origin_y: u32,
+    torus_width: u32,
+    torus_height: u32,
+    origin_x: u32,
+    origin_y: u32,
 }
 
 impl WindowPlacement {
+    #[inline]
+    pub const fn torus_width(&self) -> u32 {
+        self.torus_width
+    }
+
+    #[inline]
+    pub const fn torus_height(&self) -> u32 {
+        self.torus_height
+    }
+
+    #[inline]
+    pub const fn origin_x(&self) -> u32 {
+        self.origin_x
+    }
+
+    #[inline]
+    pub const fn origin_y(&self) -> u32 {
+        self.origin_y
+    }
+
+    #[inline]
+    pub const fn try_new(
+        torus_width: u32,
+        torus_height: u32,
+        origin_x: u32,
+        origin_y: u32,
+    ) -> Result<Self, WarpError> {
+        if torus_width == 0 || torus_height == 0 {
+            return Err(WarpError::InvalidDimensions);
+        }
+        Ok(Self {
+            torus_width,
+            torus_height,
+            origin_x: origin_x % torus_width,
+            origin_y: origin_y % torus_height,
+        })
+    }
+
     #[inline]
     pub const fn from_origin(
         torus_width: u32,
@@ -381,6 +419,10 @@ pub enum WarpError {
     WeightExceedsBound,
     WeightOverflow,
     CertificateInvalid,
+    SearchLimitExceeded,
+    InfeasibleMatching,
+    NoLiveSolution,
+    InvalidGraph,
 }
 
 impl fmt::Display for WarpError {
@@ -395,11 +437,28 @@ impl fmt::Display for WarpError {
             WarpError::WeightExceedsBound => write!(f, "edge weight exceeds configured bound"),
             WarpError::WeightOverflow => write!(f, "integer weight overflow"),
             WarpError::CertificateInvalid => write!(f, "primal-dual certificate invalid"),
+            WarpError::SearchLimitExceeded => write!(f, "search limit exceeded"),
+            WarpError::InfeasibleMatching => write!(f, "infeasible matching"),
+            WarpError::NoLiveSolution => write!(f, "no live solution for repair"),
+            WarpError::InvalidGraph => write!(f, "invalid graph structure"),
         }
     }
 }
 
 impl std::error::Error for WarpError {}
+
+#[inline]
+pub(crate) fn dual_sum_2x_to_weight_u64(sum_2x: i64) -> Result<u64, WarpError> {
+    if sum_2x < 0 || (sum_2x & 1) != 0 {
+        return Err(WarpError::CertificateInvalid);
+    }
+    Ok((sum_2x as u64) >> 1)
+}
+
+#[inline]
+pub(crate) fn dual_sum_2x_to_weight_u32(sum_2x: i64) -> Result<u32, WarpError> {
+    u32::try_from(dual_sum_2x_to_weight_u64(sum_2x)?).map_err(|_| WarpError::WeightOverflow)
+}
 
 #[cfg(test)]
 mod tests {
@@ -408,11 +467,65 @@ mod tests {
     #[test]
     fn window_placement_from_kw_anchor_handles_u32_max() {
         let p = WindowPlacement::from_kw_anchor(3, 3, u32::MAX, u32::MAX);
-        assert_eq!(p.origin_x, 1);
-        assert_eq!(p.origin_y, 1);
+        assert_eq!(p.origin_x(), 1);
+        assert_eq!(p.origin_y(), 1);
         let p2 = WindowPlacement::from_kw_anchor(5, 7, u32::MAX, u32::MAX - 1);
-        assert_eq!(p2.origin_x, 1);
-        assert_eq!(p2.origin_y, 3);
+        assert_eq!(p2.origin_x(), 1);
+        assert_eq!(p2.origin_y(), 3);
+    }
+
+    #[test]
+    fn window_placement_try_new_validates_and_normalizes() {
+        assert_eq!(
+            WindowPlacement::try_new(0, 4, 0, 0),
+            Err(WarpError::InvalidDimensions)
+        );
+        assert_eq!(
+            WindowPlacement::try_new(4, 0, 0, 0),
+            Err(WarpError::InvalidDimensions)
+        );
+        let p = WindowPlacement::try_new(5, 7, 12, 16).expect("valid");
+        assert_eq!(p.torus_width(), 5);
+        assert_eq!(p.torus_height(), 7);
+        assert_eq!(p.origin_x(), 2);
+        assert_eq!(p.origin_y(), 2);
+    }
+
+    #[test]
+    fn dual_sum_2x_to_weight_checks_sign_parity_and_width() {
+        assert_eq!(dual_sum_2x_to_weight_u64(0), Ok(0));
+        assert_eq!(dual_sum_2x_to_weight_u64(42), Ok(21));
+        assert_eq!(
+            dual_sum_2x_to_weight_u64(-2),
+            Err(WarpError::CertificateInvalid)
+        );
+        assert_eq!(
+            dual_sum_2x_to_weight_u64(3),
+            Err(WarpError::CertificateInvalid)
+        );
+        assert_eq!(
+            dual_sum_2x_to_weight_u64(i64::MIN),
+            Err(WarpError::CertificateInvalid)
+        );
+        let max_u32_2x = i64::from(u32::MAX) * 2;
+        assert_eq!(dual_sum_2x_to_weight_u64(max_u32_2x), Ok(u64::from(u32::MAX)));
+        assert_eq!(dual_sum_2x_to_weight_u32(max_u32_2x), Ok(u32::MAX));
+        assert_eq!(
+            dual_sum_2x_to_weight_u64(max_u32_2x + 2),
+            Ok(u64::from(u32::MAX) + 1)
+        );
+        assert_eq!(
+            dual_sum_2x_to_weight_u32(max_u32_2x + 2),
+            Err(WarpError::WeightOverflow)
+        );
+        assert_eq!(
+            dual_sum_2x_to_weight_u32(-1),
+            Err(WarpError::CertificateInvalid)
+        );
+        assert_eq!(
+            dual_sum_2x_to_weight_u32(1),
+            Err(WarpError::CertificateInvalid)
+        );
     }
 
     #[test]

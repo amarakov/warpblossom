@@ -89,8 +89,8 @@ fn extract_window_defects_and_weights(
     for &d in torus_defects {
         let tx = d.0 % torus_w;
         let ty = d.0 / torus_w;
-        let gx = (tx + torus_w - placement.origin_x) % torus_w;
-        let gy = (ty + torus_h - placement.origin_y) % torus_h;
+        let gx = (tx + torus_w - placement.origin_x()) % torus_w;
+        let gy = (ty + torus_h - placement.origin_y()) % torus_h;
         if gx < nw && gy < nh {
             defs.push(NodeId(gy * nw + gx));
         }
@@ -112,17 +112,17 @@ fn extract_window_defects_and_weights(
         };
         let mut horizontal = Vec::with_capacity(nh_u * h_stride);
         for gy in 0..nh_u {
-            let ty = ((placement.origin_y as usize) + gy) % th;
+            let ty = ((placement.origin_y() as usize) + gy) % th;
             for gx in 0..h_stride {
-                let tx = ((placement.origin_x as usize) + gx) % tw;
+                let tx = ((placement.origin_x() as usize) + gx) % tw;
                 horizontal.push(tew.horizontal[ty * tw + tx]);
             }
         }
         let mut vertical = Vec::with_capacity(v_rows * nw_u);
         for gy in 0..v_rows {
-            let ty = ((placement.origin_y as usize) + gy) % th;
+            let ty = ((placement.origin_y() as usize) + gy) % th;
             for gx in 0..nw_u {
-                let tx = ((placement.origin_x as usize) + gx) % tw;
+                let tx = ((placement.origin_x() as usize) + gx) % tw;
                 vertical.push(tew.vertical[ty * tw + tx]);
             }
         }
@@ -830,7 +830,7 @@ fn shifted_cropped_window_and_topology_transitions_weighted_and_unit() {
             crop_place_1,
         );
         if let Some(ref mut ew) = crop_ew_1 {
-            let seam_gx = (torus_w - crop_place_1.origin_x) as usize;
+            let seam_gx = (torus_w - crop_place_1.origin_x()) as usize;
             let h_stride = 67usize;
             for gy in 0..56usize {
                 if seam_gx > 0 && seam_gx - 1 < h_stride {
