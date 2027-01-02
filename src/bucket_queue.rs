@@ -3,6 +3,7 @@ use std::collections::BinaryHeap;
 
 pub const BUCKET_RELEASE_CAPACITY: usize = 65_536;
 pub const MAX_BUCKET_RADIX: usize = 1 << 20;
+pub const RING_CHUNK_LEN: usize = 4_096;
 
 #[inline]
 pub fn normalize_radix(requested_radix: usize) -> usize {
@@ -36,8 +37,95 @@ impl<T> Ord for OverflowEntry<T> {
 }
 
 #[derive(Clone, Debug)]
+struct ChunkedStack<T> {
+    chunks: Vec<Vec<T>>,
+    len: usize,
+}
+
+impl<T> ChunkedStack<T> {
+    #[inline]
+    const fn new() -> Self {
+        Self {
+            chunks: Vec::new(),
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    fn capacity(&self) -> usize {
+        self.chunks.iter().map(Vec::capacity).sum()
+    }
+
+    #[inline]
+    fn push(&mut self, item: T) {
+        if let Some(last) = self.chunks.last_mut() {
+            if last.len() < RING_CHUNK_LEN {
+                if last.len() == last.capacity() {
+                    let next_cap = (last.capacity().saturating_mul(2)).clamp(16, RING_CHUNK_LEN);
+                    last.reserve_exact(next_cap - last.len());
+                }
+                last.push(item);
+                self.len += 1;
+                return;
+            }
+        }
+        let cap = if self.chunks.is_empty() {
+            16
+        } else {
+            RING_CHUNK_LEN
+        };
+        let mut chunk = Vec::with_capacity(cap);
+        chunk.push(item);
+        self.chunks.push(chunk);
+        self.len += 1;
+    }
+
+    #[inline]
+    fn pop(&mut self) -> Option<T> {
+        if self.len == 0 {
+            return None;
+        }
+        let item = loop {
+            let last = self.chunks.last_mut()?;
+            if let Some(val) = last.pop() {
+                if last.is_empty() {
+                    self.chunks.pop();
+                }
+                break val;
+            }
+            self.chunks.pop();
+        };
+        self.len -= 1;
+        Some(item)
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        if self.capacity() > BUCKET_RELEASE_CAPACITY {
+            *self = Self::new();
+        } else {
+            self.chunks.truncate(1);
+            if let Some(first) = self.chunks.first_mut() {
+                first.clear();
+            }
+            self.len = 0;
+        }
+    }
+
+    #[inline]
+    fn clear_and_release(&mut self) {
+        *self = Self::new();
+    }
+}
+
+#[derive(Clone, Debug)]
 pub struct CircularBucketQueue<T> {
-    ring: Vec<Vec<T>>,
+    ring: Vec<ChunkedStack<T>>,
     mask: usize,
     radix: i32,
     overflow: BinaryHeap<OverflowEntry<T>>,
@@ -51,7 +139,7 @@ impl<T> CircularBucketQueue<T> {
         let radix_usize = normalize_radix(requested_radix);
         let mut ring = Vec::with_capacity(radix_usize);
         for _ in 0..radix_usize {
-            ring.push(Vec::new());
+            ring.push(ChunkedStack::new());
         }
         Self {
             ring,
@@ -66,11 +154,7 @@ impl<T> CircularBucketQueue<T> {
 
     pub fn clear(&mut self) {
         for bucket in &mut self.ring {
-            if bucket.capacity() > BUCKET_RELEASE_CAPACITY {
-                *bucket = Vec::new();
-            } else {
-                bucket.clear();
-            }
+            bucket.clear();
         }
         if self.overflow.capacity() > BUCKET_RELEASE_CAPACITY {
             self.overflow = BinaryHeap::new();
@@ -84,7 +168,7 @@ impl<T> CircularBucketQueue<T> {
 
     pub fn clear_and_release(&mut self) {
         for bucket in &mut self.ring {
-            *bucket = Vec::new();
+            bucket.clear_and_release();
         }
         self.overflow = BinaryHeap::new();
         self.count = 0;
@@ -119,7 +203,7 @@ impl<T> CircularBucketQueue<T> {
 
     #[inline]
     pub fn max_bucket_capacity(&self) -> usize {
-        self.ring.iter().map(Vec::capacity).max().unwrap_or(0)
+        self.ring.iter().map(ChunkedStack::capacity).max().unwrap_or(0)
     }
 
     #[inline]
@@ -152,11 +236,7 @@ impl<T> CircularBucketQueue<T> {
             return None;
         }
         let slot = (time as usize) & self.mask;
-        let bucket = &mut self.ring[slot];
-        let item = bucket.pop()?;
-        if bucket.is_empty() && bucket.capacity() > BUCKET_RELEASE_CAPACITY {
-            *bucket = Vec::new();
-        }
+        let item = self.ring[slot].pop()?;
         self.count -= 1;
         self.ring_count -= 1;
         Some(item)
@@ -367,5 +447,30 @@ mod tests {
         assert_eq!(q2.peek_next_time(11), None);
         q2.push(7, 70u32);
         assert_eq!(q2.peek_next_time(6), Some(7));
+    }
+
+    #[test]
+    fn bucket_queue_segmented_chunks_bound_tail_and_free_immediately() {
+        let mut q = CircularBucketQueue::new(4);
+        assert_eq!(q.max_bucket_capacity(), 0);
+        let n = 131_073usize;
+        for i in 0..n {
+            q.push(0, i as u32);
+        }
+        let cap = q.max_bucket_capacity();
+        assert!(cap >= n);
+        assert!(cap - n <= RING_CHUNK_LEN);
+
+        let pop_count = RING_CHUNK_LEN + 1;
+        for expected in (n - pop_count..n).rev() {
+            assert_eq!(q.pop_at(0), Some(expected as u32));
+        }
+        let cap_after_drop = q.max_bucket_capacity();
+        assert!(cap_after_drop < cap);
+        assert!(cap_after_drop - q.len() <= RING_CHUNK_LEN);
+
+        while q.pop_at(0).is_some() {}
+        assert!(q.is_empty());
+        assert_eq!(q.max_bucket_capacity(), 0);
     }
 }
