@@ -181,7 +181,7 @@
     "src/radix_heap.rs": "monotone_radix_and_event_wheel_priority_queues_for_csr",
     "src/csr.rs": "general_graph_CsrGraph_CsrSolver_CsrBatchDecoder_dynamic_reweight_and_CsrDualCertificate",
     "src/warm_start.rs": "incremental_shifted_seam_warm_state_and_local_reaugmentation",
-    "src/certificate.rs": "primal_dual_optimality_and_complementary_slackness_verifier",
+    "src/certificate.rs": "o_d_plus_b_laminar_blossom_forest_and_primal_dual_verifier_with_optional_linear_witnesses",
     "src/traits.rs": "DualGridMetric_and_MwpmBackend_traits",
     "tests/repo_contract.rs": "zero_comment_zero_local_path_zero_fusion_blossom_runtime_dep_check",
     "tests/oracle_fusion_blossom.rs": "exact_weight_fuzz_parity_against_fusion_blossom_0_2_12",
@@ -315,11 +315,11 @@
           { "name": "blossom_id", "type": "BlossomId" },
           { "name": "z_2x", "type": "u32" },
           { "name": "parent", "type": "BlossomId" },
-          { "name": "member_nodes", "type": "Vec<NodeId>" }
+          { "name": "direct_member_nodes", "type": "Vec<NodeId>" }
         ],
         "invariants": [
-          "odd_cardinality_ge_3",
-          "laminar_nested_family_only",
+          "odd_subtree_cardinality_ge_3",
+          "laminar_direct_child_disjoint_encoding_o_d_plus_b",
           "z_2x_ge_0"
         ]
       },
@@ -330,7 +330,8 @@
           { "name": "node_duals_2x", "type": "Vec<i32>" },
           { "name": "blossom_duals", "type": "Vec<BlossomDualEntry>" },
           { "name": "primal_weight", "type": "u64" },
-          { "name": "dual_objective_2x", "type": "i64" }
+          { "name": "dual_objective_2x", "type": "i64" },
+          { "name": "pair_step_witnesses", "type": "Option<Vec<Vec<u8>>>" }
         ]
       },
       {
@@ -390,6 +391,7 @@
       },
       "capabilities": [
         "fresh_solve_and_certificate_verification",
+        "optional_linear_time_pair_edge_witnesses_via_populate_certificate_witnesses",
         "dense_u8_and_bitpacked_single_shot_decode",
         "multithreaded_bitpacked_batch_decoding_with_worker_eviction_and_memory_budget",
         "incremental_dynamic_edge_and_boundary_reweighting_repair",
@@ -429,7 +431,8 @@
         "pub fn solve_with_warm_state(&mut self, defects: &[NodeId], edge_weights: Option<&GridEdgeWeights>) -> Result<(MatchingSolution, WarmState), WarpError>",
         "pub fn re_solve_shifted_window(&mut self, warm_state: &WarmState, shift: &SeamShift, new_defects: &[NodeId], new_edge_weights: Option<&GridEdgeWeights>) -> Result<(MatchingSolution, WarmState), WarpError>",
         "pub fn solve_with_certificate(&mut self, defects: &[NodeId], edge_weights: Option<&GridEdgeWeights>) -> Result<(MatchingSolution, DualCertificate), WarpError>",
-        "pub fn verify_certificate(&self, defects: &[NodeId], edge_weights: Option<&GridEdgeWeights>, solution: &MatchingSolution, certificate: &DualCertificate) -> Result<(), WarpError>"
+        "pub fn verify_certificate(&self, defects: &[NodeId], edge_weights: Option<&GridEdgeWeights>, solution: &MatchingSolution, certificate: &DualCertificate) -> Result<(), WarpError>",
+        "pub fn populate_certificate_witnesses(&self, edge_weights: Option<&GridEdgeWeights>, solution: &MatchingSolution, certificate: &mut DualCertificate) -> Result<(), WarpError>"
       ]
     }
   },
@@ -477,8 +480,8 @@
       "weight_mismatch_tolerance": 0
     },
     "primal_dual_certificate_self_check": {
-      "complexity": "O(E)_base_superlinear_on_deep_nested_blossoms_or_weighted_indirect_path_search",
-      "memory_complexity": "O(V_plus_active_blossoms)_plus_lazy_scratch_for_weighted_path_verification",
+      "complexity": "O(D_plus_B)_laminar_forest_linear_when_witnessed_superlinear_fallback_on_unwitnessed_weighted_indirect_path_search",
+      "memory_complexity": "O(D_plus_B)_certificate_and_O(V_plus_active_blossoms)_verifier_plus_lazy_scratch_for_unwitnessed_weighted_path_verification",
       "enabled_in": [
         "debug_builds",
         "all_unit_and_integration_tests",

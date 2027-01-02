@@ -3,6 +3,7 @@ use crate::arena::{
     STATE_PLUS,
 };
 use crate::bucket_queue::CircularBucketQueue;
+use crate::certificate::finalize_laminar_blossom_duals;
 use crate::grid::{
     weighted_torus_crossing_lazy, ImplicitGrid, MagicDiv, WeightedTorusPathFinder, DIR_BOUNDARY,
     DIR_DOWN, DIR_LEFT, DIR_RIGHT, DIR_UP, MAX_EDGE_EVENT_NODES,
@@ -2745,6 +2746,7 @@ fn solve_parallel_typed<
                 blossom_duals: Vec::new(),
                 primal_weight: 0,
                 dual_objective_2x: 0,
+                pair_step_witnesses: None,
             })
         } else {
             None
@@ -7755,29 +7757,6 @@ pub(crate) fn compute_dual_objective_2x_tiled(arena: &TileArena) -> i64 {
     sum
 }
 
-fn collect_blossom_member_defects_tiled(
-    arena: &TileArena,
-    blossom: u32,
-    stack: &mut Vec<u32>,
-) -> Vec<NodeId> {
-    let mut members = Vec::new();
-    stack.clear();
-    stack.push(blossom);
-    while let Some(r) = stack.pop() {
-        if !arena.is_blossom(r) {
-            members.push(NodeId(arena.leaf_node[r as usize]));
-        } else {
-            let (start, len) = arena.blossom_span_of(r);
-            let s = start as usize;
-            let l = len as usize;
-            for i in 0..l {
-                stack.push(arena.blossom_children_pool[s + i]);
-            }
-        }
-    }
-    members
-}
-
 pub(crate) fn build_dual_certificate_tiled(
     arena: &TileArena,
     num_nodes: usize,
@@ -7786,41 +7765,38 @@ pub(crate) fn build_dual_certificate_tiled(
 ) -> DualCertificate {
     let mut node_duals_2x = vec![0i32; num_nodes];
     let n_regions = arena.state.len();
-    for r in 0..n_regions {
-        if arena.state[r] != STATE_DEAD && !arena.is_blossom(r as u32) {
-            let leaf = arena.leaf_node[r];
-            node_duals_2x[leaf as usize] = arena.radius_offset[r];
-        }
-    }
-
     let mut blossom_duals = Vec::new();
-    let mut member_stack: Vec<u32> = Vec::new();
+    let mut bidx_of = Vec::new();
     for r in 0..n_regions {
-        if !arena.is_blossom(r as u32)
-            || arena.state[r] == STATE_DEAD
-            || arena.radius_offset[r] <= 0
-        {
+        if arena.state[r] == STATE_DEAD {
             continue;
         }
-        let mut p = arena.parent_blossom_of(r as u32);
-        while p != NONE_U32
-            && (arena.state[p as usize] == STATE_DEAD || arena.radius_offset[p as usize] <= 0)
-        {
-            p = arena.parent_blossom_of(p);
+        if !arena.is_blossom(r as u32) {
+            let leaf = arena.leaf_node[r];
+            node_duals_2x[leaf as usize] = arena.radius_offset[r];
+        } else if arena.radius_offset[r] > 0 {
+            if bidx_of.is_empty() {
+                bidx_of.resize(n_regions, NONE_U32);
+            }
+            bidx_of[r] = blossom_duals.len() as u32;
+            blossom_duals.push(BlossomDualEntry {
+                blossom_id: BlossomId(r as u32),
+                z_2x: arena.radius_offset[r] as u32,
+                parent: BlossomId::NONE,
+                direct_member_nodes: Vec::new(),
+            });
         }
-        let parent_id = if p == NONE_U32 {
-            BlossomId::NONE
-        } else {
-            BlossomId(p)
-        };
-        let member_nodes =
-            collect_blossom_member_defects_tiled(arena, r as u32, &mut member_stack);
-        blossom_duals.push(BlossomDualEntry {
-            blossom_id: BlossomId(r as u32),
-            z_2x: arena.radius_offset[r] as u32,
-            parent: parent_id,
-            member_nodes,
-        });
+    }
+    if !blossom_duals.is_empty() {
+        finalize_laminar_blossom_duals(
+            n_regions,
+            &bidx_of,
+            &mut blossom_duals,
+            |r| arena.parent_blossom_of(r),
+            (0..n_regions)
+                .filter(|&r| arena.state[r] != STATE_DEAD && !arena.is_blossom(r as u32))
+                .map(|r| (r as u32, arena.leaf_node[r])),
+        );
     }
 
     DualCertificate {
@@ -7828,6 +7804,7 @@ pub(crate) fn build_dual_certificate_tiled(
         blossom_duals,
         primal_weight,
         dual_objective_2x,
+        pair_step_witnesses: None,
     }
 }
 
