@@ -270,6 +270,18 @@ pub(crate) fn solve_serial_inner(
     if grid.num_nodes() > MAX_EDGE_EVENT_NODES {
         return Err(WarpError::InvalidDimensions);
     }
+    let n_nodes = grid.num_nodes() as usize;
+    let req_len = arena.num_nodes;
+    if req_len < n_nodes
+        || arena.top_owner.len() < req_len
+        || arena.owner.len() < req_len
+        || arena.source_leaf.len() < req_len
+        || arena.vert_next.len() < req_len
+        || arena.frozen_excess.len() < req_len
+        || arena.defect_region.len() < req_len
+    {
+        return Err(WarpError::InvalidDimensions);
+    }
     grid.validate_edge_weights(weight_mode, edge_weights)?;
     let is_torus = grid.is_torus();
     let open_boundary = grid.has_open_boundary();
@@ -396,13 +408,15 @@ fn solve_serial_typed<const IS_TORUS: bool, const OPEN_BOUNDARY: bool, const UNI
         return Ok((sol, cert, snap));
     }
 
+    for &d in defects {
+        if d.0 >= n_nodes {
+            return Err(WarpError::OutOfBoundsNode);
+        }
+    }
+
     let reserve_def = n_def.min(n_nodes as usize);
     arena.reserve_regions(reserve_def.saturating_add(reserve_def / 8));
     for (idx, &d) in defects.iter().enumerate() {
-        if d.0 >= n_nodes {
-            arena.clear_previous_solve();
-            return Err(WarpError::OutOfBoundsNode);
-        }
         let di = d.0 as usize;
         if arena.defect_region[di] != NONE_U32 {
             arena.clear_previous_solve();
@@ -2478,5 +2492,31 @@ mod tests {
         assert_eq!(arena.edge_queue.len(), 0);
         assert!(arena.requeue_regions.is_empty());
         assert_eq!(arena.state[2], STATE_FROZEN);
+    }
+
+    #[test]
+    fn solve_serial_rejects_truncated_top_owner_without_mutation() {
+        let grid = ImplicitGrid::new(Topology::PlanarGrid2D {
+            width: 2,
+            height: 1,
+            boundary_mode: crate::types::BoundaryMode::Free,
+        })
+        .expect("grid");
+        let cfg = SolverConfig::default();
+        let mut arena = SolverArena::new(2, cfg.bucket_queue_radix);
+        arena.top_owner.pop();
+        arena.num_defects = 7;
+        let res = solve_serial(
+            &grid,
+            WeightMode::UnitWeight,
+            &cfg,
+            &mut arena,
+            &[NodeId(0), NodeId(1)],
+            None,
+            false,
+        );
+        assert_eq!(res, Err(WarpError::InvalidDimensions));
+        assert_eq!(arena.num_defects, 7);
+        assert_eq!(arena.top_owner.len(), 1);
     }
 }

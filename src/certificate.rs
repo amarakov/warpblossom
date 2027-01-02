@@ -34,11 +34,13 @@ pub fn verify_primal_dual_certificate(
         return Err(WarpError::OddDefectCount);
     }
 
-    let mut defect_idx = vec![0u32; n_nodes];
-    for (i, &d) in defects.iter().enumerate() {
+    for &d in defects {
         if (d.0 as usize) >= n_nodes {
             return Err(WarpError::OutOfBoundsNode);
         }
+    }
+    let mut defect_idx = vec![0u32; n_nodes];
+    for (i, &d) in defects.iter().enumerate() {
         if defect_idx[d.0 as usize] != 0 {
             return Err(WarpError::DuplicateDefect);
         }
