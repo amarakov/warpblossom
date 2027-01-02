@@ -207,6 +207,19 @@ impl<T> CircularBucketQueue<T> {
     }
 
     #[inline]
+    pub fn current_time(&self) -> i32 {
+        self.current_time
+    }
+
+    #[inline]
+    pub fn needs_release(&self) -> bool {
+        self.count != 0
+            || self.overflow.capacity() != 0
+            || self.current_time != 0
+            || self.ring.iter().any(|b| !b.chunks.is_empty())
+    }
+
+    #[inline]
     pub fn push(&mut self, time: i32, item: T) {
         assert!(time >= self.current_time, "bucket queue time moved backward");
         let dt = i64::from(time) - i64::from(self.current_time);

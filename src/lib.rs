@@ -18,7 +18,8 @@ use crate::grid::ImplicitGrid;
 use crate::parallel_blossom::{should_use_parallel, solve_parallel_inner};
 use crate::serial_blossom::solve_serial_inner;
 use crate::warm_start::{
-    build_warm_state_from_snapshot, solve_incremental_warm, solve_window_warm, WarmArenaSnapshot,
+    build_warm_state_from_snapshot, solve_incremental_warm, solve_incremental_warm_owned,
+    solve_window_warm, solve_window_warm_owned, WarmArenaSnapshot,
 };
 use std::time::Instant;
 
@@ -270,8 +271,6 @@ impl WarpBlossomSolver {
         let warm = build_warm_state_from_snapshot(
             self.grid.topology(),
             self.weight_mode,
-            defects,
-            &sol,
             snap,
             None,
             0,
@@ -471,6 +470,196 @@ impl WarpBlossomSolver {
         )?;
         Ok((sol, next_warm, cert))
     }
+
+    pub fn re_solve_shifted_window_owned(
+        &mut self,
+        warm_state: WarmState,
+        shift: &SeamShift,
+        new_defects: &[NodeId],
+        new_edge_weights: Option<&GridEdgeWeights>,
+    ) -> Result<(MatchingSolution, WarmState), WarpError> {
+        self.ensure_warm_thread_pool();
+        let verify_debug = cfg!(debug_assertions) && self.config.verify_certificate_debug;
+        let (sol, next_warm, cert_opt) = solve_incremental_warm_owned(
+            &self.grid,
+            self.weight_mode,
+            &self.config,
+            warm_state,
+            Some(shift),
+            new_defects,
+            new_edge_weights,
+            verify_debug,
+            self.thread_pool.as_ref(),
+        )?;
+        if let Some(cert) = cert_opt {
+            verify_primal_dual_certificate(
+                &self.grid,
+                self.weight_mode,
+                new_defects,
+                new_edge_weights,
+                &sol,
+                &cert,
+            )?;
+        }
+        Ok((sol, next_warm))
+    }
+
+    pub fn re_solve_shifted_window_owned_with_certificate(
+        &mut self,
+        warm_state: WarmState,
+        shift: &SeamShift,
+        new_defects: &[NodeId],
+        new_edge_weights: Option<&GridEdgeWeights>,
+    ) -> Result<(MatchingSolution, WarmState, DualCertificate), WarpError> {
+        self.ensure_warm_thread_pool();
+        let (sol, next_warm, cert_opt) = solve_incremental_warm_owned(
+            &self.grid,
+            self.weight_mode,
+            &self.config,
+            warm_state,
+            Some(shift),
+            new_defects,
+            new_edge_weights,
+            true,
+            self.thread_pool.as_ref(),
+        )?;
+        let cert = cert_opt.ok_or(WarpError::CertificateInvalid)?;
+        verify_primal_dual_certificate(
+            &self.grid,
+            self.weight_mode,
+            new_defects,
+            new_edge_weights,
+            &sol,
+            &cert,
+        )?;
+        Ok((sol, next_warm, cert))
+    }
+
+    pub fn re_solve_incremental_owned(
+        &mut self,
+        warm_state: WarmState,
+        new_defects: &[NodeId],
+        new_edge_weights: Option<&GridEdgeWeights>,
+    ) -> Result<(MatchingSolution, WarmState), WarpError> {
+        self.ensure_warm_thread_pool();
+        let verify_debug = cfg!(debug_assertions) && self.config.verify_certificate_debug;
+        let (sol, next_warm, cert_opt) = solve_incremental_warm_owned(
+            &self.grid,
+            self.weight_mode,
+            &self.config,
+            warm_state,
+            None,
+            new_defects,
+            new_edge_weights,
+            verify_debug,
+            self.thread_pool.as_ref(),
+        )?;
+        if let Some(cert) = cert_opt {
+            verify_primal_dual_certificate(
+                &self.grid,
+                self.weight_mode,
+                new_defects,
+                new_edge_weights,
+                &sol,
+                &cert,
+            )?;
+        }
+        Ok((sol, next_warm))
+    }
+
+    pub fn re_solve_incremental_owned_with_certificate(
+        &mut self,
+        warm_state: WarmState,
+        new_defects: &[NodeId],
+        new_edge_weights: Option<&GridEdgeWeights>,
+    ) -> Result<(MatchingSolution, WarmState, DualCertificate), WarpError> {
+        self.ensure_warm_thread_pool();
+        let (sol, next_warm, cert_opt) = solve_incremental_warm_owned(
+            &self.grid,
+            self.weight_mode,
+            &self.config,
+            warm_state,
+            None,
+            new_defects,
+            new_edge_weights,
+            true,
+            self.thread_pool.as_ref(),
+        )?;
+        let cert = cert_opt.ok_or(WarpError::CertificateInvalid)?;
+        verify_primal_dual_certificate(
+            &self.grid,
+            self.weight_mode,
+            new_defects,
+            new_edge_weights,
+            &sol,
+            &cert,
+        )?;
+        Ok((sol, next_warm, cert))
+    }
+
+    pub fn re_solve_window_owned(
+        &mut self,
+        warm_state: WarmState,
+        new_placement: WindowPlacement,
+        new_defects: &[NodeId],
+        new_edge_weights: Option<&GridEdgeWeights>,
+    ) -> Result<(MatchingSolution, WarmState), WarpError> {
+        self.ensure_warm_thread_pool();
+        let verify_debug = cfg!(debug_assertions) && self.config.verify_certificate_debug;
+        let (sol, next_warm, cert_opt) = solve_window_warm_owned(
+            &self.grid,
+            self.weight_mode,
+            &self.config,
+            warm_state,
+            new_placement,
+            new_defects,
+            new_edge_weights,
+            verify_debug,
+            self.thread_pool.as_ref(),
+        )?;
+        if let Some(cert) = cert_opt {
+            verify_primal_dual_certificate(
+                &self.grid,
+                self.weight_mode,
+                new_defects,
+                new_edge_weights,
+                &sol,
+                &cert,
+            )?;
+        }
+        Ok((sol, next_warm))
+    }
+
+    pub fn re_solve_window_owned_with_certificate(
+        &mut self,
+        warm_state: WarmState,
+        new_placement: WindowPlacement,
+        new_defects: &[NodeId],
+        new_edge_weights: Option<&GridEdgeWeights>,
+    ) -> Result<(MatchingSolution, WarmState, DualCertificate), WarpError> {
+        self.ensure_warm_thread_pool();
+        let (sol, next_warm, cert_opt) = solve_window_warm_owned(
+            &self.grid,
+            self.weight_mode,
+            &self.config,
+            warm_state,
+            new_placement,
+            new_defects,
+            new_edge_weights,
+            true,
+            self.thread_pool.as_ref(),
+        )?;
+        let cert = cert_opt.ok_or(WarpError::CertificateInvalid)?;
+        verify_primal_dual_certificate(
+            &self.grid,
+            self.weight_mode,
+            new_defects,
+            new_edge_weights,
+            &sol,
+            &cert,
+        )?;
+        Ok((sol, next_warm, cert))
+    }
 }
 
 #[derive(Debug, Default)]
@@ -505,12 +694,11 @@ impl MwpmBackend for SerialWarpBlossomBackend {
             None => true,
         };
         if needs_rebuild {
-            let _ = ImplicitGrid::new(topology)?;
-            self.cached_solver = None;
             let mut cfg = self.config;
             cfg.parallel_threads = 1;
             cfg.tile_grid = None;
-            self.cached_solver = Some(WarpBlossomSolver::new(topology, weights, cfg)?);
+            let replacement = WarpBlossomSolver::new(topology, weights, cfg)?;
+            self.cached_solver = Some(replacement);
         }
         self.cached_solver
             .as_mut()
@@ -561,7 +749,6 @@ mod tests {
         assert_eq!(warm2.snapshot.source_leaf.capacity(), 0);
         assert_eq!(warm2.snapshot.vert_next.capacity(), 0);
         assert_eq!(warm2.snapshot.frozen_excess.capacity(), 0);
-        assert_eq!(warm2.snapshot.defect_region.capacity(), 0);
         assert!(solver.arena.is_none());
         assert!(solver.thread_pool.is_none());
 
@@ -571,7 +758,6 @@ mod tests {
         assert_eq!(warm_z2z.snapshot.source_leaf.capacity(), 0);
         assert_eq!(warm_z2z.snapshot.vert_next.capacity(), 0);
         assert_eq!(warm_z2z.snapshot.frozen_excess.capacity(), 0);
-        assert_eq!(warm_z2z.snapshot.defect_region.capacity(), 0);
         assert!(solver.arena.is_none());
         assert!(solver.thread_pool.is_some());
 

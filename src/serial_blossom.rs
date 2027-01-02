@@ -575,14 +575,50 @@ fn schedule_outgoing_vertex<
     let ru = arena.top_owner_of(u);
     debug_assert!(ru != NONE_U32 && arena.state[ru as usize] == STATE_PLUS);
     let ex_u = wide.vertex_excess(arena, u, time)?;
+    let w = grid.width();
+    let h = grid.height();
+    let (uy, ux) = grid.divmod_width(u);
 
     for dir in 0..4u8 {
-        if let Some(v) = grid.neighbor_dir::<IS_TORUS>(u, dir) {
+        let v_opt = if IS_TORUS {
+            Some(match dir {
+                DIR_LEFT => {
+                    let nx = if ux == 0 { w - 1 } else { ux - 1 };
+                    uy * w + nx
+                }
+                DIR_RIGHT => {
+                    let nx = if ux + 1 == w { 0 } else { ux + 1 };
+                    uy * w + nx
+                }
+                DIR_UP => {
+                    let ny = if uy == 0 { h - 1 } else { uy - 1 };
+                    ny * w + ux
+                }
+                _ => {
+                    let ny = if uy + 1 == h { 0 } else { uy + 1 };
+                    ny * w + ux
+                }
+            })
+        } else {
+            match dir {
+                DIR_LEFT if ux > 0 => Some(u - 1),
+                DIR_RIGHT if ux + 1 < w => Some(u + 1),
+                DIR_UP if uy > 0 => Some(u - w),
+                DIR_DOWN if uy + 1 < h => Some(u + w),
+                _ => None,
+            }
+        };
+        if let Some(v) = v_opt {
             let rv = arena.top_owner_of(v);
             if rv == ru {
                 continue;
             }
-            let w_2x = i64::from(grid.dir_weight_2x::<IS_TORUS, UNIT_WEIGHT>(u, dir, edge_weights));
+            let w_2x = i64::from(grid.dir_weight_2x_xy::<IS_TORUS, UNIT_WEIGHT>(
+                ux,
+                uy,
+                dir,
+                edge_weights,
+            ));
             if rv == NONE_U32 {
                 let dt = w_2x.checked_sub(ex_u).ok_or(WarpError::WeightOverflow)?;
                 debug_assert!(dt >= 0);
