@@ -322,9 +322,14 @@ impl WarmArenaSnapshot {
     }
 }
 
-fn collect_blossom_member_defects_snap(snap: &WarmArenaSnapshot, blossom: u32) -> Vec<NodeId> {
+fn collect_blossom_member_defects_snap(
+    snap: &WarmArenaSnapshot,
+    blossom: u32,
+    stack: &mut Vec<u32>,
+) -> Vec<NodeId> {
     let mut members = Vec::new();
-    let mut stack = vec![blossom];
+    stack.clear();
+    stack.push(blossom);
     while let Some(r) = stack.pop() {
         let ri = r as usize;
         if snap.is_leaf(ri) {
@@ -410,6 +415,7 @@ pub(crate) fn compute_mate_node(snap: &WarmArenaSnapshot) -> Vec<NodeId> {
 pub(crate) fn compute_blossom_duals(snap: &WarmArenaSnapshot) -> Vec<BlossomDualEntry> {
     let n_regions = snap.state.len();
     let mut blossom_duals = Vec::new();
+    let mut stack = Vec::new();
     for r in 0..n_regions {
         if !snap.is_blossom(r) || snap.state[r] == STATE_DEAD || snap.radius_offset[r] <= 0 {
             continue;
@@ -425,7 +431,7 @@ pub(crate) fn compute_blossom_duals(snap: &WarmArenaSnapshot) -> Vec<BlossomDual
         } else {
             BlossomId(p)
         };
-        let member_nodes = collect_blossom_member_defects_snap(snap, r as u32);
+        let member_nodes = collect_blossom_member_defects_snap(snap, r as u32, &mut stack);
         blossom_duals.push(BlossomDualEntry {
             blossom_id: BlossomId(r as u32),
             z_2x: snap.radius_offset[r] as u32,
