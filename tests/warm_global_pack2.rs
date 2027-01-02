@@ -389,3 +389,26 @@ fn issue_82_empty_transition_and_serial_backend_preserves_cached_solver() {
         .unwrap();
     assert_eq!(sol2.total_weight, s0.total_weight);
 }
+
+#[test]
+fn skinny_grid_tile_count_clamps_to_u16_max_without_wraparound_or_ub() {
+    let topo = Topology::PlanarGrid2D {
+        width: 262_148,
+        height: 4,
+        boundary_mode: BoundaryMode::Free,
+    };
+    let cfg = SolverConfig {
+        parallel_threads: 4,
+        tile_grid: Some((65_537, 1)),
+        verify_certificate_debug: true,
+        ..SolverConfig::default()
+    };
+    let mut solver = WarpBlossomSolver::new(topo, WeightMode::UnitWeight, cfg).unwrap();
+    let defects = [NodeId(0), NodeId(262_144)];
+    let (sol, cert) = solver.solve_with_certificate(&defects, None).unwrap();
+    assert_eq!(sol.total_weight, 262_144);
+    assert_eq!(sol.pairs.len(), 1);
+    solver
+        .verify_certificate(&defects, None, &sol, &cert)
+        .unwrap();
+}

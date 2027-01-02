@@ -2169,8 +2169,8 @@ fn choose_tile_grid_for_mode(
     unit_weight: bool,
 ) -> (u32, u32) {
     if let Some((req_tx, req_ty)) = config.tile_grid {
-        let max_tx = (width / 4).max(1);
-        let max_ty = (height / 4).max(1);
+        let max_tx = (width / 4).clamp(1, u16::MAX as u32);
+        let max_ty = (height / 4).clamp(1, u16::MAX as u32);
         return (req_tx.clamp(1, max_tx), req_ty.clamp(1, max_ty));
     }
     if config.parallel_threads <= 1 || width < 8 || height < 8 {
@@ -2334,12 +2334,15 @@ pub(crate) fn solve_parallel_inner(
 }
 
 pub(crate) fn build_coord_to_tile_lut(cuts: &[u32]) -> Vec<u16> {
+    let n_tiles = cuts.len().saturating_sub(1);
+    assert!(n_tiles <= (u16::MAX as usize) + 1);
     let total = *cuts.last().unwrap_or(&0) as usize;
     let mut lut = vec![0u16; total];
-    for t in 0..cuts.len().saturating_sub(1) {
+    for t in 0..n_tiles {
         let lo = cuts[t] as usize;
         let hi = cuts[t + 1] as usize;
-        lut[lo..hi].fill(t as u16);
+        let tile_id = u16::try_from(t).expect("tile index fits in u16");
+        lut[lo..hi].fill(tile_id);
     }
     lut
 }

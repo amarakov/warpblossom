@@ -821,8 +821,8 @@ fn choose_warm_tile_grid(
         return (1, 1);
     }
     if let Some((rx, ry)) = config.tile_grid {
-        let max_tx = (new_w / 16).max(1);
-        let max_ty = (new_h / 16).max(1);
+        let max_tx = (new_w / 16).clamp(1, u16::MAX as u32);
+        let max_ty = (new_h / 16).clamp(1, u16::MAX as u32);
         return (rx.clamp(1, max_tx), ry.clamp(1, max_ty));
     }
     let threads = (config.parallel_threads as u32).min(64);
@@ -1892,7 +1892,7 @@ fn solve_mapped_warm_typed<
             grid,
             config,
             new_edge_weights,
-            snap,
+            warm_input,
             tables,
             peel,
             old_to_new_reg,
@@ -1900,7 +1900,6 @@ fn solve_mapped_warm_typed<
             new_defects,
             released_defects,
         )?;
-        warm_input.release();
         (
             single_arena,
             retained_pairs,
@@ -2959,7 +2958,7 @@ fn solve_warm_single_tile<
     grid: &ImplicitGrid,
     config: &SolverConfig,
     new_edge_weights: Option<&GridEdgeWeights>,
-    snap: &WarmArenaSnapshot,
+    warm_input: &mut WarmInput<'_>,
     tables: AxisTables,
     peel: Vec<u8>,
     old_to_new_reg: Vec<u32>,
@@ -2967,6 +2966,7 @@ fn solve_warm_single_tile<
     new_defects: &[NodeId],
     released_defects: u32,
 ) -> Result<TileArena, WarpError> {
+    let snap = &warm_input.get().snapshot;
     let old_w = snap.width;
     let old_w_usize = old_w as usize;
     let old_w_div = tables.old_w_div;
@@ -3250,6 +3250,7 @@ fn solve_warm_single_tile<
     }
     drop(old_to_new_reg);
     drop(tables);
+    warm_input.release();
 
     let released_start = arena.state.len() as u32;
     for &d_new in new_defects {
@@ -4388,11 +4389,12 @@ mod tests {
                 kept += 1;
             }
         }
+        let mut warm_input = WarmInput::Borrowed(&warm);
         let mut arena = solve_warm_single_tile::<false, false, true>(
             &grid,
             &cfg,
             None,
-            &warm.snapshot,
+            &mut warm_input,
             std::mem::replace(&mut tables, build_axis_tables(
                 topo,
                 topo,
@@ -4418,5 +4420,17 @@ mod tests {
         let cert = build_dual_certificate_tiled(&arena, 64, total_weight, dual_obj);
         assert_eq!(cert.primal_weight, total_weight);
         let _snap = WarmArenaSnapshot::from_tile_arena(arena, None);
+    }
+
+    #[test]
+    fn choose_warm_tile_grid_clamps_explicit_grid_to_u16_max() {
+        let cfg = SolverConfig {
+            parallel_threads: 4,
+            tile_grid: Some((u16::MAX as u32 + 2, 1)),
+            ..SolverConfig::default()
+        };
+        let (tx, ty) = choose_warm_tile_grid(1_048_592, 64, 1_000, &cfg);
+        assert_eq!(tx, u16::MAX as u32);
+        assert_eq!(ty, 1);
     }
 }
