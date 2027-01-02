@@ -2657,19 +2657,26 @@ impl CsrSolver {
         certificate: &mut CsrDualCertificate,
     ) -> Result<(), WarpError> {
         self.ensure_arena_matches_graph();
-        if certificate.node_duals_2x.len() != (self.graph.num_nodes as usize) {
+        let n_nodes = self.graph.num_nodes;
+        if certificate.node_duals_2x.len() != (n_nodes as usize) {
             return Err(WarpError::CertificateInvalid);
+        }
+        for pair in &solution.pairs {
+            if pair.u.0 >= n_nodes || pair.v.is_some_and(|v| v.0 >= n_nodes) {
+                return Err(WarpError::OutOfBoundsNode);
+            }
         }
         let mut witnesses = Vec::with_capacity(solution.pairs.len());
         for pair in &solution.pairs {
             let mut path = Vec::new();
-            extract_pair_edges(
+            extract_pair_edges_with_mode(
                 &self.graph,
                 &mut self.arena,
                 pair.u.0,
                 pair.v.map(|x| x.0),
                 pair.weight,
                 pair.obs_mask,
+                false,
                 &mut path,
             )?;
             path.reverse();
@@ -5250,6 +5257,20 @@ fn extract_pair_edges(
     target_obs: u64,
     out: &mut Vec<CsrMatchedEdge>,
 ) -> Result<(), WarpError> {
+    extract_pair_edges_with_mode(graph, arena, u, v_opt, target_weight, target_obs, true, out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn extract_pair_edges_with_mode(
+    graph: &CsrGraph,
+    arena: &mut CsrArena,
+    u: u32,
+    v_opt: Option<u32>,
+    target_weight: u32,
+    target_obs: u64,
+    cancel_zero_edges: bool,
+    out: &mut Vec<CsrMatchedEdge>,
+) -> Result<(), WarpError> {
     let target_w2x = i64::from(target_weight) * 2;
     let ui = u as usize;
     match v_opt {
@@ -5285,7 +5306,16 @@ fn extract_pair_edges(
         arena.dijk_scratch = Some(Box::new(DijkScratch::new(n_nodes)));
     }
     let scratch = arena.dijk_scratch.as_deref_mut().expect("initialized");
-    extract_pair_edges_search_only(graph, scratch, u, v_opt, target_weight, target_obs, Some(out))
+    extract_pair_edges_search_only(
+        graph,
+        scratch,
+        u,
+        v_opt,
+        target_weight,
+        target_obs,
+        cancel_zero_edges,
+        Some(out),
+    )
 }
 
 fn try_gf2_parallel_edge_obs_fix(
@@ -5433,6 +5463,7 @@ enum ObsBfsOutcome {
     ArithmeticOverflow,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn extract_pair_edges_search_only(
     graph: &CsrGraph,
     scratch: &mut DijkScratch,
@@ -5440,6 +5471,7 @@ fn extract_pair_edges_search_only(
     v_opt: Option<u32>,
     target_weight: u32,
     target_obs: u64,
+    cancel_zero_edges: bool,
     mut out: Option<&mut Vec<CsrMatchedEdge>>,
 ) -> Result<(), WarpError> {
     if target_weight == u32::MAX {
@@ -5558,6 +5590,7 @@ fn extract_pair_edges_search_only(
                 v_opt,
                 target_weight,
                 target_obs,
+                cancel_zero_edges,
                 out,
             )
         }
@@ -5569,6 +5602,7 @@ fn extract_pair_edges_search_only(
             v_opt,
             target_weight,
             target_obs,
+            cancel_zero_edges,
             out,
         )
     };
@@ -5592,6 +5626,7 @@ fn run_obs_bfs_phase(
     target_u64: u64,
     target_obs: u64,
     mode: ObsBfsMode,
+    cancel_zero_edges: bool,
     mut out: Option<&mut Vec<CsrMatchedEdge>>,
 ) -> ObsBfsOutcome {
     scratch.bfs_queue.clear();
@@ -5705,7 +5740,7 @@ fn run_obs_bfs_phase(
             if is_bnd {
                 out_vec.push(CsrMatchedEdge::Boundary(end_node));
             }
-            if mode == ObsBfsMode::UnrestrictedXorCancel {
+            if mode == ObsBfsMode::UnrestrictedXorCancel && cancel_zero_edges {
                 scratch.cancel_edges.clear();
                 let mut cur = goal_idx;
                 while cur != 0 {
@@ -5883,6 +5918,7 @@ fn run_obs_zero_dfs_phase(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn extract_pair_edges_exact_obs_fallback(
     graph: &CsrGraph,
     scratch: &mut DijkScratch,
@@ -5890,6 +5926,7 @@ fn extract_pair_edges_exact_obs_fallback(
     v_opt: Option<u32>,
     target_weight: u32,
     target_obs: u64,
+    cancel_zero_edges: bool,
     mut out: Option<&mut Vec<CsrMatchedEdge>>,
 ) -> Result<(), WarpError> {
     let n_nodes = graph.num_nodes as usize;
@@ -5992,6 +6029,7 @@ fn extract_pair_edges_exact_obs_fallback(
             target_u64,
             target_obs,
             ObsBfsMode::PositiveOnly,
+            cancel_zero_edges,
             out.as_deref_mut(),
         )
     } else {
@@ -6035,6 +6073,7 @@ fn extract_pair_edges_exact_obs_fallback(
                 target_u64,
                 target_obs,
                 ObsBfsMode::StrictHopDag,
+                cancel_zero_edges,
                 out.as_deref_mut(),
             );
             if phase == ObsBfsOutcome::NoWitness {
@@ -6046,6 +6085,7 @@ fn extract_pair_edges_exact_obs_fallback(
                     target_u64,
                     target_obs,
                     ObsBfsMode::ZeroSuffixSimple,
+                    cancel_zero_edges,
                     out.as_deref_mut(),
                 );
             }
@@ -6071,6 +6111,7 @@ fn extract_pair_edges_exact_obs_fallback(
                         target_u64,
                         target_obs,
                         ObsBfsMode::UnrestrictedXorCancel,
+                        cancel_zero_edges,
                         out,
                     );
                 }
@@ -6456,6 +6497,7 @@ fn verify_csr_primal_paths(
             pair.v.map(|x| x.0),
             pair.weight,
             target_obs,
+            true,
             None,
         )?;
     }

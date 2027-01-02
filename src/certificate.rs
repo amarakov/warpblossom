@@ -882,6 +882,15 @@ pub(crate) fn populate_grid_certificate_witnesses(
     certificate: &mut DualCertificate,
 ) -> Result<(), WarpError> {
     grid.validate_edge_weights(weight_mode, edge_weights)?;
+    let n_nodes = grid.num_nodes();
+    if certificate.node_duals_2x.len() != (n_nodes as usize) {
+        return Err(WarpError::CertificateInvalid);
+    }
+    for pair in &solution.pairs {
+        if pair.u.0 >= n_nodes || pair.v.is_some_and(|v| v.0 >= n_nodes) {
+            return Err(WarpError::OutOfBoundsNode);
+        }
+    }
     let is_torus = grid.is_torus();
     let open_boundary = grid.has_open_boundary();
     let unit_weight = matches!(weight_mode, WeightMode::UnitWeight);

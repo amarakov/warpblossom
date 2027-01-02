@@ -9,7 +9,11 @@ pub trait DualGridMetric {
     fn node_id(&self, x: u32, y: u32) -> NodeId;
     fn neighbors_4(&self, id: NodeId) -> [Option<NodeId>; 4];
     fn manhattan_distance(&self, a: NodeId, b: NodeId) -> (u32, [bool; 2]);
-    fn edge_weight(&self, a: NodeId, b: NodeId) -> u16;
+    fn neighbors_4_with_weights(
+        &self,
+        id: NodeId,
+        edge_weights: Option<&GridEdgeWeights>,
+    ) -> [Option<(NodeId, u16)>; 4];
 }
 
 pub trait MwpmBackend {

@@ -625,3 +625,255 @@ fn solver_produced_certificates_are_laminar_disjoint_and_witness_verifiable() {
     }
     assert!(seen_warm.len() <= defects.len());
 }
+
+#[test]
+fn csr_witness_zero_weight_bridge_and_22_diamond_xor_cancel() {
+    let bridge_edges = vec![
+        CsrEdgeInput {
+            u: 0,
+            v: 1,
+            weight: 0,
+            obs_mask: 0,
+        },
+        CsrEdgeInput {
+            u: 1,
+            v: 2,
+            weight: 0,
+            obs_mask: 0,
+        },
+        CsrEdgeInput {
+            u: 2,
+            v: 3,
+            weight: 0,
+            obs_mask: 0,
+        },
+        CsrEdgeInput {
+            u: 3,
+            v: 1,
+            weight: 0,
+            obs_mask: 1,
+        },
+        CsrEdgeInput {
+            u: 0,
+            v: 4,
+            weight: 0,
+            obs_mask: 0,
+        },
+    ];
+    let bridge_graph = CsrGraph::build(5, &bridge_edges, &[]).expect("bridge graph");
+    let bridge_defects = vec![NodeId(0), NodeId(4)];
+    let mut bridge_solver = CsrSolver::new(bridge_graph.clone(), CsrSolverConfig::default());
+    let (bridge_sol, mut bridge_cert) = bridge_solver
+        .solve_with_certificate(&bridge_defects)
+        .expect("bridge solve");
+    bridge_solver
+        .populate_certificate_witnesses(&bridge_sol, &mut bridge_cert)
+        .expect("bridge populate");
+    verify_csr_primal_dual_certificate(&bridge_graph, &bridge_defects, &bridge_sol, &bridge_cert)
+        .expect("bridge witnessed verifies");
+
+    let diamonds = 22u32;
+    let mut d_edges = Vec::new();
+    for i in 0..diamonds {
+        let start = i * 3;
+        let top = start + 1;
+        let bot = start + 2;
+        let end = start + 3;
+        d_edges.push(CsrEdgeInput {
+            u: start,
+            v: top,
+            weight: 0,
+            obs_mask: 0,
+        });
+        d_edges.push(CsrEdgeInput {
+            u: top,
+            v: end,
+            weight: 0,
+            obs_mask: 0,
+        });
+        d_edges.push(CsrEdgeInput {
+            u: start,
+            v: bot,
+            weight: 0,
+            obs_mask: 0,
+        });
+        d_edges.push(CsrEdgeInput {
+            u: bot,
+            v: end,
+            weight: 0,
+            obs_mask: 0,
+        });
+    }
+    let v = diamonds * 3;
+    let a = v + 1;
+    let b = v + 2;
+    d_edges.push(CsrEdgeInput {
+        u: v,
+        v: a,
+        weight: 0,
+        obs_mask: 0,
+    });
+    d_edges.push(CsrEdgeInput {
+        u: a,
+        v: b,
+        weight: 0,
+        obs_mask: 1,
+    });
+    d_edges.push(CsrEdgeInput {
+        u: b,
+        v,
+        weight: 0,
+        obs_mask: 0,
+    });
+    let d_graph = CsrGraph::build(v + 3, &d_edges, &[]).expect("22-diamond graph");
+    let d_defects = vec![NodeId(0), NodeId(v)];
+    let mut d_solver = CsrSolver::new(d_graph.clone(), CsrSolverConfig::default());
+    let d_sol = CsrMatchingSolution {
+        total_weight: 0,
+        dual_objective_2x: 0,
+        obs_mask: 1,
+        pairs: vec![CsrMatchedPair {
+            u: NodeId(0),
+            v: Some(NodeId(v)),
+            weight: 0,
+            obs_mask: 1,
+        }],
+        stats: CsrSolveStats::default(),
+    };
+    let mut d_cert = CsrDualCertificate {
+        node_duals_2x: vec![0; (v + 3) as usize],
+        blossom_duals: Vec::new(),
+        primal_weight: 0,
+        dual_objective_2x: 0,
+        pair_edge_witnesses: None,
+    };
+    d_solver
+        .populate_certificate_witnesses(&d_sol, &mut d_cert)
+        .expect("22-diamond xor-cancel witness populates");
+    verify_csr_primal_dual_certificate(&d_graph, &d_defects, &d_sol, &d_cert)
+        .expect("22-diamond xor-cancel ordered walk verifies");
+
+    let mut obs = 0u64;
+    let mut total_w = 0u64;
+    for &me in &d_cert.pair_edge_witnesses.as_ref().unwrap()[0] {
+        let CsrMatchedEdge::Edge(eid) = me else {
+            panic!("expected edge");
+        };
+        obs ^= d_graph.edge_obs_mask(eid);
+        total_w += u64::from(d_graph.edge_weight(eid));
+    }
+    assert_eq!(obs, 1);
+    assert_eq!(total_w, 0);
+}
+
+#[test]
+fn populate_witnesses_validates_dual_len_and_pair_bounds() {
+    let edges = vec![CsrEdgeInput {
+        u: 0,
+        v: 1,
+        weight: 2,
+        obs_mask: 0,
+    }];
+    let graph = CsrGraph::build(2, &edges, &[]).expect("csr graph");
+    let mut csr_solver = CsrSolver::new(graph, CsrSolverConfig::default());
+    let valid_csr_sol = CsrMatchingSolution {
+        total_weight: 2,
+        dual_objective_2x: 4,
+        obs_mask: 0,
+        pairs: vec![CsrMatchedPair {
+            u: NodeId(0),
+            v: Some(NodeId(1)),
+            weight: 2,
+            obs_mask: 0,
+        }],
+        stats: CsrSolveStats::default(),
+    };
+    let mut short_csr_cert = CsrDualCertificate {
+        node_duals_2x: vec![0],
+        blossom_duals: Vec::new(),
+        primal_weight: 2,
+        dual_objective_2x: 4,
+        pair_edge_witnesses: None,
+    };
+    assert_eq!(
+        csr_solver.populate_certificate_witnesses(&valid_csr_sol, &mut short_csr_cert),
+        Err(WarpError::CertificateInvalid)
+    );
+    let oob_csr_sol = CsrMatchingSolution {
+        total_weight: 2,
+        dual_objective_2x: 4,
+        obs_mask: 0,
+        pairs: vec![CsrMatchedPair {
+            u: NodeId(99),
+            v: Some(NodeId(1)),
+            weight: 2,
+            obs_mask: 0,
+        }],
+        stats: CsrSolveStats::default(),
+    };
+    let mut valid_csr_cert = CsrDualCertificate {
+        node_duals_2x: vec![2, 2],
+        blossom_duals: Vec::new(),
+        primal_weight: 2,
+        dual_objective_2x: 4,
+        pair_edge_witnesses: None,
+    };
+    assert_eq!(
+        csr_solver.populate_certificate_witnesses(&oob_csr_sol, &mut valid_csr_cert),
+        Err(WarpError::OutOfBoundsNode)
+    );
+
+    let topo = Topology::PlanarGrid2D {
+        width: 2,
+        height: 2,
+        boundary_mode: BoundaryMode::Free,
+    };
+    let grid_solver = WarpBlossomSolver::new(topo, WeightMode::UnitWeight, SolverConfig::default())
+        .expect("grid solver");
+    let valid_grid_sol = MatchingSolution {
+        total_weight: 1,
+        dual_objective_2x: 2,
+        pairs: vec![MatchedPair {
+            u: NodeId(0),
+            v: Some(NodeId(1)),
+            weight: 1,
+            torus_crossing: [false, false],
+        }],
+        homology_winding: None,
+        stats: SolveStats::default(),
+    };
+    let mut short_grid_cert = warpblossom::types::DualCertificate {
+        node_duals_2x: vec![0; 2],
+        blossom_duals: Vec::new(),
+        primal_weight: 1,
+        dual_objective_2x: 2,
+        pair_step_witnesses: None,
+    };
+    assert_eq!(
+        grid_solver.populate_certificate_witnesses(None, &valid_grid_sol, &mut short_grid_cert),
+        Err(WarpError::CertificateInvalid)
+    );
+    let oob_grid_sol = MatchingSolution {
+        total_weight: 1,
+        dual_objective_2x: 2,
+        pairs: vec![MatchedPair {
+            u: NodeId(0),
+            v: Some(NodeId(12)),
+            weight: 1,
+            torus_crossing: [false, false],
+        }],
+        homology_winding: None,
+        stats: SolveStats::default(),
+    };
+    let mut valid_grid_cert = warpblossom::types::DualCertificate {
+        node_duals_2x: vec![1, 1, 0, 0],
+        blossom_duals: Vec::new(),
+        primal_weight: 1,
+        dual_objective_2x: 2,
+        pair_step_witnesses: None,
+    };
+    assert_eq!(
+        grid_solver.populate_certificate_witnesses(None, &oob_grid_sol, &mut valid_grid_cert),
+        Err(WarpError::OutOfBoundsNode)
+    );
+}
