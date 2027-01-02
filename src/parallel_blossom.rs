@@ -414,7 +414,7 @@ impl TileRect {
 
 const NO_TREE_SLOT: u32 = 0;
 const PAUSED_TAG: u32 = 0x8000_0000;
-const SINGLETON_TREE_TAG: u32 = u32::MAX - 1;
+pub(crate) const SINGLETON_TREE_TAG: u32 = u32::MAX - 1;
 pub(crate) const BLOSSOM_TAG: u32 = 0x8000_0000;
 
 const SEAM_LEFT: u8 = 1 << 0;
@@ -657,7 +657,6 @@ const fn is_no_tree_slot(slot: u32) -> bool {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct TreeNodeSlot {
     tree_id: u32,
-    tree_parent: u32,
     parent_my_leaf: u32,
     parent_peer_leaf: u32,
     tree_next: u32,
@@ -667,12 +666,13 @@ pub(crate) struct TreeNodeSlot {
     lca_stamp: u32,
 }
 
+const _: () = assert!(std::mem::size_of::<TreeNodeSlot>() == 32);
+
 impl TreeNodeSlot {
     #[inline]
     const fn empty() -> Self {
         Self {
             tree_id: NONE_U32,
-            tree_parent: NONE_U32,
             parent_my_leaf: NONE_U32,
             parent_peer_leaf: NONE_U32,
             tree_next: NONE_U32,
@@ -684,13 +684,52 @@ impl TreeNodeSlot {
     }
 }
 
+const PAUSED_MEMBER_PLUS_BIT: u32 = 1u32 << 31;
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct PausedTreeMember {
-    region: u32,
-    was_plus: bool,
+    region_packed: u32,
     tree_parent: u32,
     parent_my_leaf: u32,
     parent_peer_leaf: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<PausedTreeMember>() == 16);
+
+impl PausedTreeMember {
+    #[inline]
+    fn new(
+        region: u32,
+        was_plus: bool,
+        tree_parent: u32,
+        parent_my_leaf: u32,
+        parent_peer_leaf: u32,
+    ) -> Self {
+        debug_assert_eq!(region & PAUSED_MEMBER_PLUS_BIT, 0);
+        Self {
+            region_packed: region | if was_plus { PAUSED_MEMBER_PLUS_BIT } else { 0 },
+            tree_parent,
+            parent_my_leaf,
+            parent_peer_leaf,
+        }
+    }
+
+    #[inline]
+    const fn region(self) -> u32 {
+        self.region_packed & !PAUSED_MEMBER_PLUS_BIT
+    }
+
+    #[inline]
+    const fn was_plus(self) -> bool {
+        (self.region_packed & PAUSED_MEMBER_PLUS_BIT) != 0
+    }
+
+    #[inline]
+    fn set_region(&mut self, region: u32) {
+        debug_assert_eq!(region & PAUSED_MEMBER_PLUS_BIT, 0);
+        let plus = self.region_packed & PAUSED_MEMBER_PLUS_BIT;
+        self.region_packed = region | plus;
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1216,7 +1255,7 @@ impl TileArena {
     }
 
     #[inline]
-    fn ensure_tree_slot_len(&mut self) {
+    pub(crate) fn ensure_tree_slot_len(&mut self) {
         let n = self.state.len();
         if self.tree_slot.len() < n {
             if self.tree_slot.is_empty() {
@@ -1575,7 +1614,7 @@ impl TileArena {
                     self.tree_slot[ri] = NO_TREE_SLOT;
                 }
                 for m in pt.members.drain(..) {
-                    let mi = m.region as usize;
+                    let mi = m.region() as usize;
                     if mi < self.tree_slot.len() && self.tree_slot[mi] == expected_tag {
                         self.tree_slot[mi] = NO_TREE_SLOT;
                     }
@@ -1586,7 +1625,7 @@ impl TileArena {
             } else if !pt.members.is_empty() {
                 let members_ok = pt.intact
                     && pt.members.iter().all(|m| {
-                        let mi = m.region as usize;
+                        let mi = m.region() as usize;
                         self.state[mi] == STATE_FROZEN
                             && self.parent_blossom[mi] == 0
                             && (m.tree_parent == NONE_U32
@@ -1596,7 +1635,7 @@ impl TileArena {
                     pt.intact = false;
                     pt.blocking_seam_mask = SEAM_ALL;
                     for m in pt.members.drain(..) {
-                        let mi = m.region as usize;
+                        let mi = m.region() as usize;
                         if mi < self.tree_slot.len() && self.tree_slot[mi] == expected_tag {
                             self.tree_slot[mi] = NO_TREE_SLOT;
                         }
@@ -2171,12 +2210,10 @@ impl TileArena {
         if !is_real_tree_slot(slot) {
             return Ok(NONE_U32);
         }
-        let si = real_tree_slot_index(slot);
-        let p = self.tree_slots[si].tree_parent;
-        if p == NONE_U32 {
+        let peer_leaf = self.tree_slots[real_tree_slot_index(slot)].parent_peer_leaf;
+        if peer_leaf == NONE_U32 {
             return Ok(NONE_U32);
         }
-        let peer_leaf = self.tree_slots[si].parent_peer_leaf;
         Ok(self.find_top_and_offset_mode::<UNIT_WEIGHT>(peer_leaf)?.0)
     }
 
@@ -2981,6 +3018,7 @@ fn solve_leaf_tile_shared_owned<
 
     if unmatched_trees == 0 {
         arena.release_ephemeral_buffers();
+        arena.tree_slot = Vec::new();
         return Ok(arena);
     }
 
@@ -3015,6 +3053,7 @@ fn solve_leaf_tile_shared_owned<
         unmatched_trees,
     )?;
     arena.release_ephemeral_buffers();
+    arena.tree_slot = Vec::new();
 
     Ok(arena)
 }
@@ -3213,7 +3252,8 @@ fn remap_paused_trees_with_map(paused: &mut [PausedTree], map: &[u32]) {
         if pt.intact && !pt.members.is_empty() {
             let mut ok = true;
             for m in &mut pt.members {
-                let nr = map[m.region as usize];
+                let old_r = m.region();
+                let nr = map[old_r as usize];
                 let np = remap_opt_map(m.tree_parent, map);
                 let nml = remap_opt_map(m.parent_my_leaf, map);
                 let npl = remap_opt_map(m.parent_peer_leaf, map);
@@ -3225,7 +3265,7 @@ fn remap_paused_trees_with_map(paused: &mut [PausedTree], map: &[u32]) {
                     ok = false;
                     break;
                 }
-                m.region = nr;
+                m.set_region(nr);
                 m.tree_parent = np;
                 m.parent_my_leaf = nml;
                 m.parent_peer_leaf = npl;
@@ -3254,7 +3294,7 @@ fn remap_paused_trees_add(paused: &mut [PausedTree], r_off: u32) {
         pt.root += r_off;
         if pt.intact && !pt.members.is_empty() {
             for m in &mut pt.members {
-                m.region += r_off;
+                m.set_region(m.region() + r_off);
                 m.tree_parent = remap_reg(m.tree_parent, r_off);
                 m.parent_my_leaf = remap_reg(m.parent_my_leaf, r_off);
                 m.parent_peer_leaf = remap_reg(m.parent_peer_leaf, r_off);
@@ -5349,7 +5389,7 @@ fn merge_remapped_paused_trees(
                 if !pt.members.is_empty() {
                     let valid = pt.intact
                         && pt.members.iter().all(|m| {
-                            let mi = m.region as usize;
+                            let mi = m.region() as usize;
                             dst.parent_blossom[mi] == 0 && dst.state[mi] == STATE_FROZEN
                         });
                     if valid {
@@ -6035,7 +6075,7 @@ fn resume_merged_arena_with_backing<
         } else {
             pt.intact
                 && pt.members.iter().all(|m| {
-                    let mi = m.region as usize;
+                    let mi = m.region() as usize;
                     arena.parent_blossom[mi] == 0
                         && arena.state[mi] == STATE_FROZEN
                         && (!has_slots || is_no_tree_slot(arena.tree_slot[mi]))
@@ -6069,7 +6109,7 @@ fn resume_merged_arena_with_backing<
         let paused_tag = PAUSED_TAG | new_pidx;
         arena.set_tree_slot(pt.root, paused_tag);
         for m in &pt.members {
-            arena.set_tree_slot(m.region, paused_tag);
+            arena.set_tree_slot(m.region(), paused_tag);
         }
         arena.paused_trees.push(pt);
     }
@@ -6103,7 +6143,7 @@ fn resume_merged_arena_with_backing<
         let can_restore_full = pt.intact
             && pt.members.len() > 1
             && pt.members.iter().all(|m| {
-                let mi = m.region as usize;
+                let mi = m.region() as usize;
                 arena.parent_blossom[mi] == 0
                     && arena.state[mi] == STATE_FROZEN
                     && is_no_tree_slot(arena.tree_slot[mi])
@@ -6112,18 +6152,18 @@ fn resume_merged_arena_with_backing<
         if can_restore_full {
             let tid = arena.register_tree(pt.root);
             for m in pt.members {
-                let slot = arena.ensure_tree_slot(m.region);
+                let mr = m.region();
+                let slot = arena.ensure_tree_slot(mr);
                 arena.tree_slots[slot].tree_id = tid;
-                arena.tree_slots[slot].tree_parent = m.tree_parent;
                 arena.tree_slots[slot].parent_my_leaf = m.parent_my_leaf;
                 arena.tree_slots[slot].parent_peer_leaf = m.parent_peer_leaf;
-                arena.add_to_tree_list(tid, m.region);
-                if m.was_plus {
-                    arena.set_region_state_mode::<UNIT_WEIGHT>(m.region, STATE_PLUS, start_time)?;
-                    plus_regions.push(m.region);
+                arena.add_to_tree_list(tid, mr);
+                if m.was_plus() {
+                    arena.set_region_state_mode::<UNIT_WEIGHT>(mr, STATE_PLUS, start_time)?;
+                    plus_regions.push(mr);
                 } else {
-                    arena.set_region_state_mode::<UNIT_WEIGHT>(m.region, STATE_MINUS, start_time)?;
-                    minus_regions.push(m.region);
+                    arena.set_region_state_mode::<UNIT_WEIGHT>(mr, STATE_MINUS, start_time)?;
+                    minus_regions.push(mr);
                 }
             }
         } else {
@@ -6956,7 +6996,6 @@ fn grow_tree_with_backing<
 
     let f_slot = arena.ensure_tree_slot(frozen_r);
     arena.tree_slots[f_slot].tree_id = tid;
-    arena.tree_slots[f_slot].tree_parent = plus_r;
     arena.tree_slots[f_slot].parent_my_leaf = frozen_leaf;
     arena.tree_slots[f_slot].parent_peer_leaf = plus_leaf;
     arena.set_region_state_mode::<UNIT_WEIGHT>(frozen_r, STATE_MINUS, time)?;
@@ -6967,7 +7006,6 @@ fn grow_tree_with_backing<
     let m_peer_leaf = arena.match_my_leaf_of(frozen_r);
     let m_slot = arena.ensure_tree_slot(mate_r);
     arena.tree_slots[m_slot].tree_id = tid;
-    arena.tree_slots[m_slot].tree_parent = frozen_r;
     arena.tree_slots[m_slot].parent_my_leaf = m_my_leaf;
     arena.tree_slots[m_slot].parent_peer_leaf = m_peer_leaf;
     arena.set_region_state_mode::<UNIT_WEIGHT>(mate_r, STATE_PLUS, time)?;
@@ -7194,13 +7232,7 @@ fn pause_tree_with_backing<
             } else {
                 (NONE_U32, NONE_U32)
             };
-            members.push(PausedTreeMember {
-                region: cur,
-                was_plus,
-                tree_parent: par_top,
-                parent_my_leaf: pml,
-                parent_peer_leaf: ppl,
-            });
+            members.push(PausedTreeMember::new(cur, was_plus, par_top, pml, ppl));
             arena.set_region_state_mode::<UNIT_WEIGHT>(cur, STATE_FROZEN, time)?;
             arena.release_tree_slot(cur, paused_tag);
             if !skip_notify {
@@ -7674,7 +7706,6 @@ fn shrink_blossom_with_backing<
     let cycle_len = arena.new_children.len();
     debug_assert!(cycle_len >= 3 && (cycle_len & 1) == 1);
 
-    let lca_par = arena.tree_parent_top_mode::<UNIT_WEIGHT>(lca)?;
     let lca_pml = arena.parent_my_leaf_of(lca);
     let lca_ppl = arena.parent_peer_leaf_of(lca);
     let lca_match = arena.match_region[lca as usize];
@@ -7705,7 +7736,6 @@ fn shrink_blossom_with_backing<
     let bi = b as usize;
 
     let b_slot = arena.ensure_tree_slot(b);
-    arena.tree_slots[b_slot].tree_parent = lca_par;
     arena.tree_slots[b_slot].parent_my_leaf = lca_pml;
     arena.tree_slots[b_slot].parent_peer_leaf = lca_ppl;
 
@@ -7729,6 +7759,8 @@ fn shrink_blossom_with_backing<
         }
         let r_c = arena.current_radius_mode::<UNIT_WEIGHT>(c, time)?;
         arena.set_region_state_mode::<UNIT_WEIGHT>(c, STATE_FROZEN, time)?;
+        arena.unlink_from_tree_list(c);
+        arena.release_tree_slot(c, NO_TREE_SLOT);
         arena.parent_blossom[ci] = b_enc;
         arena.uf_parent[ci] = b_enc;
         arena.set_uf_offset(c, r_c);
@@ -7769,7 +7801,6 @@ fn expand_blossom_with_backing<
 ) -> Result<(), WarpError> {
     let bi = b as usize;
     let tid = arena.tree_id_of(b);
-    let par = arena.tree_parent_top_mode::<UNIT_WEIGHT>(b)?;
     let par_my_leaf = arena.parent_my_leaf_of(b);
     let par_peer_leaf = arena.parent_peer_leaf_of(b);
     let mate = arena.match_region[bi];
@@ -7811,8 +7842,7 @@ fn expand_blossom_with_backing<
 
     let c0 = arena.blossom_children_pool[s];
     let mi = mate as usize;
-    let mate_slot = arena.ensure_tree_slot(mate);
-    arena.tree_slots[mate_slot].tree_parent = c0;
+    let _ = arena.ensure_tree_slot(mate);
     arena.match_region[mi] = c0;
 
     arena.path_a.clear();
@@ -7822,7 +7852,6 @@ fn expand_blossom_with_backing<
         let c0i = c0 as usize;
         let c0_slot = arena.ensure_tree_slot(c0);
         arena.tree_slots[c0_slot].tree_id = tid;
-        arena.tree_slots[c0_slot].tree_parent = par;
         arena.tree_slots[c0_slot].parent_my_leaf = par_my_leaf;
         arena.tree_slots[c0_slot].parent_peer_leaf = par_peer_leaf;
         arena.match_region[c0i] = mate;
@@ -7854,13 +7883,10 @@ fn expand_blossom_with_backing<
             let mc_slot = arena.ensure_tree_slot(minus_c);
             arena.tree_slots[mc_slot].tree_id = tid;
             if k == j {
-                arena.tree_slots[mc_slot].tree_parent = par;
                 arena.tree_slots[mc_slot].parent_my_leaf = par_my_leaf;
                 arena.tree_slots[mc_slot].parent_peer_leaf = par_peer_leaf;
             } else {
-                let prev_plus = arena.blossom_children_pool[s + k + 1];
                 let (u_prev, v_prev) = arena.blossom_edges_pool[s + k];
-                arena.tree_slots[mc_slot].tree_parent = prev_plus;
                 arena.tree_slots[mc_slot].parent_my_leaf = u_prev;
                 arena.tree_slots[mc_slot].parent_peer_leaf = v_prev;
             }
@@ -7872,7 +7898,6 @@ fn expand_blossom_with_backing<
 
             let pc_slot = arena.ensure_tree_slot(plus_c);
             arena.tree_slots[pc_slot].tree_id = tid;
-            arena.tree_slots[pc_slot].tree_parent = minus_c;
             arena.tree_slots[pc_slot].parent_my_leaf = p_leaf;
             arena.tree_slots[pc_slot].parent_peer_leaf = m_leaf;
             arena.match_region[pci] = minus_c;
@@ -7885,11 +7910,9 @@ fn expand_blossom_with_backing<
         }
 
         let c0i = c0 as usize;
-        let c1 = arena.blossom_children_pool[s + 1];
         let (u0, v1) = arena.blossom_edges_pool[s];
         let c0_slot = arena.ensure_tree_slot(c0);
         arena.tree_slots[c0_slot].tree_id = tid;
-        arena.tree_slots[c0_slot].tree_parent = c1;
         arena.tree_slots[c0_slot].parent_my_leaf = u0;
         arena.tree_slots[c0_slot].parent_peer_leaf = v1;
         arena.match_region[c0i] = mate;
@@ -7921,13 +7944,10 @@ fn expand_blossom_with_backing<
             let mc_slot = arena.ensure_tree_slot(minus_c);
             arena.tree_slots[mc_slot].tree_id = tid;
             if k == j {
-                arena.tree_slots[mc_slot].tree_parent = par;
                 arena.tree_slots[mc_slot].parent_my_leaf = par_my_leaf;
                 arena.tree_slots[mc_slot].parent_peer_leaf = par_peer_leaf;
             } else {
-                let prev_plus = arena.blossom_children_pool[s + k - 1];
                 let (prev_leaf, my_leaf) = arena.blossom_edges_pool[s + k - 1];
-                arena.tree_slots[mc_slot].tree_parent = prev_plus;
                 arena.tree_slots[mc_slot].parent_my_leaf = my_leaf;
                 arena.tree_slots[mc_slot].parent_peer_leaf = prev_leaf;
             }
@@ -7939,7 +7959,6 @@ fn expand_blossom_with_backing<
 
             let pc_slot = arena.ensure_tree_slot(plus_c);
             arena.tree_slots[pc_slot].tree_id = tid;
-            arena.tree_slots[pc_slot].tree_parent = minus_c;
             arena.tree_slots[pc_slot].parent_my_leaf = p_leaf;
             arena.tree_slots[pc_slot].parent_peer_leaf = m_leaf;
             arena.match_region[pci] = minus_c;
@@ -7952,11 +7971,9 @@ fn expand_blossom_with_backing<
         }
 
         let c0i = c0 as usize;
-        let last_c = arena.blossom_children_pool[s + m - 1];
         let (last_leaf, u0) = arena.blossom_edges_pool[s + m - 1];
         let c0_slot = arena.ensure_tree_slot(c0);
         arena.tree_slots[c0_slot].tree_id = tid;
-        arena.tree_slots[c0_slot].tree_parent = last_c;
         arena.tree_slots[c0_slot].parent_my_leaf = u0;
         arena.tree_slots[c0_slot].parent_peer_leaf = last_leaf;
         arena.match_region[c0i] = mate;
@@ -8485,12 +8502,12 @@ mod tests {
         let plus_count = left.paused_trees[0]
             .members
             .iter()
-            .filter(|m| m.was_plus)
+            .filter(|m| m.was_plus())
             .count();
         let minus_count = left.paused_trees[0]
             .members
             .iter()
-            .filter(|m| !m.was_plus)
+            .filter(|m| !m.was_plus())
             .count();
         assert_eq!(plus_count, 2);
         assert_eq!(minus_count, 1);
@@ -9167,7 +9184,6 @@ mod tests {
 
         let bs = arena.ensure_tree_slot(b);
         arena.tree_slots[bs].tree_id = tid;
-        arena.tree_slots[bs].tree_parent = p;
         arena.tree_slots[bs].parent_my_leaf = c0;
         arena.tree_slots[bs].parent_peer_leaf = p;
         arena.match_region[b as usize] = m;
@@ -9176,7 +9192,6 @@ mod tests {
 
         let ms = arena.ensure_tree_slot(m);
         arena.tree_slots[ms].tree_id = tid;
-        arena.tree_slots[ms].tree_parent = b;
         arena.tree_slots[ms].parent_my_leaf = m;
         arena.tree_slots[ms].parent_peer_leaf = c0;
         arena.match_region[m as usize] = b;
@@ -11150,7 +11165,6 @@ mod tests {
         }
         let bs = arena.ensure_tree_slot(b);
         arena.tree_slots[bs].tree_id = tid;
-        arena.tree_slots[bs].tree_parent = p;
         arena.tree_slots[bs].parent_my_leaf = c0;
         arena.tree_slots[bs].parent_peer_leaf = p;
         arena.match_region[b as usize] = m;
@@ -11159,7 +11173,6 @@ mod tests {
 
         let ms = arena.ensure_tree_slot(m);
         arena.tree_slots[ms].tree_id = tid;
-        arena.tree_slots[ms].tree_parent = b;
         arena.tree_slots[ms].parent_my_leaf = m;
         arena.tree_slots[ms].parent_peer_leaf = c0;
         arena.match_region[m as usize] = b;
@@ -11222,5 +11235,76 @@ mod tests {
         .expect("shrink wide blossom to zero");
         assert_eq!(arena.state[b as usize], STATE_DEAD);
         assert_eq!(arena.stats.blossoms_expanded, 1);
+    }
+
+    #[test]
+    fn shrink_blossom_recycles_absorbed_cycle_tree_slots() {
+        assert_eq!(std::mem::size_of::<TreeNodeSlot>(), 32);
+        assert_eq!(std::mem::size_of::<PausedTreeMember>(), 16);
+
+        let w = 8u32;
+        let h = 4u32;
+        let grid = ImplicitGrid::new(Topology::PlanarGrid2D {
+            width: w,
+            height: h,
+            boundary_mode: BoundaryMode::Free,
+        })
+        .expect("grid");
+        let rect = TileRect {
+            x0: 0,
+            x1: w,
+            y0: 0,
+            y1: h,
+        };
+        let mut arena = TileArena::new(rect, 64, 8);
+        let r0 = arena.push_region(0, STATE_PLUS, 0, 0, NONE_U32);
+        let r1 = arena.push_region(2, STATE_FROZEN, 0, 2, NONE_U32);
+        let r2 = arena.push_region(4, STATE_PLUS, 0, 4, NONE_U32);
+        arena.owner[0] = r0;
+        arena.owner[2] = r1;
+        arena.owner[4] = r2;
+        arena.match_region[r1 as usize] = r2;
+        arena.match_region[r2 as usize] = r1;
+        arena.num_defects = 3;
+
+        let tid = arena.register_tree(r0);
+        arena.add_to_tree_list(tid, r0);
+        let s1 = arena.ensure_tree_slot(r1);
+        arena.tree_slots[s1].tree_id = tid;
+        arena.tree_slots[s1].parent_my_leaf = r1;
+        arena.tree_slots[s1].parent_peer_leaf = r0;
+        arena.add_to_tree_list(tid, r1);
+        let s2 = arena.ensure_tree_slot(r2);
+        arena.tree_slots[s2].tree_id = tid;
+        arena.tree_slots[s2].parent_my_leaf = r2;
+        arena.tree_slots[s2].parent_peer_leaf = r1;
+        arena.add_to_tree_list(tid, r2);
+        arena.set_region_state_mode::<true>(r1, STATE_MINUS, 1).expect("minus");
+        let stale_gen = arena.tree_slots[s1].shrink_gen;
+
+        let backing = LocalNodeBacking;
+        shrink_blossom_with_backing::<false, false, true, LocalNodeBacking>(
+            &grid,
+            None,
+            &mut arena,
+            &backing,
+            false,
+            false,
+            r0,
+            r2,
+            r0,
+            r2,
+            1,
+        )
+        .expect("shrink blossom");
+
+        let b = arena.state.len() as u32 - 1;
+        assert!(is_real_tree_slot(arena.tree_slot[b as usize]));
+        for c in [r0, r1, r2] {
+            assert!(is_no_tree_slot(arena.tree_slot[c as usize]));
+        }
+        assert_eq!(arena.free_tree_slots.len(), 3);
+        assert!(arena.shrink_gen_counter > stale_gen);
+        assert_eq!(arena.peak_tree_slots, 4);
     }
 }

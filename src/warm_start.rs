@@ -1761,6 +1761,9 @@ fn solve_mapped_warm_typed<
 
     let (mut arena, retained_pairs, dissolved_pairs, retained_defects, released_defects) = arena;
     arena.finalize_radius_offsets()?;
+    arena.release_solver_only_buffers(true);
+    debug_assert_eq!(arena.uf_parent.capacity(), 0);
+    debug_assert_eq!(arena.uf_offset.capacity(), 0);
 
     let (pairs, total_weight, homology_winding) =
         extract_matching_tiled::<IS_TORUS, UNIT_WEIGHT>(grid, &arena, new_edge_weights)?;
@@ -2678,19 +2681,11 @@ fn solve_warm_leaf_tile<const IS_TORUS: bool, const OPEN_BOUNDARY: bool, const U
             );
         }
 
-        let mut unmatched_count = 0usize;
-        for r in released_start..released_end {
-            if arena.match_region[r as usize] == NONE_U32 {
-                unmatched_count += 1;
-            }
-        }
-        arena.reserve_trees(unmatched_count);
-
+        arena.ensure_tree_slot_len();
         let mut unmatched_trees = 0u32;
         for r in released_start..released_end {
             if arena.match_region[r as usize] == NONE_U32 {
-                let tid = arena.register_tree(r);
-                arena.add_to_tree_list(tid, r);
+                arena.tree_slot[r as usize] = crate::parallel_blossom::SINGLETON_TREE_TAG;
                 unmatched_trees += 1;
             }
         }
@@ -3059,19 +3054,11 @@ fn solve_warm_single_tile<
             );
         }
 
-        let mut unmatched_count = 0usize;
-        for r in released_start..released_end {
-            if arena.match_region[r as usize] == NONE_U32 {
-                unmatched_count += 1;
-            }
-        }
-        arena.reserve_trees(unmatched_count);
-
+        arena.ensure_tree_slot_len();
         let mut unmatched_trees = 0u32;
         for r in released_start..released_end {
             if arena.match_region[r as usize] == NONE_U32 {
-                let tid = arena.register_tree(r);
-                arena.add_to_tree_list(tid, r);
+                arena.tree_slot[r as usize] = crate::parallel_blossom::SINGLETON_TREE_TAG;
                 unmatched_trees += 1;
             }
         }
@@ -4114,5 +4101,74 @@ mod tests {
         arena.frozen_excess[0] = i32::MIN;
         let res = WarmArenaSnapshot::from_solver_arena(&arena, 4, 1, None);
         assert_eq!(res.unwrap_err(), WarpError::WeightOverflow);
+    }
+
+    #[test]
+    fn warm_root_releases_uf_buffers_before_extraction() {
+        let topo = Topology::PlanarGrid2D {
+            width: 8,
+            height: 8,
+            boundary_mode: BoundaryMode::Free,
+        };
+        let grid = ImplicitGrid::new(topo).expect("grid");
+        let cfg = SolverConfig {
+            parallel_threads: 1,
+            ..SolverConfig::default()
+        };
+        let mut solver =
+            WarpBlossomSolver::new(topo, WeightMode::UnitWeight, cfg).expect("solver");
+        let defs0 = [NodeId(0), NodeId(2), NodeId(20), NodeId(22)];
+        let (_, warm) = solver.solve_with_warm_state(&defs0, None).expect("warm");
+
+        let defs1 = [NodeId(0), NodeId(2), NodeId(20), NodeId(30)];
+        let mut tables = build_axis_tables(
+            topo,
+            topo,
+            WindowPlacement::from_origin(8, 8, 0, 0),
+            WindowPlacement::from_origin(8, 8, 0, 0),
+            None,
+        );
+        let old_n_reg = warm.snapshot.state.len();
+        let mut peel = vec![0u8; old_n_reg];
+        peel[2] = 1;
+        peel[3] = 1;
+        let mut old_to_new_reg = vec![NONE_U32; old_n_reg];
+        let mut kept = 0u32;
+        for (r, slot) in old_to_new_reg.iter_mut().enumerate().take(old_n_reg) {
+            if warm.snapshot.state[r] != STATE_DEAD && peel[r] == 0 {
+                *slot = kept;
+                kept += 1;
+            }
+        }
+        let mut arena = solve_warm_single_tile::<false, false, true>(
+            &grid,
+            &cfg,
+            None,
+            &warm.snapshot,
+            std::mem::replace(&mut tables, build_axis_tables(
+                topo,
+                topo,
+                WindowPlacement::from_origin(8, 8, 0, 0),
+                WindowPlacement::from_origin(8, 8, 0, 0),
+                None,
+            )),
+            peel,
+            old_to_new_reg,
+            kept,
+            &defs1,
+            2,
+        )
+        .expect("single tile");
+        arena.finalize_radius_offsets().expect("finalize");
+        arena.release_solver_only_buffers(true);
+        assert_eq!(arena.uf_parent.capacity(), 0);
+        assert_eq!(arena.uf_offset.capacity(), 0);
+        let (pairs, total_weight, _) =
+            extract_matching_tiled::<false, true>(&grid, &arena, None).expect("extract");
+        assert_eq!(pairs.len(), 2);
+        let dual_obj = compute_dual_objective_2x_tiled(&arena);
+        let cert = build_dual_certificate_tiled(&arena, 64, total_weight, dual_obj);
+        assert_eq!(cert.primal_weight, total_weight);
+        let _snap = WarmArenaSnapshot::from_tile_arena(arena, None);
     }
 }
