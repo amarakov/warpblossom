@@ -371,8 +371,39 @@ impl DualGridMetric for ImplicitGrid {
     }
 
     #[inline]
-    fn edge_weight(&self, _a: NodeId, _b: NodeId) -> u16 {
-        1
+    fn neighbors_4_with_weights(
+        &self,
+        id: NodeId,
+        edge_weights: Option<&GridEdgeWeights>,
+    ) -> [Option<(NodeId, u16)>; 4] {
+        let u = id.0;
+        let (gy, gx) = self.width_div.divmod(u);
+        let dirs = [DIR_LEFT, DIR_RIGHT, DIR_UP, DIR_DOWN];
+        if self.is_torus() {
+            std::array::from_fn(|i| {
+                let dir = dirs[i];
+                let nbr = NodeId(self.neighbor_unchecked_torus(u, dir));
+                let w = if edge_weights.is_some() {
+                    (self.dir_weight_2x_xy::<true, false>(gx, gy, dir, edge_weights) / 2) as u16
+                } else {
+                    1
+                };
+                Some((nbr, w))
+            })
+        } else {
+            std::array::from_fn(|i| {
+                let dir = dirs[i];
+                self.neighbor_planar(u, dir).map(|nbr_u| {
+                    let w = if edge_weights.is_some() {
+                        (self.dir_weight_2x_xy::<false, false>(gx, gy, dir, edge_weights) / 2)
+                            as u16
+                    } else {
+                        1
+                    };
+                    (NodeId(nbr_u), w)
+                })
+            })
+        }
     }
 }
 
