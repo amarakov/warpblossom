@@ -3,7 +3,10 @@ use crate::arena::{
     STATE_PLUS,
 };
 use crate::radix_heap::{EventRadixHeap, RadixHeap};
-use crate::types::{BlossomDualEntry, BlossomId, NodeId, WarpError};
+use crate::types::{
+    dual_sum_2x_to_weight_u32, dual_sum_2x_to_weight_u64, BlossomDualEntry, BlossomId, NodeId,
+    WarpError,
+};
 use rayon::prelude::*;
 use std::cell::UnsafeCell;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -332,19 +335,22 @@ impl CsrGraph {
         boundaries: &[CsrBoundaryInput],
     ) -> Result<Self, WarpError> {
         if num_nodes >= BOUNDARY_SLOT {
-            return Err(WarpError::OutOfBoundsNode);
+            return Err(WarpError::InvalidGraph);
         }
         let n = num_nodes as usize;
         let m = edges.len();
         if m > (BOUNDARY_SLOT as usize) / 2 {
-            return Err(WarpError::WeightOverflow);
+            return Err(WarpError::InvalidGraph);
         }
 
         let mut deg = vec![0u32; n];
         let mut inline_obs_1bit = true;
         for e in edges {
-            if e.u >= num_nodes || e.v >= num_nodes || e.u == e.v {
+            if e.u >= num_nodes || e.v >= num_nodes {
                 return Err(WarpError::OutOfBoundsNode);
+            }
+            if e.u == e.v {
+                return Err(WarpError::InvalidGraph);
             }
             if e.weight > MAX_CSR_WEIGHT {
                 return Err(WarpError::WeightOverflow);
@@ -2071,7 +2077,7 @@ impl CsrSolver {
             match upd.target {
                 EdgeWeightTarget::Edge(eid) => {
                     if eid >= self.graph.num_edges {
-                        return Err(WarpError::OutOfBoundsNode);
+                        return Err(WarpError::InvalidGraph);
                     }
                 }
                 EdgeWeightTarget::Boundary(u) => {
@@ -2324,8 +2330,7 @@ impl CsrSolver {
 
     pub fn solve_weight_and_obs(&mut self, defects: &[NodeId]) -> Result<(u64, u64), WarpError> {
         let _stats = self.run_fresh_solve::<false>(defects)?;
-        let (total_weight, obs_mask) = extract_weight_and_obs(&mut self.arena);
-        Ok((total_weight, obs_mask))
+        extract_weight_and_obs(&mut self.arena)
     }
 
     pub fn solve_weight_and_obs_dense_u8(
@@ -2407,7 +2412,7 @@ impl CsrSolver {
     pub fn extract_current_matched_edges(&mut self) -> Result<Vec<CsrMatchedEdge>, WarpError> {
         self.ensure_arena_matches_graph();
         if !self.has_live_solution {
-            return Err(WarpError::CertificateInvalid);
+            return Err(WarpError::NoLiveSolution);
         }
         let (pairs, _tw, _obs) = extract_matching(&mut self.arena)?;
         let mut out_edges = Vec::with_capacity(pairs.len() * 2);
@@ -2432,7 +2437,7 @@ impl CsrSolver {
         let start_instant = Instant::now();
         self.ensure_arena_matches_graph();
         if !self.has_live_solution {
-            return Err(WarpError::CertificateInvalid);
+            return Err(WarpError::NoLiveSolution);
         }
         self.validate_updates(updates)?;
 
@@ -2852,7 +2857,7 @@ impl CsrSolver {
         updates: &[EdgeWeightUpdate],
     ) -> Result<(u64, u64, CsrWarmStats), WarpError> {
         let wstats = self.run_repair_in_place(updates)?;
-        let (total_weight, obs_mask) = extract_weight_and_obs(&mut self.arena);
+        let (total_weight, obs_mask) = extract_weight_and_obs(&mut self.arena)?;
         Ok((total_weight, obs_mask, wstats))
     }
 
@@ -2899,7 +2904,7 @@ impl CsrSolver {
     ) -> Result<(CsrMatchingSolution, CsrWarmStats, CsrDualCertificate), WarpError> {
         self.ensure_arena_matches_graph();
         if !self.has_live_solution {
-            return Err(WarpError::CertificateInvalid);
+            return Err(WarpError::NoLiveSolution);
         }
         self.validate_defects_match_arena(defects)?;
         self.validate_updates(updates)?;
@@ -3056,7 +3061,7 @@ fn run_fresh_solve_with_arena<const RECORD_TIMING: bool>(
 
     let n_def = defects.len();
     if n_def >= NONE_TREE as usize {
-        return Err(WarpError::OutOfBoundsNode);
+        return Err(WarpError::InvalidGraph);
     }
     let mut stats = CsrSolveStats {
         num_nodes: n_nodes,
@@ -3152,7 +3157,7 @@ fn solve_weight_and_obs_bitpacked_with_arena(
 ) -> Result<(u64, u64), WarpError> {
     extract_bitpacked_defects(graph.num_nodes as usize, packed, scratch)?;
     let _stats = run_fresh_solve_with_arena::<false>(graph, config, arena, scratch)?;
-    Ok(extract_weight_and_obs(arena))
+    extract_weight_and_obs(arena)
 }
 
 #[inline]
@@ -3561,7 +3566,7 @@ fn run_blossom_loop(
 ) -> Result<(), WarpError> {
     while unmatched_trees > 0 {
         let Some((t_u64, is_shrink, payload)) = arena.event_queue.pop_min() else {
-            return Err(WarpError::CertificateInvalid);
+            return Err(WarpError::InfeasibleMatching);
         };
         if t_u64 > i64::MAX as u64 {
             return Err(WarpError::WeightOverflow);
@@ -4760,7 +4765,7 @@ fn leaf_dual_sum_until(arena: &CsrArena, leaf: u32, stop: u32) -> i64 {
     sum
 }
 
-fn extract_weight_and_obs(arena: &mut CsrArena) -> (u64, u64) {
+fn extract_weight_and_obs(arena: &mut CsrArena) -> Result<(u64, u64), WarpError> {
     let n_regions = arena.regions_hot.len();
     arena.unpack_stack.clear();
     let mut total_obs = 0u64;
@@ -4816,8 +4821,8 @@ fn extract_weight_and_obs(arena: &mut CsrArena) -> (u64, u64) {
         }
     }
 
-    debug_assert!(dual_sum >= 0 && (dual_sum & 1) == 0);
-    ((dual_sum / 2) as u64, total_obs)
+    let total_weight = dual_sum_2x_to_weight_u64(dual_sum)?;
+    Ok((total_weight, total_obs))
 }
 
 fn extract_matching(arena: &mut CsrArena) -> Result<(Vec<CsrMatchedPair>, u64, u64), WarpError> {
@@ -4837,8 +4842,7 @@ fn extract_matching(arena: &mut CsrArena) -> Result<(Vec<CsrMatchedPair>, u64, u
         if m == BOUNDARY_SENTINEL {
             let leaf = rc.match_my_leaf;
             let u = NodeId(arena.regions_cold[leaf as usize].leaf_node);
-            let weight = u32::try_from(leaf_dual_sum_until(arena, leaf, NONE_U32) / 2)
-                .map_err(|_| WarpError::WeightOverflow)?;
+            let weight = dual_sum_2x_to_weight_u32(leaf_dual_sum_until(arena, leaf, NONE_U32))?;
             let obs = rc.match_obs;
             pairs.push(CsrMatchedPair {
                 u,
@@ -4858,7 +4862,7 @@ fn extract_matching(arena: &mut CsrArena) -> Result<(Vec<CsrMatchedPair>, u64, u
             let v = NodeId(arena.regions_cold[lv as usize].leaf_node);
             let dual_2x =
                 leaf_dual_sum_until(arena, lu, NONE_U32) + leaf_dual_sum_until(arena, lv, NONE_U32);
-            let weight = u32::try_from(dual_2x / 2).map_err(|_| WarpError::WeightOverflow)?;
+            let weight = dual_sum_2x_to_weight_u32(dual_2x)?;
             let obs = rc.match_obs;
             pairs.push(CsrMatchedPair {
                 u,
@@ -4894,7 +4898,7 @@ fn extract_matching(arena: &mut CsrArena) -> Result<(Vec<CsrMatchedPair>, u64, u
             let u = NodeId(arena.regions_cold[lu as usize].leaf_node);
             let v = NodeId(arena.regions_cold[lv as usize].leaf_node);
             let dual_2x = leaf_dual_sum_until(arena, lu, b) + leaf_dual_sum_until(arena, lv, b);
-            let weight = u32::try_from(dual_2x / 2).map_err(|_| WarpError::WeightOverflow)?;
+            let weight = dual_sum_2x_to_weight_u32(dual_2x)?;
             pairs.push(CsrMatchedPair {
                 u,
                 v: Some(v),
@@ -5113,8 +5117,9 @@ const MAX_OBS_BFS_STATES: usize = 250_000;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ObsBfsOutcome {
     Found,
-    NotFound,
-    LimitExceeded,
+    NoWitness,
+    SearchLimitExceeded,
+    ArithmeticOverflow,
 }
 
 fn extract_pair_edges_with_scratch(
@@ -5400,10 +5405,10 @@ fn run_obs_bfs_phase(
             let next_obs = cur_obs ^ graph.edge_obs[eid as usize];
             if scratch.bfs_seen.insert((y, next_obs)) {
                 if scratch.bfs_states.len() >= MAX_OBS_BFS_STATES {
-                    return ObsBfsOutcome::LimitExceeded;
+                    return ObsBfsOutcome::SearchLimitExceeded;
                 }
                 let Ok(next_idx) = u32::try_from(scratch.bfs_states.len()) else {
-                    return ObsBfsOutcome::LimitExceeded;
+                    return ObsBfsOutcome::ArithmeticOverflow;
                 };
                 scratch.bfs_states.push(ObsBfsState {
                     node: y,
@@ -5455,7 +5460,7 @@ fn run_obs_bfs_phase(
         }
         ObsBfsOutcome::Found
     } else {
-        ObsBfsOutcome::NotFound
+        ObsBfsOutcome::NoWitness
     }
 }
 
@@ -5468,7 +5473,7 @@ fn run_obs_zero_dfs_phase(
     target_u64: u64,
     target_obs: u64,
     mut out: Option<&mut Vec<CsrMatchedEdge>>,
-) -> bool {
+) -> ObsBfsOutcome {
     const MAX_ZERO_DFS_STEPS: usize = 1_000_000;
     let n_nodes = graph.num_nodes as usize;
     scratch.ensure_in_path(n_nodes);
@@ -5485,6 +5490,7 @@ fn run_obs_zero_dfs_phase(
     });
 
     let mut found = false;
+    let mut hit_limit = false;
     let mut is_bnd_goal = false;
     let mut steps = 0usize;
 
@@ -5527,6 +5533,7 @@ fn run_obs_zero_dfs_phase(
         }
 
         if steps >= MAX_ZERO_DFS_STEPS {
+            hit_limit = true;
             break;
         }
 
@@ -5589,7 +5596,13 @@ fn run_obs_zero_dfs_phase(
     for frame in scratch.dfs_frames.drain(..) {
         scratch.in_path[frame.node as usize] = 0;
     }
-    found
+    if found {
+        ObsBfsOutcome::Found
+    } else if hit_limit {
+        ObsBfsOutcome::SearchLimitExceeded
+    } else {
+        ObsBfsOutcome::NoWitness
+    }
 }
 
 fn extract_pair_edges_exact_obs_fallback(
@@ -5692,29 +5705,30 @@ fn extract_pair_edges_exact_obs_fallback(
         return Err(WarpError::CertificateInvalid);
     }
 
-    let found = if !saw_zero_weight_sp_edge {
-        matches!(
-            run_obs_bfs_phase(
-                graph,
-                scratch,
-                u,
-                v_opt,
-                target_u64,
-                target_obs,
-                ObsBfsMode::PositiveOnly,
-                out.as_deref_mut(),
-            ),
-            ObsBfsOutcome::Found
+    let outcome = if !saw_zero_weight_sp_edge {
+        run_obs_bfs_phase(
+            graph,
+            scratch,
+            u,
+            v_opt,
+            target_u64,
+            target_obs,
+            ObsBfsMode::PositiveOnly,
+            out.as_deref_mut(),
         )
     } else {
         scratch.ensure_hops(n_nodes);
         scratch.bfs_queue.clear();
         scratch.hops[u as usize] = 0;
         scratch.bfs_queue.push_back(u);
+        let mut hop_overflow = false;
         while let Some(x) = scratch.bfs_queue.pop_front() {
             let xi = x as usize;
             let dx = u64::from(scratch.dist[xi]);
-            let next_hop = scratch.hops[xi] + 1;
+            let Some(next_hop) = scratch.hops[xi].checked_add(1) else {
+                hop_overflow = true;
+                break;
+            };
             let lo = graph.row_ptr[xi] as usize;
             let hi = graph.row_ptr[xi + 1] as usize;
             for &e in &graph.adj[lo..hi] {
@@ -5732,56 +5746,59 @@ fn extract_pair_edges_exact_obs_fallback(
             }
         }
 
-        let mut phase = run_obs_bfs_phase(
-            graph,
-            scratch,
-            u,
-            v_opt,
-            target_u64,
-            target_obs,
-            ObsBfsMode::StrictHopDag,
-            out.as_deref_mut(),
-        );
-        if phase == ObsBfsOutcome::NotFound {
-            phase = run_obs_bfs_phase(
+        if hop_overflow {
+            ObsBfsOutcome::ArithmeticOverflow
+        } else {
+            let mut phase = run_obs_bfs_phase(
                 graph,
                 scratch,
                 u,
                 v_opt,
                 target_u64,
                 target_obs,
-                ObsBfsMode::ZeroSuffixSimple,
+                ObsBfsMode::StrictHopDag,
                 out.as_deref_mut(),
             );
-        }
-        let mut ok = phase == ObsBfsOutcome::Found;
-        if phase == ObsBfsOutcome::NotFound {
-            ok = run_obs_zero_dfs_phase(
-                graph,
-                scratch,
-                u,
-                v_opt,
-                target_u64,
-                target_obs,
-                out.as_deref_mut(),
-            );
-        }
-        if !ok && phase != ObsBfsOutcome::LimitExceeded {
-            ok = matches!(
-                run_obs_bfs_phase(
+            if phase == ObsBfsOutcome::NoWitness {
+                phase = run_obs_bfs_phase(
                     graph,
                     scratch,
                     u,
                     v_opt,
                     target_u64,
                     target_obs,
-                    ObsBfsMode::UnrestrictedXorCancel,
-                    out,
-                ),
-                ObsBfsOutcome::Found
-            );
+                    ObsBfsMode::ZeroSuffixSimple,
+                    out.as_deref_mut(),
+                );
+            }
+            if phase == ObsBfsOutcome::NoWitness {
+                phase = run_obs_zero_dfs_phase(
+                    graph,
+                    scratch,
+                    u,
+                    v_opt,
+                    target_u64,
+                    target_obs,
+                    out.as_deref_mut(),
+                );
+                if matches!(
+                    phase,
+                    ObsBfsOutcome::NoWitness | ObsBfsOutcome::SearchLimitExceeded
+                ) {
+                    phase = run_obs_bfs_phase(
+                        graph,
+                        scratch,
+                        u,
+                        v_opt,
+                        target_u64,
+                        target_obs,
+                        ObsBfsMode::UnrestrictedXorCancel,
+                        out,
+                    );
+                }
+            }
+            phase
         }
-        ok
     };
 
     if saw_zero_weight_sp_edge {
@@ -5802,10 +5819,11 @@ fn extract_pair_edges_exact_obs_fallback(
     scratch.cancel_edges.clear();
     scratch.dfs_frames.clear();
 
-    if found {
-        Ok(())
-    } else {
-        Err(WarpError::CertificateInvalid)
+    match outcome {
+        ObsBfsOutcome::Found => Ok(()),
+        ObsBfsOutcome::NoWitness => Err(WarpError::CertificateInvalid),
+        ObsBfsOutcome::SearchLimitExceeded => Err(WarpError::SearchLimitExceeded),
+        ObsBfsOutcome::ArithmeticOverflow => Err(WarpError::WeightOverflow),
     }
 }
 
@@ -6975,6 +6993,79 @@ mod tests {
         for d in deg.iter().take(4).skip(1) {
             assert!(*d == 0 || *d == 2);
         }
+    }
+
+    #[test]
+    fn unit_obs_zero_dfs_limit_falls_through_to_unrestricted_xor_cancel() {
+        let diamonds = 22u32;
+        let mut edges = Vec::new();
+        for i in 0..diamonds {
+            let start = i * 3;
+            let top = start + 1;
+            let bot = start + 2;
+            let end = start + 3;
+            edges.push(CsrEdgeInput {
+                u: start,
+                v: top,
+                weight: 0,
+                obs_mask: 0,
+            });
+            edges.push(CsrEdgeInput {
+                u: top,
+                v: end,
+                weight: 0,
+                obs_mask: 0,
+            });
+            edges.push(CsrEdgeInput {
+                u: start,
+                v: bot,
+                weight: 0,
+                obs_mask: 0,
+            });
+            edges.push(CsrEdgeInput {
+                u: bot,
+                v: end,
+                weight: 0,
+                obs_mask: 0,
+            });
+        }
+        let v = diamonds * 3;
+        let a = v + 1;
+        let b = v + 2;
+        edges.push(CsrEdgeInput {
+            u: v,
+            v: a,
+            weight: 0,
+            obs_mask: 0,
+        });
+        edges.push(CsrEdgeInput {
+            u: a,
+            v: b,
+            weight: 0,
+            obs_mask: 1,
+        });
+        edges.push(CsrEdgeInput {
+            u: b,
+            v,
+            weight: 0,
+            obs_mask: 0,
+        });
+        let g = CsrGraph::build(v + 3, &edges, &[]).expect("22-diamond graph");
+        let mut arena = CsrArena::new((v + 3) as usize);
+        let mut out = Vec::new();
+        extract_pair_edges(&g, &mut arena, 0, Some(v), 0, 1, &mut out)
+            .expect("xor-cancel fallback recovers witness after dfs step cap");
+        let mut obs = 0u64;
+        let mut total_w = 0u64;
+        for &me in &out {
+            let CsrMatchedEdge::Edge(eid) = me else {
+                panic!("expected edge");
+            };
+            obs ^= g.edge_obs_mask(eid);
+            total_w += u64::from(g.edge_weight(eid));
+        }
+        assert_eq!(obs, 1);
+        assert_eq!(total_w, 0);
     }
 
     #[test]

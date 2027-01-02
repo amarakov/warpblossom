@@ -4,18 +4,16 @@ use crate::arena::{
 };
 use crate::bucket_queue::{normalize_radix, CircularBucketQueue};
 use crate::grid::{
-    ImplicitGrid, DIR_BOUNDARY, DIR_DOWN, DIR_LEFT, DIR_RIGHT, DIR_UP, MAX_EDGE_EVENT_NODES,
+    weighted_torus_crossing_lazy, ImplicitGrid, WeightedTorusPathFinder, DIR_BOUNDARY, DIR_DOWN,
+    DIR_LEFT, DIR_RIGHT, DIR_UP, MAX_EDGE_EVENT_NODES,
 };
 use crate::prematch::prematch_distance_1;
-use crate::radix_heap::RadixHeap;
 use crate::traits::DualGridMetric;
 use crate::types::{
-    BlossomDualEntry, BlossomId, DualCertificate, GridEdgeWeights, MatchedPair, MatchingSolution,
-    NodeId, SolveStats, SolverConfig, WarpError, WeightMode,
+    dual_sum_2x_to_weight_u32, BlossomDualEntry, BlossomId, DualCertificate, GridEdgeWeights,
+    MatchedPair, MatchingSolution, NodeId, SolveStats, SolverConfig, WarpError, WeightMode,
 };
 use crate::warm_start::WarmArenaSnapshot;
-use std::cmp::Reverse;
-use std::collections::BinaryHeap;
 use std::time::Instant;
 
 #[inline]
@@ -553,7 +551,7 @@ fn solve_serial_typed<const IS_TORUS: bool, const OPEN_BOUNDARY: bool, const UNI
             grid.width(),
             grid.height(),
             if UNIT_WEIGHT { None } else { edge_weights },
-        ))
+        )?)
     } else {
         None
     };
@@ -1811,151 +1809,6 @@ fn leaf_dual_sum_total(arena: &SolverArena, leaf: u32) -> i64 {
     sum
 }
 
-#[allow(clippy::too_many_arguments)]
-fn weighted_torus_crossing(
-    grid: &ImplicitGrid,
-    edge_weights: Option<&GridEdgeWeights>,
-    u: NodeId,
-    v: NodeId,
-    target_weight: u32,
-    dist: &mut Vec<u32>,
-    touched: &mut Vec<u32>,
-    heap: &mut RadixHeap<u32>,
-) -> Result<[bool; 2], WarpError> {
-    let w = grid.width();
-    let h = grid.height();
-    let (uy, ux) = grid.divmod_width(u.0);
-    let row_base = uy * w;
-    let lx = if ux == 0 { w - 1 } else { ux - 1 };
-    let rx = if ux + 1 == w { 0 } else { ux + 1 };
-    let uy_n = if uy == 0 { h - 1 } else { uy - 1 };
-    let dy_n = if uy + 1 == h { 0 } else { uy + 1 };
-    let direct_neighbors = [
-        (row_base + lx, DIR_LEFT, [ux == 0, false]),
-        (row_base + rx, DIR_RIGHT, [ux + 1 == w, false]),
-        (uy_n * w + ux, DIR_UP, [false, uy == 0]),
-        (dy_n * w + ux, DIR_DOWN, [false, uy + 1 == h]),
-    ];
-    for (nx, dir, cross) in direct_neighbors {
-        if nx == v.0 {
-            let ew = (grid.dir_weight_2x_xy::<true, false>(ux, uy, dir, edge_weights) / 2) as u32;
-            if ew == target_weight {
-                return Ok(cross);
-            }
-        }
-    }
-
-    let state_count = (grid.num_nodes() as usize) * 4;
-    let start_s = u.0 << 2;
-    let target_u64 = u64::from(target_weight);
-
-    if target_weight == u32::MAX {
-        let mut dist_u64 = vec![u64::MAX; state_count];
-        let mut heap_u64: BinaryHeap<Reverse<(u64, usize)>> = BinaryHeap::new();
-        let start_idx = start_s as usize;
-        dist_u64[start_idx] = 0;
-        heap_u64.push(Reverse((0, start_idx)));
-        while let Some(Reverse((d_cur, s))) = heap_u64.pop() {
-            if d_cur > dist_u64[s] {
-                continue;
-            }
-            if d_cur > target_u64 {
-                break;
-            }
-            let node = (s >> 2) as u32;
-            let parity = (s & 3) as u8;
-            if node == v.0 && d_cur == target_u64 {
-                return Ok([(parity & 1) != 0, (parity & 2) != 0]);
-            }
-            let (y, x) = grid.divmod_width(node);
-            let rb = y * w;
-            let lx = if x == 0 { w - 1 } else { x - 1 };
-            let rx = if x + 1 == w { 0 } else { x + 1 };
-            let uyn = if y == 0 { h - 1 } else { y - 1 };
-            let dyn_ = if y + 1 == h { 0 } else { y + 1 };
-            let neighbors = [
-                (rb + lx, DIR_LEFT, u8::from(x == 0)),
-                (rb + rx, DIR_RIGHT, u8::from(x + 1 == w)),
-                (uyn * w + x, DIR_UP, if y == 0 { 2u8 } else { 0u8 }),
-                (dyn_ * w + x, DIR_DOWN, if y + 1 == h { 2u8 } else { 0u8 }),
-            ];
-            for (nx, dir, p_flip) in neighbors {
-                let ew = (grid.dir_weight_2x_xy::<true, false>(x, y, dir, edge_weights) / 2) as u32;
-                let nd = d_cur.saturating_add(u64::from(ew));
-                if nd <= target_u64 {
-                    let ns = ((nx as usize) << 2) | usize::from(parity ^ p_flip);
-                    if nd < dist_u64[ns] {
-                        dist_u64[ns] = nd;
-                        heap_u64.push(Reverse((nd, ns)));
-                    }
-                }
-            }
-        }
-        return Err(WarpError::CertificateInvalid);
-    }
-
-    if dist.is_empty() {
-        dist.resize(state_count, u32::MAX);
-    }
-    heap.clear();
-    touched.clear();
-    dist[start_s as usize] = 0;
-    touched.push(start_s);
-    heap.push(0, start_s);
-
-    let mut found: Option<[bool; 2]> = None;
-    while let Some((d_cur, s)) = heap.pop_min() {
-        let si = s as usize;
-        if d_cur > dist[si] {
-            continue;
-        }
-        if u64::from(d_cur) > target_u64 {
-            break;
-        }
-        let node = s >> 2;
-        let parity = (s & 3) as u8;
-        if node == v.0 && d_cur == target_weight {
-            found = Some([(parity & 1) != 0, (parity & 2) != 0]);
-            break;
-        }
-        let (y, x) = grid.divmod_width(node);
-        let rb = y * w;
-        let lx = if x == 0 { w - 1 } else { x - 1 };
-        let rx = if x + 1 == w { 0 } else { x + 1 };
-        let uyn = if y == 0 { h - 1 } else { y - 1 };
-        let dyn_ = if y + 1 == h { 0 } else { y + 1 };
-        let neighbors = [
-            (rb + lx, DIR_LEFT, u8::from(x == 0)),
-            (rb + rx, DIR_RIGHT, u8::from(x + 1 == w)),
-            (uyn * w + x, DIR_UP, if y == 0 { 2u8 } else { 0u8 }),
-            (dyn_ * w + x, DIR_DOWN, if y + 1 == h { 2u8 } else { 0u8 }),
-        ];
-        for (nx, dir, p_flip) in neighbors {
-            let ew = (grid.dir_weight_2x_xy::<true, false>(x, y, dir, edge_weights) / 2) as u32;
-            let nd_u64 = u64::from(d_cur) + u64::from(ew);
-            if nd_u64 <= target_u64 && nd_u64 < u64::from(u32::MAX) {
-                let ns = (nx << 2) | u32::from(parity ^ p_flip);
-                let nsi = ns as usize;
-                let nd = nd_u64 as u32;
-                if nd < dist[nsi] {
-                    if dist[nsi] == u32::MAX {
-                        touched.push(ns);
-                    }
-                    dist[nsi] = nd;
-                    heap.push(nd, ns);
-                }
-            }
-        }
-    }
-
-    for &t in touched.iter() {
-        dist[t as usize] = u32::MAX;
-    }
-    touched.clear();
-    heap.clear();
-    found.ok_or(WarpError::CertificateInvalid)
-}
-
 #[allow(clippy::type_complexity)]
 fn extract_matching<const IS_TORUS: bool, const UNIT_WEIGHT: bool>(
     grid: &ImplicitGrid,
@@ -1966,9 +1819,12 @@ fn extract_matching<const IS_TORUS: bool, const UNIT_WEIGHT: bool>(
     let mut pairs = Vec::with_capacity((arena.num_defects as usize).div_ceil(2));
     let mut unpack_stack: Vec<u32> = Vec::new();
     let mut anc_scratch: Vec<u32> = Vec::new();
-    let mut torus_dist: Vec<u32> = Vec::new();
-    let mut torus_touched: Vec<u32> = Vec::new();
-    let mut torus_heap: RadixHeap<u32> = RadixHeap::new();
+    let mut torus_finder: Option<WeightedTorusPathFinder> = None;
+    let torus_ew = if IS_TORUS && !UNIT_WEIGHT {
+        Some(edge_weights.ok_or(WarpError::WeightLengthMismatch)?)
+    } else {
+        None
+    };
     let mut total_weight = 0u64;
     let mut winding = [false, false];
 
@@ -1983,11 +1839,7 @@ fn extract_matching<const IS_TORUS: bool, const UNIT_WEIGHT: bool>(
             let weight = if UNIT_WEIGHT {
                 grid.boundary_distance(u.0)
             } else {
-                let w_2x = leaf_dual_sum_total(arena, leaf);
-                if w_2x < 0 || (w_2x & 1) != 0 {
-                    return Err(WarpError::CertificateInvalid);
-                }
-                u32::try_from(w_2x / 2).map_err(|_| WarpError::WeightOverflow)?
+                dual_sum_2x_to_weight_u32(leaf_dual_sum_total(arena, leaf))?
             };
             pairs.push(MatchedPair {
                 u,
@@ -2005,22 +1857,14 @@ fn extract_matching<const IS_TORUS: bool, const UNIT_WEIGHT: bool>(
             let (weight, crossing) = if UNIT_WEIGHT {
                 grid.manhattan_distance(u, v)
             } else {
-                let w_2x = leaf_dual_sum_below_lca(arena, lu, lv, &mut anc_scratch);
-                if w_2x < 0 || (w_2x & 1) != 0 {
-                    return Err(WarpError::CertificateInvalid);
-                }
-                let w = u32::try_from(w_2x / 2).map_err(|_| WarpError::WeightOverflow)?;
-                let c = if IS_TORUS {
-                    weighted_torus_crossing(
-                        grid,
-                        edge_weights,
-                        u,
-                        v,
-                        w,
-                        &mut torus_dist,
-                        &mut torus_touched,
-                        &mut torus_heap,
-                    )?
+                let w = dual_sum_2x_to_weight_u32(leaf_dual_sum_below_lca(
+                    arena,
+                    lu,
+                    lv,
+                    &mut anc_scratch,
+                ))?;
+                let c = if let Some(ew) = torus_ew {
+                    weighted_torus_crossing_lazy(grid, ew, &mut torus_finder, u, v, w)?
                 } else {
                     [false, false]
                 };
@@ -2060,22 +1904,14 @@ fn extract_matching<const IS_TORUS: bool, const UNIT_WEIGHT: bool>(
             let (weight, crossing) = if UNIT_WEIGHT {
                 grid.manhattan_distance(u, v)
             } else {
-                let w_2x = leaf_dual_sum_below_lca(arena, lu, lv, &mut anc_scratch);
-                if w_2x < 0 || (w_2x & 1) != 0 {
-                    return Err(WarpError::CertificateInvalid);
-                }
-                let w = u32::try_from(w_2x / 2).map_err(|_| WarpError::WeightOverflow)?;
-                let c = if IS_TORUS {
-                    weighted_torus_crossing(
-                        grid,
-                        edge_weights,
-                        u,
-                        v,
-                        w,
-                        &mut torus_dist,
-                        &mut torus_touched,
-                        &mut torus_heap,
-                    )?
+                let w = dual_sum_2x_to_weight_u32(leaf_dual_sum_below_lca(
+                    arena,
+                    lu,
+                    lv,
+                    &mut anc_scratch,
+                ))?;
+                let c = if let Some(ew) = torus_ew {
+                    weighted_torus_crossing_lazy(grid, ew, &mut torus_finder, u, v, w)?
                 } else {
                     [false, false]
                 };

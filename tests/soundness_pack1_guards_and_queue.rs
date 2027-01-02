@@ -208,7 +208,7 @@ fn chained_torus_window_warm_preserves_nonzero_placement_and_retention() {
     assert_eq!(warm0.placement(), Some(WindowPlacement::from_origin(w, h, 0, 0)));
 
     let p1 = WindowPlacement::from_origin(w, h, 5, 7);
-    let defects1 = shift_torus_defects(&defects0, w, h, 0, 0, p1.origin_x, p1.origin_y);
+    let defects1 = shift_torus_defects(&defects0, w, h, 0, 0, p1.origin_x(), p1.origin_y());
     let (sol1, warm1, cert1) = solver
         .re_solve_window_with_certificate(&warm0, p1, &defects1, None)
         .expect("shift 1");
@@ -225,10 +225,10 @@ fn chained_torus_window_warm_preserves_nonzero_placement_and_retention() {
         &defects1,
         w,
         h,
-        p1.origin_x,
-        p1.origin_y,
-        p2.origin_x,
-        p2.origin_y,
+        p1.origin_x(),
+        p1.origin_y(),
+        p2.origin_x(),
+        p2.origin_y(),
     );
     let (sol2, warm2, cert2) = solver
         .re_solve_window_with_certificate(&warm1, p2, &defects2, None)
@@ -246,34 +246,13 @@ fn chained_torus_window_warm_preserves_nonzero_placement_and_retention() {
         solver.re_solve_window(&bad_dims, p2, &defects2, None).unwrap_err(),
         WarpError::TopologyMismatch
     );
-    let bad_origin = warm1.clone().with_placement(WindowPlacement {
-        torus_width: w,
-        torus_height: h,
-        origin_x: w,
-        origin_y: 0,
-    });
     assert_eq!(
-        solver.re_solve_window(&bad_origin, p2, &defects2, None).unwrap_err(),
-        WarpError::TopologyMismatch
+        WindowPlacement::try_new(0, h, 0, 0),
+        Err(WarpError::InvalidDimensions)
     );
-    let bad_new_origin = WindowPlacement {
-        torus_width: w,
-        torus_height: h,
-        origin_x: w,
-        origin_y: 0,
-    };
-    assert_eq!(
-        solver
-            .re_solve_window(&warm1, bad_new_origin, &defects2, None)
-            .unwrap_err(),
-        WarpError::TopologyMismatch
-    );
-    assert_eq!(
-        solver
-            .re_solve_incremental(&bad_origin, &defects2, None)
-            .unwrap_err(),
-        WarpError::TopologyMismatch
-    );
+    let normalized = WindowPlacement::try_new(w, h, w, 0).expect("normalized");
+    assert_eq!(normalized.origin_x(), 0);
+    assert_eq!(normalized.origin_y(), 0);
 
     let planar_topo = Topology::PlanarGrid2D {
         width: 8,
@@ -285,13 +264,10 @@ fn chained_torus_window_warm_preserves_nonzero_placement_and_retention() {
     let (_, planar_warm) = planar_solver
         .solve_with_warm_state(&[NodeId(0), NodeId(1)], None)
         .expect("planar seed");
-    let bad_planar_old = planar_warm.clone().with_placement(WindowPlacement {
-        torus_width: 12,
-        torus_height: 12,
-        origin_x: 12,
-        origin_y: 0,
-    });
-    let good_planar_new = WindowPlacement::from_origin(12, 12, 0, 0);
+    let bad_planar_old = planar_warm
+        .clone()
+        .with_placement(WindowPlacement::from_origin(12, 12, 0, 0));
+    let good_planar_new = WindowPlacement::from_origin(16, 12, 0, 0);
     assert_eq!(
         planar_solver
             .re_solve_window(&bad_planar_old, good_planar_new, &[NodeId(0), NodeId(1)], None)

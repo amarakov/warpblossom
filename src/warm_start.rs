@@ -253,7 +253,7 @@ impl WarmArenaSnapshot {
         width: u32,
         height: u32,
         edge_weights: Option<&GridEdgeWeights>,
-    ) -> Self {
+    ) -> Result<Self, WarpError> {
         let n_nodes = arena.num_nodes;
         let has_blossoms = arena.state.len() > (arena.num_defects as usize);
         let frozen_excess = if !has_blossoms {
@@ -273,7 +273,7 @@ impl WarmArenaSnapshot {
                 let own = arena.owner[v];
                 if own != NONE_U32 {
                     let diff = i64::from(arena.frozen_excess[v]) - uf_offset[own as usize];
-                    *slot = i32::try_from(diff).expect("warm snapshot frozen excess fits in i32");
+                    *slot = i32::try_from(diff).map_err(|_| WarpError::WeightOverflow)?;
                 }
             }
             drop(uf_offset);
@@ -299,7 +299,7 @@ impl WarmArenaSnapshot {
                 leaf_node.push(ln);
             }
         }
-        Self {
+        Ok(Self {
             width,
             height,
             num_defects: arena.num_defects,
@@ -318,7 +318,7 @@ impl WarmArenaSnapshot {
             blossom_children_pool: arena.blossom_children_pool.clone(),
             blossom_edges_pool: arena.blossom_edges_pool.clone(),
             edge_weights: edge_weights.cloned(),
-        }
+        })
     }
 }
 
@@ -607,25 +607,25 @@ fn build_axis_tables(
     let new_open = new_topo.has_open_boundary();
 
     let (old_x_to_new_x, new_x_to_old_x, mut old_x_seam_dirty) = build_axis_1d(
-        new_placement.torus_width,
+        new_placement.torus_width(),
         old_w,
-        old_placement.origin_x,
+        old_placement.origin_x(),
         old_is_torus,
         old_open,
         new_w,
-        new_placement.origin_x,
+        new_placement.origin_x(),
         new_is_torus,
         new_open,
     );
 
     let (old_y_to_new_y, new_y_to_old_y, mut old_y_seam_dirty) = build_axis_1d(
-        new_placement.torus_height,
+        new_placement.torus_height(),
         old_h,
-        old_placement.origin_y,
+        old_placement.origin_y(),
         old_is_torus,
         old_open,
         new_h,
-        new_placement.origin_y,
+        new_placement.origin_y(),
         new_is_torus,
         new_open,
     );
@@ -865,6 +865,26 @@ fn find_cut_bucket(coord: u32, cuts: &[u32]) -> usize {
     lo
 }
 
+fn validate_seam_shift(
+    old_dims: (u32, u32),
+    n_new_nodes: u32,
+    shift: &SeamShift,
+) -> Result<(), WarpError> {
+    let axis_limit = match shift.axis {
+        SeamAxis::VerticalX => old_dims.0,
+        SeamAxis::HorizontalY => old_dims.1,
+    };
+    if shift.old_seam_index >= axis_limit || shift.new_seam_index >= axis_limit {
+        return Err(WarpError::OutOfBoundsNode);
+    }
+    for &node in &shift.dirty_nodes {
+        if node.0 >= n_new_nodes {
+            return Err(WarpError::OutOfBoundsNode);
+        }
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn solve_incremental_warm(
     grid: &ImplicitGrid,
@@ -885,21 +905,24 @@ pub(crate) fn solve_incremental_warm(
     if old_dims != new_dims {
         return Err(WarpError::TopologyMismatch);
     }
+    if let Some(sh) = shift {
+        validate_seam_shift(old_dims, grid.num_nodes(), sh)?;
+    }
     let placement = warm_state
         .placement
         .unwrap_or_else(|| WindowPlacement::from_origin(new_dims.0, new_dims.1, 0, 0));
-    if placement.torus_width == 0
-        || placement.torus_height == 0
-        || new_dims.0 > placement.torus_width
-        || new_dims.1 > placement.torus_height
-        || placement.origin_x >= placement.torus_width
-        || placement.origin_y >= placement.torus_height
+    if placement.torus_width() == 0
+        || placement.torus_height() == 0
+        || new_dims.0 > placement.torus_width()
+        || new_dims.1 > placement.torus_height()
+        || placement.origin_x() >= placement.torus_width()
+        || placement.origin_y() >= placement.torus_height()
     {
         return Err(WarpError::TopologyMismatch);
     }
     if (matches!(warm_state.topology, Topology::TorusGrid2D { .. })
         || matches!(grid.topology(), Topology::TorusGrid2D { .. }))
-        && (placement.torus_width != new_dims.0 || placement.torus_height != new_dims.1)
+        && (placement.torus_width() != new_dims.0 || placement.torus_height() != new_dims.1)
     {
         return Err(WarpError::TopologyMismatch);
     }
@@ -937,47 +960,47 @@ pub(crate) fn solve_window_warm(
         return Err(WarpError::TopologyMismatch);
     }
     let (new_w, new_h) = grid.topology().dimensions();
-    if new_placement.torus_width == 0
-        || new_placement.torus_height == 0
-        || new_w > new_placement.torus_width
-        || new_h > new_placement.torus_height
-        || new_placement.origin_x >= new_placement.torus_width
-        || new_placement.origin_y >= new_placement.torus_height
+    if new_placement.torus_width() == 0
+        || new_placement.torus_height() == 0
+        || new_w > new_placement.torus_width()
+        || new_h > new_placement.torus_height()
+        || new_placement.origin_x() >= new_placement.torus_width()
+        || new_placement.origin_y() >= new_placement.torus_height()
     {
         return Err(WarpError::TopologyMismatch);
     }
     if matches!(grid.topology(), Topology::TorusGrid2D { .. })
-        && (new_placement.torus_width != new_w || new_placement.torus_height != new_h)
+        && (new_placement.torus_width() != new_w || new_placement.torus_height() != new_h)
     {
         return Err(WarpError::TopologyMismatch);
     }
 
     let old_placement = match (warm_state.topology, warm_state.placement) {
         (Topology::TorusGrid2D { width, height }, Some(p)) => {
-            if width != new_placement.torus_width
-                || height != new_placement.torus_height
-                || p.torus_width != width
-                || p.torus_height != height
-                || p.origin_x >= width
-                || p.origin_y >= height
+            if width != new_placement.torus_width()
+                || height != new_placement.torus_height()
+                || p.torus_width() != width
+                || p.torus_height() != height
+                || p.origin_x() >= width
+                || p.origin_y() >= height
             {
                 return Err(WarpError::TopologyMismatch);
             }
             p
         }
         (Topology::TorusGrid2D { width, height }, None) => {
-            if width != new_placement.torus_width || height != new_placement.torus_height {
+            if width != new_placement.torus_width() || height != new_placement.torus_height() {
                 return Err(WarpError::TopologyMismatch);
             }
             WindowPlacement::from_origin(width, height, 0, 0)
         }
         (Topology::PlanarGrid2D { width, height, .. }, Some(p)) => {
-            if p.torus_width != new_placement.torus_width
-                || p.torus_height != new_placement.torus_height
-                || width > p.torus_width
-                || height > p.torus_height
-                || p.origin_x >= p.torus_width
-                || p.origin_y >= p.torus_height
+            if p.torus_width() != new_placement.torus_width()
+                || p.torus_height() != new_placement.torus_height()
+                || width > p.torus_width()
+                || height > p.torus_height()
+                || p.origin_x() >= p.torus_width()
+                || p.origin_y() >= p.torus_height()
             {
                 return Err(WarpError::TopologyMismatch);
             }
@@ -1019,12 +1042,15 @@ fn solve_mapped_warm(
     build_certificate: bool,
     thread_pool: Option<&rayon::ThreadPool>,
 ) -> Result<(MatchingSolution, WarmState, Option<DualCertificate>), WarpError> {
-    if old_placement.torus_width == 0
-        || old_placement.torus_height == 0
-        || new_placement.torus_width == 0
-        || new_placement.torus_height == 0
+    if old_placement.torus_width() == 0
+        || old_placement.torus_height() == 0
+        || new_placement.torus_width() == 0
+        || new_placement.torus_height() == 0
     {
         return Err(WarpError::TopologyMismatch);
+    }
+    if let Some(sh) = shift {
+        validate_seam_shift(warm_state.topology.dimensions(), grid.num_nodes(), sh)?;
     }
     grid.validate_edge_weights(weight_mode, new_edge_weights)?;
     let is_torus = grid.is_torus();
@@ -1733,7 +1759,8 @@ fn solve_mapped_warm_typed<
         )
     };
 
-    let (arena, retained_pairs, dissolved_pairs, retained_defects, released_defects) = arena;
+    let (mut arena, retained_pairs, dissolved_pairs, retained_defects, released_defects) = arena;
+    arena.finalize_radius_offsets()?;
 
     let (pairs, total_weight, homology_winding) =
         extract_matching_tiled::<IS_TORUS, UNIT_WEIGHT>(grid, &arena, new_edge_weights)?;
@@ -3726,12 +3753,7 @@ mod tests {
         assert!(t_same.identity_coords);
         assert!(t_same.no_seam_dirty);
 
-        let p_wrapped = WindowPlacement {
-            torus_width: 32,
-            torus_height: 24,
-            origin_x: 32,
-            origin_y: 24,
-        };
+        let p_wrapped = WindowPlacement::from_origin(32, 24, 32, 24);
         let t_wrapped = build_axis_tables(torus, torus, p_wrapped, p0, None);
         assert!(t_wrapped.identity_coords);
         assert!(t_wrapped.no_seam_dirty);
@@ -3777,33 +3799,11 @@ mod tests {
         let (_, warm) = solver
             .solve_with_warm_state(&[NodeId(0), NodeId(1)], None)
             .expect("warm");
-        let bad_zero = warm.clone().with_placement(WindowPlacement {
-            torus_width: 0,
-            torus_height: 24,
-            origin_x: 0,
-            origin_y: 0,
-        });
         assert_eq!(
-            solve_incremental_warm(
-                &grid,
-                WeightMode::UnitWeight,
-                &cfg,
-                &bad_zero,
-                None,
-                &[NodeId(0), NodeId(1)],
-                None,
-                false,
-                None,
-            )
-            .unwrap_err(),
-            WarpError::TopologyMismatch
+            WindowPlacement::try_new(0, 24, 0, 0),
+            Err(WarpError::InvalidDimensions)
         );
-        let bad_mismatch = warm.with_placement(WindowPlacement {
-            torus_width: 64,
-            torus_height: 24,
-            origin_x: 0,
-            origin_y: 0,
-        });
+        let bad_mismatch = warm.with_placement(WindowPlacement::from_origin(64, 24, 0, 0));
         assert_eq!(
             solve_incremental_warm(
                 &grid,
@@ -4100,5 +4100,19 @@ mod tests {
         assert!(snap.is_blossom(2));
         assert!(!snap.is_leaf(3));
         assert!(!snap.is_blossom(3));
+    }
+
+    #[test]
+    fn from_solver_arena_returns_weight_overflow_instead_of_panicking() {
+        let mut arena = SolverArena::new(4, 16);
+        let r0 = arena.push_region(0, STATE_FROZEN, i32::MAX, 0, NONE_U32);
+        let _r1 = arena.push_region(1, STATE_FROZEN, 0, 1, NONE_U32);
+        let _b = arena.push_region(NONE_U32, STATE_FROZEN, 0, NONE_U32, NONE_U32);
+        arena.num_defects = 2;
+        arena.parent_blossom[r0 as usize] = 2;
+        arena.owner[0] = r0;
+        arena.frozen_excess[0] = i32::MIN;
+        let res = WarmArenaSnapshot::from_solver_arena(&arena, 4, 1, None);
+        assert_eq!(res.unwrap_err(), WarpError::WeightOverflow);
     }
 }
