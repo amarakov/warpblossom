@@ -3,7 +3,8 @@ use crate::grid::{ImplicitGrid, DIR_BOUNDARY, DIR_DOWN, DIR_LEFT, DIR_RIGHT, DIR
 use crate::radix_heap::RadixHeap;
 use crate::traits::DualGridMetric;
 use crate::types::{
-    DualCertificate, GridEdgeWeights, MatchingSolution, NodeId, WarpError, WeightMode,
+    BlossomDualEntry, BlossomId, DualCertificate, GridEdgeWeights, MatchingSolution, NodeId,
+    WarpError, WeightMode,
 };
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
@@ -11,6 +12,406 @@ use std::collections::{BinaryHeap, HashMap};
 const BUCKET_MAX_EXCESS: i32 = 256;
 const BUCKET_SHRINK_THRESHOLD: usize = 4096;
 const BUCKET_SHRINK_TARGET: usize = 1024;
+const UNRESOLVED_ACTIVE: u32 = u32::MAX - 1;
+
+pub(crate) fn finalize_laminar_blossom_duals<P, I>(
+    n_regions: usize,
+    bidx_of: &[u32],
+    blossom_duals: &mut [BlossomDualEntry],
+    parent_of: P,
+    defect_leaves: I,
+) where
+    P: Fn(u32) -> u32,
+    I: IntoIterator<Item = (u32, u32)>,
+{
+    if blossom_duals.is_empty() {
+        return;
+    }
+    let mut nearest_active = vec![UNRESOLVED_ACTIVE; n_regions];
+    for r in 0..n_regions {
+        let bi = bidx_of[r];
+        if bi != NONE_U32 {
+            nearest_active[r] = bi;
+        }
+    }
+    let mut stack: Vec<u32> = Vec::new();
+    let resolve = |start: u32,
+                   nearest_active: &mut [u32],
+                   stack: &mut Vec<u32>|
+     -> u32 {
+        let mut cur = start;
+        while cur != NONE_U32 && nearest_active[cur as usize] == UNRESOLVED_ACTIVE {
+            stack.push(cur);
+            cur = parent_of(cur);
+        }
+        let ans = if cur == NONE_U32 {
+            NONE_U32
+        } else {
+            nearest_active[cur as usize]
+        };
+        while let Some(node) = stack.pop() {
+            nearest_active[node as usize] = ans;
+        }
+        ans
+    };
+
+    for bi in 0..blossom_duals.len() {
+        let r = blossom_duals[bi].blossom_id.0;
+        let p = parent_of(r);
+        let p_bidx = resolve(p, &mut nearest_active, &mut stack);
+        blossom_duals[bi].parent = if p_bidx == NONE_U32 {
+            BlossomId::NONE
+        } else {
+            blossom_duals[p_bidx as usize].blossom_id
+        };
+    }
+
+    for (r, leaf_node) in defect_leaves {
+        let p = parent_of(r);
+        let owner_bidx = resolve(p, &mut nearest_active, &mut stack);
+        if owner_bidx != NONE_U32 {
+            blossom_duals[owner_bidx as usize]
+                .direct_member_nodes
+                .push(NodeId(leaf_node));
+        }
+    }
+}
+
+pub(crate) struct ValidatedBlossomForest {
+    pub(crate) b_parent: Vec<u32>,
+    pub(crate) b_depth: Vec<u32>,
+    pub(crate) deepest_blossom: Vec<u32>,
+    pub(crate) b_prefix_z: Vec<i64>,
+    pub(crate) hld_head: Vec<u32>,
+    pub(crate) child_off: Vec<u32>,
+    pub(crate) child_list: Vec<u32>,
+    pub(crate) b_order: Vec<u32>,
+}
+
+impl ValidatedBlossomForest {
+    pub(crate) fn build(
+        n_nodes: usize,
+        n_def: usize,
+        defect_idx: &[u32],
+        blossom_duals: &[BlossomDualEntry],
+        check_i32_z: bool,
+    ) -> Result<Self, WarpError> {
+        let n_blossoms = blossom_duals.len();
+        if n_def.saturating_add(n_blossoms) >= (u32::MAX as usize) {
+            return Err(WarpError::CertificateInvalid);
+        }
+        if n_blossoms == 0 {
+            return Ok(Self {
+                b_parent: Vec::new(),
+                b_depth: Vec::new(),
+                deepest_blossom: Vec::new(),
+                b_prefix_z: Vec::new(),
+                hld_head: Vec::new(),
+                child_off: Vec::new(),
+                child_list: Vec::new(),
+                b_order: Vec::new(),
+            });
+        }
+
+        let mut id_to_bidx: HashMap<u32, usize> = HashMap::with_capacity(n_blossoms);
+        for (i, b) in blossom_duals.iter().enumerate() {
+            if b.blossom_id.is_none() || id_to_bidx.insert(b.blossom_id.0, i).is_some() {
+                return Err(WarpError::CertificateInvalid);
+            }
+            if check_i32_z && i32::try_from(b.z_2x).is_err() {
+                return Err(WarpError::CertificateInvalid);
+            }
+        }
+
+        let mut b_parent = vec![NONE_U32; n_blossoms];
+        for (i, b) in blossom_duals.iter().enumerate() {
+            if !b.parent.is_none() {
+                let Some(&pidx) = id_to_bidx.get(&b.parent.0) else {
+                    return Err(WarpError::CertificateInvalid);
+                };
+                if pidx == i {
+                    return Err(WarpError::CertificateInvalid);
+                }
+                b_parent[i] = pidx as u32;
+            }
+        }
+        drop(id_to_bidx);
+
+        let mut b_depth = vec![0u32; n_blossoms];
+        let mut chain: Vec<usize> = Vec::new();
+        for i in 0..n_blossoms {
+            let mut cur = i;
+            let mut steps = 0usize;
+            while b_depth[cur] == 0 {
+                steps += 1;
+                if steps > n_blossoms {
+                    return Err(WarpError::CertificateInvalid);
+                }
+                let p = b_parent[cur];
+                if p == NONE_U32 {
+                    b_depth[cur] = 1;
+                    break;
+                }
+                cur = p as usize;
+            }
+            chain.clear();
+            let mut walk = i;
+            while b_depth[walk] == 0 {
+                chain.push(walk);
+                walk = b_parent[walk] as usize;
+            }
+            let mut d = b_depth[walk];
+            while let Some(node) = chain.pop() {
+                d += 1;
+                b_depth[node] = d;
+            }
+        }
+        drop(chain);
+
+        let mut deepest_blossom = vec![NONE_U32; n_def];
+        for (bi, b) in blossom_duals.iter().enumerate() {
+            for &node in &b.direct_member_nodes {
+                let ni = node.0 as usize;
+                if ni >= n_nodes || defect_idx[ni] == 0 {
+                    return Err(WarpError::CertificateInvalid);
+                }
+                let di = (defect_idx[ni] - 1) as usize;
+                if deepest_blossom[di] != NONE_U32 {
+                    return Err(WarpError::CertificateInvalid);
+                }
+                deepest_blossom[di] = bi as u32;
+            }
+        }
+
+        let mut child_off = vec![0u32; n_blossoms + 1];
+        let mut b_roots: Vec<usize> = Vec::new();
+        for &db in &deepest_blossom {
+            if db != NONE_U32 {
+                child_off[(db as usize) + 1] += 1;
+            }
+        }
+        for (i, &p) in b_parent.iter().enumerate() {
+            if p == NONE_U32 {
+                b_roots.push(i);
+            } else {
+                child_off[(p as usize) + 1] += 1;
+            }
+        }
+        for i in 0..n_blossoms {
+            child_off[i + 1] += child_off[i];
+        }
+        let mut child_list = vec![0u32; child_off[n_blossoms] as usize];
+        let mut child_cur = child_off[..n_blossoms].to_vec();
+        for (di, &db) in deepest_blossom.iter().enumerate() {
+            if db != NONE_U32 {
+                let bi = db as usize;
+                let pos = child_cur[bi] as usize;
+                child_list[pos] = di as u32;
+                child_cur[bi] = (pos + 1) as u32;
+            }
+        }
+        for (bi, &p) in b_parent.iter().enumerate() {
+            if p != NONE_U32 {
+                let pi = p as usize;
+                let pos = child_cur[pi] as usize;
+                child_list[pos] = (n_def + bi) as u32;
+                child_cur[pi] = (pos + 1) as u32;
+            }
+        }
+        drop(child_cur);
+
+        let mut b_prefix_z = vec![0i64; n_blossoms];
+        let mut sub_size = vec![1u32; n_blossoms];
+        let mut subtree_defects = vec![0u64; n_blossoms];
+        let mut heavy_child = vec![NONE_U32; n_blossoms];
+        let mut b_order: Vec<u32> = Vec::with_capacity(n_blossoms);
+        let mut dfs_stack: Vec<(usize, bool)> = Vec::with_capacity(n_blossoms * 2);
+        for &root in &b_roots {
+            b_prefix_z[root] = i64::from(blossom_duals[root].z_2x);
+            dfs_stack.push((root, false));
+            while let Some((node, exiting)) = dfs_stack.pop() {
+                let c_lo = child_off[node] as usize;
+                let c_hi = child_off[node + 1] as usize;
+                if exiting {
+                    let mut best_c = NONE_U32;
+                    let mut best_sz = 0u32;
+                    let mut sz = 1u32;
+                    let mut def_cnt = 0u64;
+                    for &child_u32 in &child_list[c_lo..c_hi] {
+                        let cu = child_u32 as usize;
+                        if cu < n_def {
+                            def_cnt += 1;
+                        } else {
+                            let cbi = cu - n_def;
+                            let csz = sub_size[cbi];
+                            sz += csz;
+                            def_cnt += subtree_defects[cbi];
+                            if csz > best_sz {
+                                best_sz = csz;
+                                best_c = cbi as u32;
+                            }
+                        }
+                    }
+                    if def_cnt < 3 || (def_cnt & 1) == 0 {
+                        return Err(WarpError::CertificateInvalid);
+                    }
+                    sub_size[node] = sz;
+                    subtree_defects[node] = def_cnt;
+                    heavy_child[node] = best_c;
+                    b_order.push(node as u32);
+                } else {
+                    dfs_stack.push((node, true));
+                    let node_z = b_prefix_z[node];
+                    for &child_u32 in &child_list[c_lo..c_hi] {
+                        let cu = child_u32 as usize;
+                        if cu >= n_def {
+                            let cbi = cu - n_def;
+                            b_prefix_z[cbi] = node_z
+                                .checked_add(i64::from(blossom_duals[cbi].z_2x))
+                                .ok_or(WarpError::WeightOverflow)?;
+                            dfs_stack.push((cbi, false));
+                        }
+                    }
+                }
+            }
+        }
+        drop(sub_size);
+        drop(subtree_defects);
+        drop(dfs_stack);
+
+        let mut hld_head = vec![NONE_U32; n_blossoms];
+        let mut hld_stack: Vec<(usize, u32)> = Vec::with_capacity(n_blossoms);
+        for &root in &b_roots {
+            hld_stack.push((root, root as u32));
+            while let Some((node, head)) = hld_stack.pop() {
+                hld_head[node] = head;
+                let hc = heavy_child[node];
+                let c_lo = child_off[node] as usize;
+                let c_hi = child_off[node + 1] as usize;
+                for &child_u32 in &child_list[c_lo..c_hi] {
+                    let cu = child_u32 as usize;
+                    if cu >= n_def {
+                        let cbi = cu - n_def;
+                        let child_head = if (cbi as u32) == hc {
+                            head
+                        } else {
+                            cbi as u32
+                        };
+                        hld_stack.push((cbi, child_head));
+                    }
+                }
+            }
+        }
+        drop(hld_stack);
+        drop(heavy_child);
+        drop(b_roots);
+
+        Ok(Self {
+            b_parent,
+            b_depth,
+            deepest_blossom,
+            b_prefix_z,
+            hld_head,
+            child_off,
+            child_list,
+            b_order,
+        })
+    }
+
+    #[inline]
+    pub(crate) fn dual_objective_2x(
+        defects: &[NodeId],
+        node_duals_2x: &[i32],
+        blossom_duals: &[BlossomDualEntry],
+    ) -> Result<i64, WarpError> {
+        let mut dual_sum = 0i64;
+        for &d in defects {
+            dual_sum = dual_sum
+                .checked_add(i64::from(node_duals_2x[d.0 as usize]))
+                .ok_or(WarpError::WeightOverflow)?;
+        }
+        for b in blossom_duals {
+            dual_sum = dual_sum
+                .checked_add(i64::from(b.z_2x))
+                .ok_or(WarpError::WeightOverflow)?;
+        }
+        Ok(dual_sum)
+    }
+
+    #[inline]
+    pub(crate) fn deepest_of(&self, di: usize) -> u32 {
+        if self.deepest_blossom.is_empty() {
+            NONE_U32
+        } else {
+            self.deepest_blossom[di]
+        }
+    }
+
+    #[inline]
+    pub(crate) fn prefix_sum_2x(&self, du: usize) -> i64 {
+        let bu = self.deepest_of(du);
+        if bu == NONE_U32 {
+            0
+        } else {
+            self.b_prefix_z[bu as usize]
+        }
+    }
+
+    #[inline]
+    pub(crate) fn pair_blossom_sum_2x(&self, du: usize, dv: usize) -> i64 {
+        if self.deepest_blossom.is_empty() {
+            return 0;
+        }
+        let bu = self.deepest_blossom[du];
+        let bv = self.deepest_blossom[dv];
+        let sum_u_all = if bu == NONE_U32 {
+            0
+        } else {
+            self.b_prefix_z[bu as usize]
+        };
+        let sum_v_all = if bv == NONE_U32 {
+            0
+        } else {
+            self.b_prefix_z[bv as usize]
+        };
+        let lca = if bu == NONE_U32 || bv == NONE_U32 {
+            NONE_U32
+        } else if bu == bv {
+            bu
+        } else {
+            let mut u = bu;
+            let mut w_node = bv;
+            loop {
+                let hu = self.hld_head[u as usize];
+                let hw = self.hld_head[w_node as usize];
+                if hu == hw {
+                    break if self.b_depth[u as usize] <= self.b_depth[w_node as usize] {
+                        u
+                    } else {
+                        w_node
+                    };
+                }
+                if self.b_depth[hu as usize] >= self.b_depth[hw as usize] {
+                    u = self.b_parent[hu as usize];
+                    if u == NONE_U32 {
+                        break NONE_U32;
+                    }
+                } else {
+                    w_node = self.b_parent[hw as usize];
+                    if w_node == NONE_U32 {
+                        break NONE_U32;
+                    }
+                }
+            }
+        };
+        let lca_z = if lca == NONE_U32 {
+            0
+        } else {
+            self.b_prefix_z[lca as usize]
+        };
+        (sum_u_all - lca_z) + (sum_v_all - lca_z)
+    }
+}
 
 pub fn verify_primal_dual_certificate(
     grid: &ImplicitGrid,
@@ -121,231 +522,19 @@ pub fn verify_primal_dual_certificate(
     }
 
     let n_blossoms = certificate.blossom_duals.len();
-    if n_def.saturating_add(n_blossoms) >= (u32::MAX as usize) {
-        return Err(WarpError::CertificateInvalid);
-    }
+    let forest = ValidatedBlossomForest::build(
+        n_nodes,
+        n_def,
+        &defect_idx,
+        &certificate.blossom_duals,
+        false,
+    )?;
 
-    let (b_parent, b_depth, deepest_blossom, b_prefix_z, hld_head) = if n_blossoms == 0 {
-        (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new())
-    } else {
-        let mut id_to_bidx: HashMap<u32, usize> = HashMap::with_capacity(n_blossoms);
-        for (i, b) in certificate.blossom_duals.iter().enumerate() {
-            if b.blossom_id.is_none() || id_to_bidx.insert(b.blossom_id.0, i).is_some() {
-                return Err(WarpError::CertificateInvalid);
-            }
-            if b.member_nodes.len() < 3 || (b.member_nodes.len() & 1) == 0 {
-                return Err(WarpError::CertificateInvalid);
-            }
-        }
-
-        let mut b_parent = vec![NONE_U32; n_blossoms];
-        for (i, b) in certificate.blossom_duals.iter().enumerate() {
-            if !b.parent.is_none() {
-                let Some(&pidx) = id_to_bidx.get(&b.parent.0) else {
-                    return Err(WarpError::CertificateInvalid);
-                };
-                if pidx == i {
-                    return Err(WarpError::CertificateInvalid);
-                }
-                b_parent[i] = pidx as u32;
-            }
-        }
-        drop(id_to_bidx);
-
-        let mut b_depth = vec![0u32; n_blossoms];
-        let mut chain: Vec<usize> = Vec::new();
-        for i in 0..n_blossoms {
-            let mut cur = i;
-            let mut steps = 0usize;
-            while b_depth[cur] == 0 {
-                steps += 1;
-                if steps > n_blossoms {
-                    return Err(WarpError::CertificateInvalid);
-                }
-                let p = b_parent[cur];
-                if p == NONE_U32 {
-                    b_depth[cur] = 1;
-                    break;
-                }
-                cur = p as usize;
-            }
-            chain.clear();
-            let mut walk = i;
-            while b_depth[walk] == 0 {
-                chain.push(walk);
-                walk = b_parent[walk] as usize;
-            }
-            let mut d = b_depth[walk];
-            while let Some(node) = chain.pop() {
-                d += 1;
-                b_depth[node] = d;
-            }
-        }
-        drop(chain);
-
-        let mut deepest_blossom = vec![NONE_U32; n_def];
-        let mut membership_count = vec![0u32; n_def];
-        let mut seen_member_epoch = vec![0u32; n_def];
-
-        for (bi, b) in certificate.blossom_duals.iter().enumerate() {
-            let epoch = (bi + 1) as u32;
-            let bd = b_depth[bi];
-            for &node in &b.member_nodes {
-                let ni = node.0 as usize;
-                if ni >= n_nodes || defect_idx[ni] == 0 {
-                    return Err(WarpError::CertificateInvalid);
-                }
-                let di = (defect_idx[ni] - 1) as usize;
-                if seen_member_epoch[di] == epoch {
-                    return Err(WarpError::CertificateInvalid);
-                }
-                seen_member_epoch[di] = epoch;
-                membership_count[di] += 1;
-                let cur_deep = deepest_blossom[di];
-                if cur_deep == NONE_U32 || bd > b_depth[cur_deep as usize] {
-                    deepest_blossom[di] = bi as u32;
-                }
-            }
-        }
-
-        for di in 0..n_def {
-            let deep = deepest_blossom[di];
-            let expected_cnt = if deep == NONE_U32 {
-                0
-            } else {
-                b_depth[deep as usize]
-            };
-            if membership_count[di] != expected_cnt {
-                return Err(WarpError::CertificateInvalid);
-            }
-        }
-        drop(membership_count);
-        drop(seen_member_epoch);
-
-        let mut b_child_off = vec![0u32; n_blossoms + 1];
-        let mut b_roots: Vec<usize> = Vec::new();
-        for (i, &p) in b_parent.iter().enumerate() {
-            if p == NONE_U32 {
-                b_roots.push(i);
-            } else {
-                b_child_off[(p as usize) + 1] += 1;
-            }
-        }
-        for i in 0..n_blossoms {
-            b_child_off[i + 1] += b_child_off[i];
-        }
-        let mut b_child_list = vec![0u32; b_child_off[n_blossoms] as usize];
-        let mut b_child_cur = b_child_off[..n_blossoms].to_vec();
-        for (i, &p) in b_parent.iter().enumerate() {
-            if p != NONE_U32 {
-                let pi = p as usize;
-                let pos = b_child_cur[pi] as usize;
-                b_child_list[pos] = i as u32;
-                b_child_cur[pi] = (pos + 1) as u32;
-            }
-        }
-        drop(b_child_cur);
-
-        let mut tin = vec![0u32; n_blossoms];
-        let mut tout = vec![0u32; n_blossoms];
-        let mut b_prefix_z = vec![0i64; n_blossoms];
-        let mut sub_size = vec![1u32; n_blossoms];
-        let mut heavy_child = vec![NONE_U32; n_blossoms];
-        let mut timer = 0u32;
-        let mut euler_stack: Vec<(usize, bool)> = Vec::with_capacity(n_blossoms * 2);
-        for &root in &b_roots {
-            b_prefix_z[root] = i64::from(certificate.blossom_duals[root].z_2x);
-            euler_stack.push((root, false));
-            while let Some((node, exiting)) = euler_stack.pop() {
-                let c_lo = b_child_off[node] as usize;
-                let c_hi = b_child_off[node + 1] as usize;
-                if exiting {
-                    tout[node] = timer;
-                    let mut best_c = NONE_U32;
-                    let mut best_sz = 0u32;
-                    let mut sz = 1u32;
-                    for &child_u32 in &b_child_list[c_lo..c_hi] {
-                        let csz = sub_size[child_u32 as usize];
-                        sz += csz;
-                        if csz > best_sz {
-                            best_sz = csz;
-                            best_c = child_u32;
-                        }
-                    }
-                    sub_size[node] = sz;
-                    heavy_child[node] = best_c;
-                } else {
-                    timer += 1;
-                    tin[node] = timer;
-                    euler_stack.push((node, true));
-                    let node_z = b_prefix_z[node];
-                    for &child_u32 in &b_child_list[c_lo..c_hi] {
-                        let child = child_u32 as usize;
-                        b_prefix_z[child] = node_z
-                            .checked_add(i64::from(certificate.blossom_duals[child].z_2x))
-                            .ok_or(WarpError::WeightOverflow)?;
-                        euler_stack.push((child, false));
-                    }
-                }
-            }
-        }
-        drop(sub_size);
-        drop(euler_stack);
-
-        let mut hld_head = vec![NONE_U32; n_blossoms];
-        let mut hld_stack: Vec<(usize, u32)> = Vec::with_capacity(n_blossoms);
-        for &root in &b_roots {
-            hld_stack.push((root, root as u32));
-            while let Some((node, head)) = hld_stack.pop() {
-                hld_head[node] = head;
-                let hc = heavy_child[node];
-                let c_lo = b_child_off[node] as usize;
-                let c_hi = b_child_off[node + 1] as usize;
-                for &child_u32 in &b_child_list[c_lo..c_hi] {
-                    let child_head = if child_u32 == hc { head } else { child_u32 };
-                    hld_stack.push((child_u32 as usize, child_head));
-                }
-            }
-        }
-        drop(hld_stack);
-        drop(heavy_child);
-        drop(b_child_off);
-        drop(b_child_list);
-        drop(b_roots);
-
-        for (bi, b) in certificate.blossom_duals.iter().enumerate() {
-            let bi_in = tin[bi];
-            let bi_out = tout[bi];
-            for &node in &b.member_nodes {
-                let di = (defect_idx[node.0 as usize] - 1) as usize;
-                let deep = deepest_blossom[di];
-                if deep == NONE_U32 {
-                    return Err(WarpError::CertificateInvalid);
-                }
-                let d_in = tin[deep as usize];
-                let d_out = tout[deep as usize];
-                if !(bi_in <= d_in && d_out <= bi_out) {
-                    return Err(WarpError::CertificateInvalid);
-                }
-            }
-        }
-        drop(tin);
-        drop(tout);
-
-        (b_parent, b_depth, deepest_blossom, b_prefix_z, hld_head)
-    };
-
-    let mut dual_sum = 0i64;
-    for &d in defects {
-        dual_sum = dual_sum
-            .checked_add(i64::from(certificate.node_duals_2x[d.0 as usize]))
-            .ok_or(WarpError::WeightOverflow)?;
-    }
-    for b in &certificate.blossom_duals {
-        dual_sum = dual_sum
-            .checked_add(i64::from(b.z_2x))
-            .ok_or(WarpError::WeightOverflow)?;
-    }
+    let dual_sum = ValidatedBlossomForest::dual_objective_2x(
+        defects,
+        &certificate.node_duals_2x,
+        &certificate.blossom_duals,
+    )?;
     let expected_2x = i64::try_from(sum_weight)
         .ok()
         .and_then(|w| w.checked_mul(2))
@@ -360,72 +549,17 @@ pub fn verify_primal_dual_certificate(
     for pair in &solution.pairs {
         let du = (defect_idx[pair.u.0 as usize] - 1) as usize;
         let yu = i64::from(certificate.node_duals_2x[pair.u.0 as usize]);
-        let bu = if n_blossoms == 0 {
-            NONE_U32
-        } else {
-            deepest_blossom[du]
-        };
-        let sum_u_all = if bu == NONE_U32 {
-            0
-        } else {
-            b_prefix_z[bu as usize]
-        };
         match pair.v {
             Some(v) => {
                 let dv = (defect_idx[v.0 as usize] - 1) as usize;
                 let yv = i64::from(certificate.node_duals_2x[v.0 as usize]);
-                let bv = if n_blossoms == 0 {
-                    NONE_U32
-                } else {
-                    deepest_blossom[dv]
-                };
-                let sum_v_all = if bv == NONE_U32 {
-                    0
-                } else {
-                    b_prefix_z[bv as usize]
-                };
-                let lca = if bu == NONE_U32 || bv == NONE_U32 {
-                    NONE_U32
-                } else if bu == bv {
-                    bu
-                } else {
-                    let mut u = bu;
-                    let mut w_node = bv;
-                    loop {
-                        let hu = hld_head[u as usize];
-                        let hw = hld_head[w_node as usize];
-                        if hu == hw {
-                            break if b_depth[u as usize] <= b_depth[w_node as usize] {
-                                u
-                            } else {
-                                w_node
-                            };
-                        }
-                        if b_depth[hu as usize] >= b_depth[hw as usize] {
-                            u = b_parent[hu as usize];
-                            if u == NONE_U32 {
-                                break NONE_U32;
-                            }
-                        } else {
-                            w_node = b_parent[hw as usize];
-                            if w_node == NONE_U32 {
-                                break NONE_U32;
-                            }
-                        }
-                    }
-                };
-                let lca_z = if lca == NONE_U32 {
-                    0
-                } else {
-                    b_prefix_z[lca as usize]
-                };
-                let total = yu + yv + (sum_u_all - lca_z) + (sum_v_all - lca_z);
+                let total = yu + yv + forest.pair_blossom_sum_2x(du, dv);
                 if total != i64::from(pair.weight) * 2 {
                     return Err(WarpError::CertificateInvalid);
                 }
             }
             None => {
-                let total_u = yu + sum_u_all;
+                let total_u = yu + forest.prefix_sum_2x(du);
                 if total_u != i64::from(pair.weight) * 2 {
                     return Err(WarpError::CertificateInvalid);
                 }
@@ -433,48 +567,100 @@ pub fn verify_primal_dual_certificate(
         }
     }
     drop(defect_idx);
-    drop(hld_head);
-    drop(b_prefix_z);
+
+    let ValidatedBlossomForest {
+        child_off,
+        child_list,
+        b_order,
+        ..
+    } = forest;
+    let has_witnesses = certificate.pair_step_witnesses.is_some();
 
     match (is_torus, open_boundary, unit_weight) {
-        (true, false, true) => verify_grid_moats::<true, false, true>(
-            grid,
-            defects,
-            None,
-            certificate,
-            b_parent,
-            b_depth,
-            deepest_blossom,
-        ),
-        (false, false, true) => verify_grid_moats::<false, false, true>(
-            grid,
-            defects,
-            None,
-            certificate,
-            b_parent,
-            b_depth,
-            deepest_blossom,
-        ),
-        (false, true, true) => verify_grid_moats::<false, true, true>(
-            grid,
-            defects,
-            None,
-            certificate,
-            b_parent,
-            b_depth,
-            deepest_blossom,
-        ),
+        (true, false, true) => {
+            verify_grid_moats::<true, false, true>(
+                grid,
+                defects,
+                None,
+                certificate,
+                n_blossoms,
+                child_off,
+                child_list,
+                b_order,
+            )?;
+            if let Some(witnesses) = certificate.pair_step_witnesses.as_deref() {
+                verify_grid_step_witnesses::<true, false, true>(
+                    grid,
+                    None,
+                    solution,
+                    witnesses,
+                )?;
+            }
+            Ok(())
+        }
+        (false, false, true) => {
+            verify_grid_moats::<false, false, true>(
+                grid,
+                defects,
+                None,
+                certificate,
+                n_blossoms,
+                child_off,
+                child_list,
+                b_order,
+            )?;
+            if let Some(witnesses) = certificate.pair_step_witnesses.as_deref() {
+                verify_grid_step_witnesses::<false, false, true>(
+                    grid,
+                    None,
+                    solution,
+                    witnesses,
+                )?;
+            }
+            Ok(())
+        }
+        (false, true, true) => {
+            verify_grid_moats::<false, true, true>(
+                grid,
+                defects,
+                None,
+                certificate,
+                n_blossoms,
+                child_off,
+                child_list,
+                b_order,
+            )?;
+            if let Some(witnesses) = certificate.pair_step_witnesses.as_deref() {
+                verify_grid_step_witnesses::<false, true, true>(
+                    grid,
+                    None,
+                    solution,
+                    witnesses,
+                )?;
+            }
+            Ok(())
+        }
         (true, false, false) => {
             verify_grid_moats::<true, false, false>(
                 grid,
                 defects,
                 edge_weights,
                 certificate,
-                b_parent,
-                b_depth,
-                deepest_blossom,
+                n_blossoms,
+                child_off,
+                child_list,
+                b_order,
             )?;
-            verify_grid_primal_paths::<true, false>(grid, edge_weights, solution)
+            if has_witnesses {
+                verify_grid_step_witnesses::<true, false, false>(
+                    grid,
+                    edge_weights,
+                    solution,
+                    certificate.pair_step_witnesses.as_deref().expect("checked"),
+                )
+            } else {
+                verify_grid_primal_paths::<true, false>(grid, edge_weights, solution)
+            }
         }
         (false, false, false) => {
             verify_grid_moats::<false, false, false>(
@@ -482,11 +668,21 @@ pub fn verify_primal_dual_certificate(
                 defects,
                 edge_weights,
                 certificate,
-                b_parent,
-                b_depth,
-                deepest_blossom,
+                n_blossoms,
+                child_off,
+                child_list,
+                b_order,
             )?;
-            verify_grid_primal_paths::<false, false>(grid, edge_weights, solution)
+            if has_witnesses {
+                verify_grid_step_witnesses::<false, false, false>(
+                    grid,
+                    edge_weights,
+                    solution,
+                    certificate.pair_step_witnesses.as_deref().expect("checked"),
+                )
+            } else {
+                verify_grid_primal_paths::<false, false>(grid, edge_weights, solution)
+            }
         }
         (false, true, false) => {
             verify_grid_moats::<false, true, false>(
@@ -494,14 +690,583 @@ pub fn verify_primal_dual_certificate(
                 defects,
                 edge_weights,
                 certificate,
-                b_parent,
-                b_depth,
-                deepest_blossom,
+                n_blossoms,
+                child_off,
+                child_list,
+                b_order,
             )?;
-            verify_grid_primal_paths::<false, true>(grid, edge_weights, solution)
+            if has_witnesses {
+                verify_grid_step_witnesses::<false, true, false>(
+                    grid,
+                    edge_weights,
+                    solution,
+                    certificate.pair_step_witnesses.as_deref().expect("checked"),
+                )
+            } else {
+                verify_grid_primal_paths::<false, true>(grid, edge_weights, solution)
+            }
         }
         (true, true, _) => Err(WarpError::InvalidDimensions),
     }
+}
+
+fn verify_grid_step_witnesses<
+    const IS_TORUS: bool,
+    const OPEN_BOUNDARY: bool,
+    const UNIT_WEIGHT: bool,
+>(
+    grid: &ImplicitGrid,
+    edge_weights: Option<&GridEdgeWeights>,
+    solution: &MatchingSolution,
+    witnesses: &[Vec<u8>],
+) -> Result<(), WarpError> {
+    if witnesses.len() != solution.pairs.len() {
+        return Err(WarpError::CertificateInvalid);
+    }
+    let w = grid.width();
+    let h = grid.height();
+    for (pair, steps) in solution.pairs.iter().zip(witnesses.iter()) {
+        let mut cur = pair.u.0;
+        let mut total_w = 0u64;
+        let mut cross = [false, false];
+        match pair.v {
+            Some(v) => {
+                for &dir in steps {
+                    if dir > DIR_DOWN {
+                        return Err(WarpError::CertificateInvalid);
+                    }
+                    let (y, x) = grid.divmod_width(cur);
+                    let ew =
+                        (grid.dir_weight_2x_xy::<IS_TORUS, UNIT_WEIGHT>(x, y, dir, edge_weights)
+                            / 2) as u64;
+                    total_w = total_w.checked_add(ew).ok_or(WarpError::WeightOverflow)?;
+                    if IS_TORUS {
+                        match dir {
+                            DIR_LEFT => {
+                                if x == 0 {
+                                    cross[0] = !cross[0];
+                                    cur = y * w + (w - 1);
+                                } else {
+                                    cur -= 1;
+                                }
+                            }
+                            DIR_RIGHT => {
+                                if x + 1 == w {
+                                    cross[0] = !cross[0];
+                                    cur = y * w;
+                                } else {
+                                    cur += 1;
+                                }
+                            }
+                            DIR_UP => {
+                                if y == 0 {
+                                    cross[1] = !cross[1];
+                                    cur = (h - 1) * w + x;
+                                } else {
+                                    cur -= w;
+                                }
+                            }
+                            _ => {
+                                if y + 1 == h {
+                                    cross[1] = !cross[1];
+                                    cur = x;
+                                } else {
+                                    cur += w;
+                                }
+                            }
+                        }
+                    } else {
+                        match dir {
+                            DIR_LEFT => {
+                                if x == 0 {
+                                    return Err(WarpError::CertificateInvalid);
+                                }
+                                cur -= 1;
+                            }
+                            DIR_RIGHT => {
+                                if x + 1 == w {
+                                    return Err(WarpError::CertificateInvalid);
+                                }
+                                cur += 1;
+                            }
+                            DIR_UP => {
+                                if y == 0 {
+                                    return Err(WarpError::CertificateInvalid);
+                                }
+                                cur -= w;
+                            }
+                            _ => {
+                                if y + 1 == h {
+                                    return Err(WarpError::CertificateInvalid);
+                                }
+                                cur += w;
+                            }
+                        }
+                    }
+                }
+                if cur != v.0
+                    || cross != pair.torus_crossing
+                    || total_w != u64::from(pair.weight)
+                {
+                    return Err(WarpError::CertificateInvalid);
+                }
+            }
+            None => {
+                if !OPEN_BOUNDARY || pair.torus_crossing != [false, false] || steps.is_empty() {
+                    return Err(WarpError::CertificateInvalid);
+                }
+                let last_idx = steps.len() - 1;
+                for &dir in &steps[..last_idx] {
+                    if dir > DIR_DOWN {
+                        return Err(WarpError::CertificateInvalid);
+                    }
+                    let (y, x) = grid.divmod_width(cur);
+                    let ew = (grid.dir_weight_2x_xy::<false, UNIT_WEIGHT>(x, y, dir, edge_weights)
+                        / 2) as u64;
+                    total_w = total_w.checked_add(ew).ok_or(WarpError::WeightOverflow)?;
+                    match dir {
+                        DIR_LEFT => {
+                            if x == 0 {
+                                return Err(WarpError::CertificateInvalid);
+                            }
+                            cur -= 1;
+                        }
+                        DIR_RIGHT => {
+                            if x + 1 == w {
+                                return Err(WarpError::CertificateInvalid);
+                            }
+                            cur += 1;
+                        }
+                        DIR_UP => {
+                            if y == 0 {
+                                return Err(WarpError::CertificateInvalid);
+                            }
+                            cur -= w;
+                        }
+                        _ => {
+                            if y + 1 == h {
+                                return Err(WarpError::CertificateInvalid);
+                            }
+                            cur += w;
+                        }
+                    }
+                }
+                if steps[last_idx] != DIR_BOUNDARY {
+                    return Err(WarpError::CertificateInvalid);
+                }
+                let (y, x) = grid.divmod_width(cur);
+                if !(x == 0 || x + 1 == w || y == 0 || y + 1 == h) {
+                    return Err(WarpError::CertificateInvalid);
+                }
+                let bw = (grid.dir_weight_2x_xy::<false, UNIT_WEIGHT>(
+                    x,
+                    y,
+                    DIR_BOUNDARY,
+                    edge_weights,
+                ) / 2) as u64;
+                total_w = total_w.checked_add(bw).ok_or(WarpError::WeightOverflow)?;
+                if total_w != u64::from(pair.weight) {
+                    return Err(WarpError::CertificateInvalid);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn populate_grid_certificate_witnesses(
+    grid: &ImplicitGrid,
+    weight_mode: WeightMode,
+    edge_weights: Option<&GridEdgeWeights>,
+    solution: &MatchingSolution,
+    certificate: &mut DualCertificate,
+) -> Result<(), WarpError> {
+    grid.validate_edge_weights(weight_mode, edge_weights)?;
+    let n_nodes = grid.num_nodes();
+    if certificate.node_duals_2x.len() != (n_nodes as usize) {
+        return Err(WarpError::CertificateInvalid);
+    }
+    for pair in &solution.pairs {
+        if pair.u.0 >= n_nodes || pair.v.is_some_and(|v| v.0 >= n_nodes) {
+            return Err(WarpError::OutOfBoundsNode);
+        }
+    }
+    let is_torus = grid.is_torus();
+    let open_boundary = grid.has_open_boundary();
+    let unit_weight = matches!(weight_mode, WeightMode::UnitWeight);
+    let witnesses = match (is_torus, open_boundary, unit_weight) {
+        (true, false, true) => build_grid_unit_witnesses::<true, false>(grid, solution)?,
+        (false, false, true) => build_grid_unit_witnesses::<false, false>(grid, solution)?,
+        (false, true, true) => build_grid_unit_witnesses::<false, true>(grid, solution)?,
+        (true, false, false) => {
+            build_grid_weighted_witnesses::<true, false>(grid, edge_weights, solution)?
+        }
+        (false, false, false) => {
+            build_grid_weighted_witnesses::<false, false>(grid, edge_weights, solution)?
+        }
+        (false, true, false) => {
+            build_grid_weighted_witnesses::<false, true>(grid, edge_weights, solution)?
+        }
+        (true, true, _) => return Err(WarpError::InvalidDimensions),
+    };
+    certificate.pair_step_witnesses = Some(witnesses);
+    Ok(())
+}
+
+fn build_grid_unit_witnesses<const IS_TORUS: bool, const OPEN_BOUNDARY: bool>(
+    grid: &ImplicitGrid,
+    solution: &MatchingSolution,
+) -> Result<Vec<Vec<u8>>, WarpError> {
+    let w = grid.width();
+    let h = grid.height();
+    let mut out = Vec::with_capacity(solution.pairs.len());
+    for pair in &solution.pairs {
+        let (uy, ux) = grid.divmod_width(pair.u.0);
+        let mut steps = Vec::new();
+        match pair.v {
+            Some(v) => {
+                let (vy, vx) = grid.divmod_width(v.0);
+                let (hx_dir, hx_cnt) = if IS_TORUS && pair.torus_crossing[0] {
+                    if ux <= vx {
+                        (DIR_LEFT, ux + 1 + (w - 1 - vx))
+                    } else {
+                        (DIR_RIGHT, (w - 1 - ux) + 1 + vx)
+                    }
+                } else if vx >= ux {
+                    (DIR_RIGHT, vx - ux)
+                } else {
+                    (DIR_LEFT, ux - vx)
+                };
+                steps.resize(steps.len() + hx_cnt as usize, hx_dir);
+
+                let (vy_dir, vy_cnt) = if IS_TORUS && pair.torus_crossing[1] {
+                    if uy <= vy {
+                        (DIR_UP, uy + 1 + (h - 1 - vy))
+                    } else {
+                        (DIR_DOWN, (h - 1 - uy) + 1 + vy)
+                    }
+                } else if vy >= uy {
+                    (DIR_DOWN, vy - uy)
+                } else {
+                    (DIR_UP, uy - vy)
+                };
+                steps.resize(steps.len() + vy_cnt as usize, vy_dir);
+            }
+            None => {
+                if !OPEN_BOUNDARY {
+                    return Err(WarpError::CertificateInvalid);
+                }
+                let d_left = ux + 1;
+                let d_right = w - ux;
+                let d_up = uy + 1;
+                let d_down = h - uy;
+                let min_d = d_left.min(d_right).min(d_up).min(d_down);
+                let (dir, cnt) = if min_d == d_left {
+                    (DIR_LEFT, ux)
+                } else if min_d == d_right {
+                    (DIR_RIGHT, w - 1 - ux)
+                } else if min_d == d_up {
+                    (DIR_UP, uy)
+                } else {
+                    (DIR_DOWN, h - 1 - uy)
+                };
+                steps.resize(cnt as usize, dir);
+                steps.push(DIR_BOUNDARY);
+            }
+        }
+        out.push(steps);
+    }
+    Ok(out)
+}
+
+fn build_grid_weighted_witnesses<const IS_TORUS: bool, const OPEN_BOUNDARY: bool>(
+    grid: &ImplicitGrid,
+    edge_weights: Option<&GridEdgeWeights>,
+    solution: &MatchingSolution,
+) -> Result<Vec<Vec<u8>>, WarpError> {
+    let n_nodes = grid.num_nodes() as usize;
+    let state_count = if IS_TORUS { n_nodes * 4 } else { n_nodes };
+    let w = grid.width();
+    let h = grid.height();
+    let mut dist_u32: Vec<u32> = Vec::new();
+    let mut prev_state: Vec<u32> = Vec::new();
+    let mut prev_dir: Vec<u8> = Vec::new();
+    let mut touched_u32: Vec<u32> = Vec::new();
+    let mut radix_heap: RadixHeap<u32> = RadixHeap::new();
+    let mut out = Vec::with_capacity(solution.pairs.len());
+
+    for pair in &solution.pairs {
+        let u = pair.u.0;
+        let target = u64::from(pair.weight);
+        let target_parity = if IS_TORUS {
+            (pair.torus_crossing[0] as usize) | ((pair.torus_crossing[1] as usize) << 1)
+        } else {
+            0
+        };
+        let target_state = pair.v.map(|v| {
+            if IS_TORUS {
+                ((v.0 as usize) << 2) | target_parity
+            } else {
+                v.0 as usize
+            }
+        });
+        let start_state = if IS_TORUS { (u as usize) << 2 } else { u as usize };
+
+        let mut steps = Vec::new();
+        if target < u64::from(u32::MAX) {
+            let target_u32 = target as u32;
+            if dist_u32.is_empty() {
+                dist_u32.resize(state_count, u32::MAX);
+                prev_state.resize(state_count, NONE_U32);
+                prev_dir.resize(state_count, 0);
+            }
+            radix_heap.clear();
+            touched_u32.clear();
+            dist_u32[start_state] = 0;
+            prev_state[start_state] = NONE_U32;
+            touched_u32.push(start_state as u32);
+            radix_heap.push(0, start_state as u32);
+
+            let mut end_state: Option<usize> = None;
+            let mut add_boundary = false;
+            while let Some((d_cur, s_u32)) = radix_heap.pop_min() {
+                let s = s_u32 as usize;
+                if d_cur > dist_u32[s] {
+                    continue;
+                }
+                if d_cur > target_u32 {
+                    break;
+                }
+                let node = if IS_TORUS { s_u32 >> 2 } else { s_u32 };
+                let parity = if IS_TORUS { s & 3 } else { 0 };
+                let (y, x) = grid.divmod_width(node);
+                match target_state {
+                    Some(ts) => {
+                        if s == ts && u64::from(d_cur) == target {
+                            end_state = Some(s);
+                            break;
+                        }
+                    }
+                    None => {
+                        if OPEN_BOUNDARY && (x == 0 || x + 1 == w || y == 0 || y + 1 == h) {
+                            let bw = (grid.dir_weight_2x_xy::<IS_TORUS, false>(
+                                x,
+                                y,
+                                DIR_BOUNDARY,
+                                edge_weights,
+                            ) / 2) as u32;
+                            if u64::from(d_cur) + u64::from(bw) == target {
+                                end_state = Some(s);
+                                add_boundary = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if IS_TORUS {
+                    let row_base = y * w;
+                    let lx = if x == 0 { w - 1 } else { x - 1 };
+                    let rx = if x + 1 == w { 0 } else { x + 1 };
+                    let uy_n = if y == 0 { h - 1 } else { y - 1 };
+                    let dy_n = if y + 1 == h { 0 } else { y + 1 };
+                    let neighbors = [
+                        (row_base + lx, DIR_LEFT, usize::from(x == 0)),
+                        (row_base + rx, DIR_RIGHT, usize::from(x + 1 == w)),
+                        (uy_n * w + x, DIR_UP, if y == 0 { 2usize } else { 0usize }),
+                        (dy_n * w + x, DIR_DOWN, if y + 1 == h { 2usize } else { 0usize }),
+                    ];
+                    for (nx, dir, p_flip) in neighbors {
+                        let ew = (grid.dir_weight_2x_xy::<true, false>(x, y, dir, edge_weights)
+                            / 2) as u32;
+                        let nd = u64::from(d_cur) + u64::from(ew);
+                        if nd <= target {
+                            let ns = ((nx as usize) << 2) | (parity ^ p_flip);
+                            let nd_u32 = nd as u32;
+                            if nd_u32 < dist_u32[ns] {
+                                if dist_u32[ns] == u32::MAX {
+                                    touched_u32.push(ns as u32);
+                                }
+                                dist_u32[ns] = nd_u32;
+                                prev_state[ns] = s_u32;
+                                prev_dir[ns] = dir;
+                                radix_heap.push(nd_u32, ns as u32);
+                            }
+                        }
+                    }
+                } else {
+                    let neighbors = [
+                        if x > 0 { Some((node - 1, DIR_LEFT)) } else { None },
+                        if x + 1 < w {
+                            Some((node + 1, DIR_RIGHT))
+                        } else {
+                            None
+                        },
+                        if y > 0 { Some((node - w, DIR_UP)) } else { None },
+                        if y + 1 < h {
+                            Some((node + w, DIR_DOWN))
+                        } else {
+                            None
+                        },
+                    ];
+                    for item in neighbors {
+                        let Some((nx, dir)) = item else {
+                            continue;
+                        };
+                        let ew = (grid.dir_weight_2x_xy::<false, false>(x, y, dir, edge_weights)
+                            / 2) as u32;
+                        let nd = u64::from(d_cur) + u64::from(ew);
+                        if nd <= target {
+                            let ns = nx as usize;
+                            let nd_u32 = nd as u32;
+                            if nd_u32 < dist_u32[ns] {
+                                if dist_u32[ns] == u32::MAX {
+                                    touched_u32.push(ns as u32);
+                                }
+                                dist_u32[ns] = nd_u32;
+                                prev_state[ns] = s_u32;
+                                prev_dir[ns] = dir;
+                                radix_heap.push(nd_u32, ns as u32);
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(mut cur_s) = end_state {
+                while cur_s != start_state {
+                    steps.push(prev_dir[cur_s]);
+                    cur_s = prev_state[cur_s] as usize;
+                }
+                steps.reverse();
+                if add_boundary {
+                    steps.push(DIR_BOUNDARY);
+                }
+            }
+            for &t in &touched_u32 {
+                dist_u32[t as usize] = u32::MAX;
+                prev_state[t as usize] = NONE_U32;
+            }
+            touched_u32.clear();
+            radix_heap.clear();
+            if end_state.is_none() {
+                return Err(WarpError::CertificateInvalid);
+            }
+        } else {
+            let mut dist_u64 = vec![u64::MAX; state_count];
+            let mut ps = vec![NONE_U32; state_count];
+            let mut pd = vec![0u8; state_count];
+            let mut heap: BinaryHeap<Reverse<(u64, usize)>> = BinaryHeap::new();
+            dist_u64[start_state] = 0;
+            heap.push(Reverse((0, start_state)));
+            let mut end_state: Option<usize> = None;
+            let mut add_boundary = false;
+            while let Some(Reverse((d_cur, s))) = heap.pop() {
+                if d_cur > dist_u64[s] {
+                    continue;
+                }
+                if d_cur > target {
+                    break;
+                }
+                let node = if IS_TORUS { (s >> 2) as u32 } else { s as u32 };
+                let parity = if IS_TORUS { s & 3 } else { 0 };
+                let (y, x) = grid.divmod_width(node);
+                match target_state {
+                    Some(ts) => {
+                        if s == ts && d_cur == target {
+                            end_state = Some(s);
+                            break;
+                        }
+                    }
+                    None => {
+                        if OPEN_BOUNDARY && (x == 0 || x + 1 == w || y == 0 || y + 1 == h) {
+                            let bw = (grid.dir_weight_2x_xy::<IS_TORUS, false>(
+                                x,
+                                y,
+                                DIR_BOUNDARY,
+                                edge_weights,
+                            ) / 2) as u32;
+                            if d_cur.saturating_add(u64::from(bw)) == target {
+                                end_state = Some(s);
+                                add_boundary = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if IS_TORUS {
+                    let row_base = y * w;
+                    let lx = if x == 0 { w - 1 } else { x - 1 };
+                    let rx = if x + 1 == w { 0 } else { x + 1 };
+                    let uy_n = if y == 0 { h - 1 } else { y - 1 };
+                    let dy_n = if y + 1 == h { 0 } else { y + 1 };
+                    let neighbors = [
+                        (row_base + lx, DIR_LEFT, usize::from(x == 0)),
+                        (row_base + rx, DIR_RIGHT, usize::from(x + 1 == w)),
+                        (uy_n * w + x, DIR_UP, if y == 0 { 2usize } else { 0usize }),
+                        (dy_n * w + x, DIR_DOWN, if y + 1 == h { 2usize } else { 0usize }),
+                    ];
+                    for (nx, dir, p_flip) in neighbors {
+                        let ew = (grid.dir_weight_2x_xy::<true, false>(x, y, dir, edge_weights)
+                            / 2) as u32;
+                        let nd = d_cur.saturating_add(u64::from(ew));
+                        if nd <= target {
+                            let ns = ((nx as usize) << 2) | (parity ^ p_flip);
+                            if nd < dist_u64[ns] {
+                                dist_u64[ns] = nd;
+                                ps[ns] = s as u32;
+                                pd[ns] = dir;
+                                heap.push(Reverse((nd, ns)));
+                            }
+                        }
+                    }
+                } else {
+                    let neighbors = [
+                        if x > 0 { Some((node - 1, DIR_LEFT)) } else { None },
+                        if x + 1 < w {
+                            Some((node + 1, DIR_RIGHT))
+                        } else {
+                            None
+                        },
+                        if y > 0 { Some((node - w, DIR_UP)) } else { None },
+                        if y + 1 < h {
+                            Some((node + w, DIR_DOWN))
+                        } else {
+                            None
+                        },
+                    ];
+                    for item in neighbors {
+                        let Some((nx, dir)) = item else {
+                            continue;
+                        };
+                        let ew = (grid.dir_weight_2x_xy::<false, false>(x, y, dir, edge_weights)
+                            / 2) as u32;
+                        let nd = d_cur.saturating_add(u64::from(ew));
+                        if nd <= target {
+                            let ns = nx as usize;
+                            if nd < dist_u64[ns] {
+                                dist_u64[ns] = nd;
+                                ps[ns] = s as u32;
+                                pd[ns] = dir;
+                                heap.push(Reverse((nd, ns)));
+                            }
+                        }
+                    }
+                }
+            }
+            let Some(mut cur_s) = end_state else {
+                return Err(WarpError::CertificateInvalid);
+            };
+            while cur_s != start_state {
+                steps.push(pd[cur_s]);
+                cur_s = ps[cur_s] as usize;
+            }
+            steps.reverse();
+            if add_boundary {
+                steps.push(DIR_BOUNDARY);
+            }
+        }
+        out.push(steps);
+    }
+    Ok(out)
 }
 
 fn verify_grid_primal_paths<const IS_TORUS: bool, const OPEN_BOUNDARY: bool>(
@@ -863,6 +1628,7 @@ fn verify_grid_primal_paths<const IS_TORUS: bool, const OPEN_BOUNDARY: bool>(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn verify_grid_moats<
     const IS_TORUS: bool,
     const OPEN_BOUNDARY: bool,
@@ -872,63 +1638,15 @@ fn verify_grid_moats<
     defects: &[NodeId],
     edge_weights: Option<&GridEdgeWeights>,
     certificate: &DualCertificate,
-    b_parent: Vec<u32>,
-    b_depth: Vec<u32>,
-    deepest_blossom: Vec<u32>,
+    n_blossoms: usize,
+    child_off: Vec<u32>,
+    child_list: Vec<u32>,
+    b_order: Vec<u32>,
 ) -> Result<(), WarpError> {
     let n_nodes = grid.num_nodes() as usize;
     let n_def = defects.len();
-    let n_blossoms = certificate.blossom_duals.len();
     let total_regions = n_def + n_blossoms;
     let track_owned = n_blossoms > 0;
-
-    let (child_off, child_list, b_order) = if n_blossoms == 0 {
-        drop(deepest_blossom);
-        drop(b_parent);
-        drop(b_depth);
-        (Vec::new(), Vec::new(), Vec::new())
-    } else {
-        let mut child_off = vec![0u32; n_blossoms + 1];
-        for &db in &deepest_blossom {
-            if db != NONE_U32 {
-                child_off[(db as usize) + 1] += 1;
-            }
-        }
-        for &p in &b_parent {
-            if p != NONE_U32 {
-                child_off[(p as usize) + 1] += 1;
-            }
-        }
-        for i in 0..n_blossoms {
-            child_off[i + 1] += child_off[i];
-        }
-        let mut child_list = vec![0u32; child_off[n_blossoms] as usize];
-        let mut child_cur = child_off[..n_blossoms].to_vec();
-        for (di, &db) in deepest_blossom.iter().enumerate() {
-            if db != NONE_U32 {
-                let bi = db as usize;
-                let pos = child_cur[bi] as usize;
-                child_list[pos] = di as u32;
-                child_cur[bi] = (pos + 1) as u32;
-            }
-        }
-        drop(deepest_blossom);
-        for (bi, &p) in b_parent.iter().enumerate() {
-            if p != NONE_U32 {
-                let pi = p as usize;
-                let pos = child_cur[pi] as usize;
-                child_list[pos] = (n_def + bi) as u32;
-                child_cur[pi] = (pos + 1) as u32;
-            }
-        }
-        drop(b_parent);
-        drop(child_cur);
-
-        let mut b_order: Vec<u32> = (0..(n_blossoms as u32)).collect();
-        b_order.sort_by(|&a, &b| b_depth[b as usize].cmp(&b_depth[a as usize]));
-        drop(b_depth);
-        (child_off, child_list, b_order)
-    };
 
     let mut reg_owner = vec![0u32; n_nodes];
     let mut reg_excess = vec![0i32; n_nodes];

@@ -1,6 +1,7 @@
 use crate::arena::{
     SolverArena, BOUNDARY_SENTINEL, NONE_U32, STATE_DEAD, STATE_FROZEN, STATE_PLUS,
 };
+use crate::certificate::finalize_laminar_blossom_duals;
 use crate::grid::{ImplicitGrid, DIR_DOWN, DIR_LEFT, DIR_RIGHT, DIR_UP};
 use crate::parallel_blossom::{
     build_coord_to_tile_lut, build_dual_certificate_tiled, compute_dual_objective_2x_tiled,
@@ -375,30 +376,6 @@ impl WarmArenaSnapshot {
     }
 }
 
-fn collect_blossom_member_defects_snap(
-    snap: &WarmArenaSnapshot,
-    blossom: u32,
-    stack: &mut Vec<u32>,
-) -> Vec<NodeId> {
-    let mut members = Vec::new();
-    stack.clear();
-    stack.push(blossom);
-    while let Some(r) = stack.pop() {
-        let ri = r as usize;
-        if snap.is_leaf(ri) {
-            members.push(NodeId(snap.leaf_node[ri]));
-        } else {
-            let (start, len) = snap.blossom_span_of(ri);
-            let s = start as usize;
-            let l = len as usize;
-            for i in 0..l {
-                stack.push(snap.blossom_children_pool[s + i]);
-            }
-        }
-    }
-    members
-}
-
 pub(crate) fn compute_node_duals_2x(snap: &WarmArenaSnapshot) -> Vec<i32> {
     let n_nodes = (snap.width as usize) * (snap.height as usize);
     let mut node_duals_2x = vec![0i32; n_nodes];
@@ -468,29 +445,32 @@ pub(crate) fn compute_mate_node(snap: &WarmArenaSnapshot) -> Vec<NodeId> {
 pub(crate) fn compute_blossom_duals(snap: &WarmArenaSnapshot) -> Vec<BlossomDualEntry> {
     let n_regions = snap.state.len();
     let mut blossom_duals = Vec::new();
-    let mut stack = Vec::new();
+    let mut bidx_of = Vec::new();
     for r in 0..n_regions {
         if !snap.is_blossom(r) || snap.state[r] == STATE_DEAD || snap.radius_offset[r] <= 0 {
             continue;
         }
-        let mut p = snap.parent_blossom_of(r);
-        while p != NONE_U32
-            && (snap.state[p as usize] == STATE_DEAD || snap.radius_offset[p as usize] <= 0)
-        {
-            p = snap.parent_blossom_of(p as usize);
+        if bidx_of.is_empty() {
+            bidx_of.resize(n_regions, NONE_U32);
         }
-        let parent_id = if p == NONE_U32 {
-            BlossomId::NONE
-        } else {
-            BlossomId(p)
-        };
-        let member_nodes = collect_blossom_member_defects_snap(snap, r as u32, &mut stack);
+        bidx_of[r] = blossom_duals.len() as u32;
         blossom_duals.push(BlossomDualEntry {
             blossom_id: BlossomId(r as u32),
             z_2x: snap.radius_offset[r] as u32,
-            parent: parent_id,
-            member_nodes,
+            parent: BlossomId::NONE,
+            direct_member_nodes: Vec::new(),
         });
+    }
+    if !blossom_duals.is_empty() {
+        finalize_laminar_blossom_duals(
+            n_regions,
+            &bidx_of,
+            &mut blossom_duals,
+            |r| snap.parent_blossom_of(r as usize),
+            (0..n_regions)
+                .filter(|&r| snap.is_leaf(r) && snap.state[r] != STATE_DEAD)
+                .map(|r| (r as u32, snap.leaf_node[r])),
+        );
     }
     blossom_duals
 }
@@ -1358,6 +1338,7 @@ fn solve_mapped_warm_typed<
                 blossom_duals: Vec::new(),
                 primal_weight: 0,
                 dual_objective_2x: 0,
+                pair_step_witnesses: None,
             })
         } else {
             None
@@ -1900,6 +1881,7 @@ fn solve_mapped_warm_typed<
             new_defects,
             released_defects,
         )?;
+        warm_input.release();
         (
             single_arena,
             retained_pairs,
@@ -3811,7 +3793,7 @@ mod tests {
         assert_eq!(synth_blossoms[0].blossom_id, BlossomId(3));
         assert_eq!(synth_blossoms[0].z_2x, 8);
         assert_eq!(synth_blossoms[0].parent, BlossomId::NONE);
-        assert_eq!(synth_blossoms[0].member_nodes.len(), 3);
+        assert_eq!(synth_blossoms[0].direct_member_nodes.len(), 3);
 
         let synth_flags = compute_defect_flags(&snap);
         assert_eq!(synth_flags, vec![0b1110u64]);

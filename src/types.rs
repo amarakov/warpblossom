@@ -195,7 +195,7 @@ pub struct BlossomDualEntry {
     pub blossom_id: BlossomId,
     pub z_2x: u32,
     pub parent: BlossomId,
-    pub member_nodes: Vec<NodeId>,
+    pub direct_member_nodes: Vec<NodeId>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -204,6 +204,7 @@ pub struct DualCertificate {
     pub blossom_duals: Vec<BlossomDualEntry>,
     pub primal_weight: u64,
     pub dual_objective_2x: i64,
+    pub pair_step_witnesses: Option<Vec<Vec<u8>>>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
