@@ -80,7 +80,11 @@
       },
       "target": "general_small_integer_weighted_2d_grids_and_weighted_qec_decoding",
       "storage": "flat_horizontal_and_vertical_u16_edge_weight_arrays",
-      "requires_non_negative_weights": true
+      "requires_positive_weights": true,
+      "min_edge_weight": 1,
+      "rationale": "strictly_positive_grid_weights_required_for_manhattan_guided_weighted_torus_a_star",
+      "csr_non_negative_weights_allowed": true,
+      "csr_min_edge_weight": 0
     }
   },
   "core_architectural_pillars": [
@@ -133,16 +137,18 @@
       "id": "pillar-4-dense-50pct-distance1-prematch",
       "description_token": "greedy_immediate_neighbor_pairing_pass_before_alternating_tree_growth",
       "target_density": "up_to_0.50_spin_glass_frustration_defects",
-      "mechanism": "scan_defects_in_linear_order_pair_adjacent_distance_1_unit_weight_defects_with_y_eq_0_and_tight_edge_dual",
+      "mechanism": "scan_defects_in_linear_order_pair_adjacent_distance_1_unit_weight_defects_with_radius_offset_eq_1_in_2x_units_and_tight_edge_dual",
+      "initial_radius_offset_2x_unit": 1,
+      "initial_radius_offset_2x_csr_even_weighted": "half_w_in_2x_units_eq_edge_weight",
       "dual_feasibility_preserved": true,
       "expected_adjacent_collapse_fraction": ">=0.60",
       "time_complexity": "O(N)"
     },
     {
       "id": "pillar-5-multicore-2d-spatial-tile-fusion",
-      "description_token": "rayon_2d_spatial_tile_partition_lock_free_solve_hierarchical_seam_fusion",
-      "parallel_runtime": "rayon",
-      "partition_scheme": "2^k_spatial_tiles_e_g_4x2_eq_8_tiles_on_8_core_apple_silicon",
+      "description_token": "spin_pool_default_2d_spatial_tile_partition_lock_free_solve_hierarchical_seam_fusion",
+      "parallel_runtime": "SpinPool_default_with_unconditional_rayon_dependency",
+      "partition_scheme": "2^k_or_balanced_spatial_tiles_with_GlobalNodeArena_demand_zero_shared_memory_fusion",
       "phase_1": "solve_tile_interiors_in_parallel_lock_free_with_tile_boundary_slack_preservation",
       "phase_2": "hierarchical_pairwise_seam_fusion_in_O_log_T_merge_rounds",
       "invariant": "exact_dual_feasibility_y_u_plus_y_v_plus_sum_blossom_z_le_w_uv_maintained_across_all_merges"
@@ -170,9 +176,12 @@
     "src/arena.rs": "flat_soa_node_blossom_tree_arena_zero_arc_zero_rwlock",
     "src/prematch.rs": "o_n_distance_1_dense_defect_prematching",
     "src/serial_blossom.rs": "exact_integer_primal_dual_blossom_solver_with_2x_scaling",
-    "src/tile_fusion.rs": "rayon_2d_spatial_tile_partitioning_and_hierarchical_seam_fusion",
+    "src/parallel_blossom.rs": "spin_pool_2d_spatial_tile_partitioning_GlobalNodeArena_and_hierarchical_seam_fusion",
+    "src/spin_pool.rs": "low_latency_spin_barrier_worker_pool_default_parallel_executor",
+    "src/radix_heap.rs": "monotone_radix_and_event_wheel_priority_queues_for_csr",
+    "src/csr.rs": "general_graph_CsrGraph_CsrSolver_CsrBatchDecoder_dynamic_reweight_and_CsrDualCertificate",
     "src/warm_start.rs": "incremental_shifted_seam_warm_state_and_local_reaugmentation",
-    "src/certificate.rs": "o_e_primal_dual_optimality_and_complementary_slackness_verifier",
+    "src/certificate.rs": "primal_dual_optimality_and_complementary_slackness_verifier",
     "src/traits.rs": "DualGridMetric_and_MwpmBackend_traits",
     "tests/repo_contract.rs": "zero_comment_zero_local_path_zero_fusion_blossom_runtime_dep_check",
     "tests/oracle_fusion_blossom.rs": "exact_weight_fuzz_parity_against_fusion_blossom_0_2_12",
@@ -349,10 +358,44 @@
           "WeightLengthMismatch",
           "WeightExceedsBound",
           "WeightOverflow",
-          "CertificateInvalid"
+          "CertificateInvalid",
+          "SearchLimitExceeded",
+          "InfeasibleMatching",
+          "NoLiveSolution",
+          "InvalidGraph"
         ]
       }
     ],
+    "csr_general_graph_api": {
+      "types": [
+        "CsrGraph",
+        "CsrEdgeInput",
+        "CsrBoundaryInput",
+        "CsrSolver",
+        "CsrSolverConfig",
+        "CsrBatchDecoder",
+        "CsrMatchingSolution",
+        "CsrMatchedPair",
+        "CsrMatchedEdge",
+        "CsrDualCertificate",
+        "CsrSolveStats",
+        "CsrWarmStats",
+        "EdgeWeightTarget",
+        "EdgeWeightUpdate"
+      ],
+      "weight_domain": "non_negative_integers_0_to_MAX_CSR_WEIGHT",
+      "observable_storage": {
+        "one_bit_graphs": "packed_1bit_edge_obs_bits_bitset_and_inline_adj_bit",
+        "multi_bit_graphs": "u64_edge_obs_array"
+      },
+      "capabilities": [
+        "fresh_solve_and_certificate_verification",
+        "dense_u8_and_bitpacked_single_shot_decode",
+        "multithreaded_bitpacked_batch_decoding_with_worker_eviction_and_memory_budget",
+        "incremental_dynamic_edge_and_boundary_reweighting_repair",
+        "exact_path_extraction_with_gf2_parallel_edge_observable_resolution"
+      ]
+    },
     "traits": [
       {
         "name": "DualGridMetric",
@@ -363,8 +406,9 @@
           "fn node_id(&self, x: u32, y: u32) -> NodeId;",
           "fn neighbors_4(&self, id: NodeId) -> [Option<NodeId>; 4];",
           "fn manhattan_distance(&self, a: NodeId, b: NodeId) -> (u32, [bool; 2]);",
-          "fn edge_weight(&self, a: NodeId, b: NodeId) -> u16;"
-        ]
+          "fn neighbors_4_with_weights(&self, id: NodeId, edge_weights: Option<&GridEdgeWeights>) -> [Option<(NodeId, u16)>; 4];"
+        ],
+        "notes": "neighbors_4_with_weights_returns_directional_LEFT_RIGHT_UP_DOWN_weights_handling_width_2_and_height_2_torus_parallel_edges"
       },
       {
         "name": "MwpmBackend",
@@ -391,7 +435,8 @@
   },
   "dependencies_policy": {
     "runtime": {
-      "rayon": "allowed_for_2d_tile_fusion_optional_default_feature",
+      "rayon": "unconditional_runtime_dependency_for_parallel_seam_and_csr_batch_execution",
+      "parallel_grid_executor": "SpinPool_default_internal_spin_barrier_pool",
       "fusion-blossom": "forbidden",
       "arc_or_rwlock_crates": "forbidden"
     },
@@ -432,7 +477,8 @@
       "weight_mismatch_tolerance": 0
     },
     "primal_dual_certificate_self_check": {
-      "complexity": "O(E)",
+      "complexity": "O(E)_base_superlinear_on_deep_nested_blossoms_or_weighted_indirect_path_search",
+      "memory_complexity": "O(V_plus_active_blossoms)_plus_lazy_scratch_for_weighted_path_verification",
       "enabled_in": [
         "debug_builds",
         "all_unit_and_integration_tests",
