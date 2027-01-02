@@ -6580,7 +6580,8 @@ fn handle_shrink_event_with_backing<
     let head = arena.owned_head[ri];
     if head != NONE_U32 && head != arena.leaf_node[ri] {
         debug_assert_eq!(
-            backing.frozen_excess(arena, head) + arena.current_radius(r, time),
+            i64::from(backing.frozen_excess(arena, head))
+                + arena.current_radius_i64(r, time).expect("valid radius"),
             0
         );
         let next_v = backing.vert_next(arena, head);
@@ -6632,7 +6633,7 @@ fn handle_shrink_event_with_backing<
         return Ok(());
     }
 
-    debug_assert_eq!(arena.current_radius(r, time), 0);
+    debug_assert_eq!(arena.current_radius_i64(r, time).expect("valid radius"), 0);
     if arena.is_blossom(r) {
         expand_blossom_with_backing::<IS_TORUS, OPEN_BOUNDARY, UNIT_WEIGHT, S>(
             grid,
@@ -10997,9 +10998,6 @@ mod tests {
             tile_grid: Some((2, 2)),
             ..SolverConfig::default()
         };
-        let mut x_cuts = vec![0, 4, l];
-        let mut y_cuts = vec![0, 4, l];
-        let _ = (&mut x_cuts, &mut y_cuts);
         let defs = [NodeId(0), NodeId(1), NodeId(16), NodeId(24)];
         let (sol, _cert, _snap) = solve_parallel_inner(
             &grid,
@@ -11077,5 +11075,152 @@ mod tests {
         arena.state[r0 as usize] = STATE_DEAD;
         arena.finalize_radius_offsets().expect("dead finalize");
         assert!(arena.radius_offset_wide.is_empty());
+    }
+
+    #[test]
+    fn handle_shrink_event_with_wide_radius_offset_releases_vertex_and_shrinks_to_zero() {
+        let w = 4u32;
+        let h = 2u32;
+        let grid = ImplicitGrid::new(Topology::PlanarGrid2D {
+            width: w,
+            height: h,
+            boundary_mode: BoundaryMode::Free,
+        })
+        .expect("grid");
+        let ew = GridEdgeWeights {
+            horizontal: vec![1u16; (h * (w - 1)) as usize],
+            vertical: vec![1u16; ((h - 1) * w) as usize],
+        };
+        let rect = TileRect {
+            x0: 0,
+            x1: w,
+            y0: 0,
+            y1: h,
+        };
+        let mut arena = TileArena::new(rect, 64, 8);
+        let t_wide = 2_000_000_000i32;
+        let t_release = 2_050_000_000i32;
+        let r_init = 200_000_000i32;
+
+        let v_p = 0u32;
+        let v_c0 = 1u32;
+        let v_c1 = 2u32;
+        let v_c2 = 3u32;
+        let v_m = 7u32;
+        let v_owned = 5u32;
+        let v_owned_2 = 6u32;
+
+        let p = arena.push_region(v_p, STATE_PLUS, -t_wide, v_p, NONE_U32);
+        let c0 = arena.push_region(v_c0, STATE_FROZEN, 0, v_c0, NONE_U32);
+        let c1 = arena.push_region(v_c1, STATE_FROZEN, 0, v_c1, NONE_U32);
+        let c2 = arena.push_region(v_c2, STATE_FROZEN, 0, v_c2, NONE_U32);
+        let m = arena.push_region(v_m, STATE_PLUS, -t_wide, v_m, NONE_U32);
+        arena.owner[v_p as usize] = p;
+        arena.owner[v_c0 as usize] = c0;
+        arena.owner[v_c1 as usize] = c1;
+        arena.owner[v_c2 as usize] = c2;
+        arena.owner[v_m as usize] = m;
+        arena.num_defects = 5;
+
+        let tid = arena.register_tree(p);
+        arena.add_to_tree_list(tid, p);
+        let pool_start = arena.blossom_children_pool.len() as u32;
+        arena.blossom_children_pool.extend_from_slice(&[c0, c1, c2]);
+        arena
+            .blossom_edges_pool
+            .extend_from_slice(&[(c0, c1), (c1, c2), (c2, c0)]);
+        let meta_idx = arena.compact_blossom_meta.len() as u32;
+        arena.compact_blossom_meta.push(CompactBlossomMeta {
+            start: pool_start,
+            len: 3,
+            match_my_leaf: c0,
+        });
+        let b = arena.alloc_blossom_region(
+            BLOSSOM_TAG | meta_idx,
+            STATE_PLUS,
+            r_init - t_wide,
+            tid,
+        );
+        arena.live_blossoms = 1;
+        arena.live_pool_entries = 3;
+        for c in [c0, c1, c2] {
+            arena.set_parent_blossom(c, b);
+            arena.set_uf_parent(c, b);
+            arena.set_uf_offset(c, 0);
+        }
+        let bs = arena.ensure_tree_slot(b);
+        arena.tree_slots[bs].tree_id = tid;
+        arena.tree_slots[bs].tree_parent = p;
+        arena.tree_slots[bs].parent_my_leaf = c0;
+        arena.tree_slots[bs].parent_peer_leaf = p;
+        arena.match_region[b as usize] = m;
+        arena.set_match_my_leaf(b, c0);
+        arena.add_to_tree_list(tid, b);
+
+        let ms = arena.ensure_tree_slot(m);
+        arena.tree_slots[ms].tree_id = tid;
+        arena.tree_slots[ms].tree_parent = b;
+        arena.tree_slots[ms].parent_my_leaf = m;
+        arena.tree_slots[ms].parent_peer_leaf = c0;
+        arena.match_region[m as usize] = b;
+        arena.add_to_tree_list(tid, m);
+
+        arena
+            .set_region_state_mode::<false>(b, STATE_MINUS, t_wide)
+            .expect("wide minus offset");
+        assert!(!arena.radius_offset_wide.is_empty());
+        assert_eq!(
+            arena.radius_offset_wide[b as usize],
+            i64::from(t_wide) + i64::from(r_init)
+        );
+        assert!(arena.radius_offset_wide[b as usize] > i64::from(i32::MAX));
+        assert_eq!(arena.radius_offset[b as usize], r_init - t_wide);
+
+        arena.owner[v_owned as usize] = b;
+        arena.source_leaf[v_owned as usize] = c0;
+        arena.frozen_excess[v_owned as usize] = -(r_init - (t_release - t_wide));
+        arena.vert_next[v_owned as usize] = v_owned_2;
+        arena.owner[v_owned_2 as usize] = b;
+        arena.source_leaf[v_owned_2 as usize] = c0;
+        arena.frozen_excess[v_owned_2 as usize] = -100_000_000;
+        arena.vert_next[v_owned_2 as usize] = NONE_U32;
+        arena.owned_head[b as usize] = v_owned;
+        arena.owned_count = 7;
+
+        let gen1 = arena.tree_slots[bs].shrink_gen;
+        let mut backing = LocalNodeBacking;
+        handle_shrink_event_with_backing::<false, false, false, LocalNodeBacking>(
+            &grid,
+            Some(&ew),
+            &mut arena,
+            &mut backing,
+            false,
+            false,
+            pack_shrink_event(b, gen1),
+            t_release,
+        )
+        .expect("release owned vertex with wide offset");
+        assert_eq!(arena.owner[v_owned as usize], NONE_U32);
+        assert_eq!(arena.owned_head[b as usize], v_owned_2);
+
+        arena.owner[v_owned_2 as usize] = NONE_U32;
+        arena.owned_head[b as usize] = NONE_U32;
+        arena.radius_offset_wide[b as usize] = i64::from(t_wide);
+        arena.radius_offset[b as usize] = 0;
+        let bs2 = real_tree_slot_index(arena.tree_slot[b as usize]);
+        let gen2 = arena.tree_slots[bs2].shrink_gen;
+        handle_shrink_event_with_backing::<false, false, false, LocalNodeBacking>(
+            &grid,
+            Some(&ew),
+            &mut arena,
+            &mut backing,
+            false,
+            false,
+            pack_shrink_event(b, gen2),
+            t_wide,
+        )
+        .expect("shrink wide blossom to zero");
+        assert_eq!(arena.state[b as usize], STATE_DEAD);
+        assert_eq!(arena.stats.blossoms_expanded, 1);
     }
 }

@@ -5781,18 +5781,21 @@ fn extract_pair_edges_exact_obs_fallback(
                     target_obs,
                     out.as_deref_mut(),
                 );
-            }
-            if phase == ObsBfsOutcome::NoWitness {
-                phase = run_obs_bfs_phase(
-                    graph,
-                    scratch,
-                    u,
-                    v_opt,
-                    target_u64,
-                    target_obs,
-                    ObsBfsMode::UnrestrictedXorCancel,
-                    out,
-                );
+                if matches!(
+                    phase,
+                    ObsBfsOutcome::NoWitness | ObsBfsOutcome::SearchLimitExceeded
+                ) {
+                    phase = run_obs_bfs_phase(
+                        graph,
+                        scratch,
+                        u,
+                        v_opt,
+                        target_u64,
+                        target_obs,
+                        ObsBfsMode::UnrestrictedXorCancel,
+                        out,
+                    );
+                }
             }
             phase
         }
@@ -6990,6 +6993,79 @@ mod tests {
         for d in deg.iter().take(4).skip(1) {
             assert!(*d == 0 || *d == 2);
         }
+    }
+
+    #[test]
+    fn unit_obs_zero_dfs_limit_falls_through_to_unrestricted_xor_cancel() {
+        let diamonds = 22u32;
+        let mut edges = Vec::new();
+        for i in 0..diamonds {
+            let start = i * 3;
+            let top = start + 1;
+            let bot = start + 2;
+            let end = start + 3;
+            edges.push(CsrEdgeInput {
+                u: start,
+                v: top,
+                weight: 0,
+                obs_mask: 0,
+            });
+            edges.push(CsrEdgeInput {
+                u: top,
+                v: end,
+                weight: 0,
+                obs_mask: 0,
+            });
+            edges.push(CsrEdgeInput {
+                u: start,
+                v: bot,
+                weight: 0,
+                obs_mask: 0,
+            });
+            edges.push(CsrEdgeInput {
+                u: bot,
+                v: end,
+                weight: 0,
+                obs_mask: 0,
+            });
+        }
+        let v = diamonds * 3;
+        let a = v + 1;
+        let b = v + 2;
+        edges.push(CsrEdgeInput {
+            u: v,
+            v: a,
+            weight: 0,
+            obs_mask: 0,
+        });
+        edges.push(CsrEdgeInput {
+            u: a,
+            v: b,
+            weight: 0,
+            obs_mask: 1,
+        });
+        edges.push(CsrEdgeInput {
+            u: b,
+            v,
+            weight: 0,
+            obs_mask: 0,
+        });
+        let g = CsrGraph::build(v + 3, &edges, &[]).expect("22-diamond graph");
+        let mut arena = CsrArena::new((v + 3) as usize);
+        let mut out = Vec::new();
+        extract_pair_edges(&g, &mut arena, 0, Some(v), 0, 1, &mut out)
+            .expect("xor-cancel fallback recovers witness after dfs step cap");
+        let mut obs = 0u64;
+        let mut total_w = 0u64;
+        for &me in &out {
+            let CsrMatchedEdge::Edge(eid) = me else {
+                panic!("expected edge");
+            };
+            obs ^= g.edge_obs_mask(eid);
+            total_w += u64::from(g.edge_weight(eid));
+        }
+        assert_eq!(obs, 1);
+        assert_eq!(total_w, 0);
     }
 
     #[test]
