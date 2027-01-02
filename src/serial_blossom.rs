@@ -1787,62 +1787,34 @@ fn freeze_expanded_pair(
 }
 
 #[inline]
-fn leaf_dual_sum_below_lca(
+fn leaf_dual_sum_until(arena: &SolverArena, leaf: u32, stop_blossom: u32) -> i64 {
+    let mut sum = 0i64;
+    let mut cur = leaf;
+    while cur != stop_blossom && cur != NONE_U32 {
+        sum += i64::from(arena.radius_offset[cur as usize]);
+        cur = arena.parent_blossom[cur as usize];
+    }
+    debug_assert_eq!(cur, stop_blossom);
+    sum
+}
+
+#[inline]
+fn leaf_dual_sum_below_ancestor(
     arena: &SolverArena,
     leaf_a: u32,
     leaf_b: u32,
-    anc_a: &mut Vec<u32>,
+    stop_blossom: u32,
 ) -> i64 {
     debug_assert_ne!(leaf_a, leaf_b);
     let pa = arena.parent_blossom[leaf_a as usize];
     let pb = arena.parent_blossom[leaf_b as usize];
     if pa == pb {
+        debug_assert_eq!(pa, stop_blossom);
         return i64::from(arena.radius_offset[leaf_a as usize])
             + i64::from(arena.radius_offset[leaf_b as usize]);
     }
-    leaf_dual_sum_below_lca_slow(arena, leaf_a, leaf_b, anc_a)
-}
-
-fn leaf_dual_sum_below_lca_slow(
-    arena: &SolverArena,
-    leaf_a: u32,
-    leaf_b: u32,
-    anc_a: &mut Vec<u32>,
-) -> i64 {
-    let mut sum = 0i64;
-    anc_a.clear();
-    let mut cur = leaf_a;
-    while cur != NONE_U32 {
-        anc_a.push(cur);
-        cur = arena.parent_blossom[cur as usize];
-    }
-    let mut lca = NONE_U32;
-    let mut cur_b = leaf_b;
-    while cur_b != NONE_U32 {
-        if anc_a.contains(&cur_b) {
-            lca = cur_b;
-            break;
-        }
-        sum += i64::from(arena.radius_offset[cur_b as usize]);
-        cur_b = arena.parent_blossom[cur_b as usize];
-    }
-    for &r in anc_a.iter() {
-        if r == lca {
-            break;
-        }
-        sum += i64::from(arena.radius_offset[r as usize]);
-    }
-    sum
-}
-
-fn leaf_dual_sum_total(arena: &SolverArena, leaf: u32) -> i64 {
-    let mut sum = 0i64;
-    let mut cur = leaf;
-    while cur != NONE_U32 {
-        sum += i64::from(arena.radius_offset[cur as usize]);
-        cur = arena.parent_blossom[cur as usize];
-    }
-    sum
+    leaf_dual_sum_until(arena, leaf_a, stop_blossom)
+        + leaf_dual_sum_until(arena, leaf_b, stop_blossom)
 }
 
 #[allow(clippy::type_complexity)]
@@ -1851,10 +1823,21 @@ fn extract_matching<const IS_TORUS: bool, const UNIT_WEIGHT: bool>(
     arena: &SolverArena,
     edge_weights: Option<&GridEdgeWeights>,
 ) -> Result<(Vec<MatchedPair>, u64, Option<[bool; 2]>), WarpError> {
+    extract_matching_with_stats::<IS_TORUS, UNIT_WEIGHT>(grid, arena, edge_weights)
+        .map(|(res, _)| res)
+}
+
+#[allow(clippy::type_complexity)]
+fn extract_matching_with_stats<const IS_TORUS: bool, const UNIT_WEIGHT: bool>(
+    grid: &ImplicitGrid,
+    arena: &SolverArena,
+    edge_weights: Option<&GridEdgeWeights>,
+) -> Result<((Vec<MatchedPair>, u64, Option<[bool; 2]>), usize), WarpError> {
     let n_regions = arena.state.len();
-    let mut pairs = Vec::with_capacity((arena.num_defects as usize).div_ceil(2));
+    let n_def = arena.num_defects;
+    let mut pairs = Vec::with_capacity((n_def as usize).div_ceil(2));
     let mut unpack_stack: Vec<u32> = Vec::new();
-    let mut anc_scratch: Vec<u32> = Vec::new();
+    let mut max_unpack_depth = 0usize;
     let mut torus_finder: Option<WeightedTorusPathFinder> = None;
     let torus_ew = if IS_TORUS && !UNIT_WEIGHT {
         Some(edge_weights.ok_or(WarpError::WeightLengthMismatch)?)
@@ -1875,7 +1858,7 @@ fn extract_matching<const IS_TORUS: bool, const UNIT_WEIGHT: bool>(
             let weight = if UNIT_WEIGHT {
                 grid.boundary_distance(u.0)
             } else {
-                dual_sum_2x_to_weight_u32(leaf_dual_sum_total(arena, leaf))?
+                dual_sum_2x_to_weight_u32(leaf_dual_sum_until(arena, leaf, NONE_U32))?
             };
             pairs.push(MatchedPair {
                 u,
@@ -1884,7 +1867,11 @@ fn extract_matching<const IS_TORUS: bool, const UNIT_WEIGHT: bool>(
                 torus_crossing: [false, false],
             });
             total_weight += u64::from(weight);
-            unpack_stack.push(r as u32);
+            let r_u32 = r as u32;
+            if r_u32 >= n_def {
+                unpack_stack.push(r_u32);
+                max_unpack_depth = max_unpack_depth.max(unpack_stack.len());
+            }
         } else if (r as u32) < m {
             let lu = arena.match_my_leaf[r];
             let lv = arena.match_peer_leaf[r];
@@ -1893,11 +1880,8 @@ fn extract_matching<const IS_TORUS: bool, const UNIT_WEIGHT: bool>(
             let (weight, crossing) = if UNIT_WEIGHT {
                 grid.manhattan_distance(u, v)
             } else {
-                let w = dual_sum_2x_to_weight_u32(leaf_dual_sum_below_lca(
-                    arena,
-                    lu,
-                    lv,
-                    &mut anc_scratch,
+                let w = dual_sum_2x_to_weight_u32(leaf_dual_sum_below_ancestor(
+                    arena, lu, lv, NONE_U32,
                 ))?;
                 let c = if let Some(ew) = torus_ew {
                     weighted_torus_crossing_lazy(grid, ew, &mut torus_finder, u, v, w)?
@@ -1917,19 +1901,26 @@ fn extract_matching<const IS_TORUS: bool, const UNIT_WEIGHT: bool>(
                 torus_crossing: crossing,
             });
             total_weight += u64::from(weight);
-            unpack_stack.push(r as u32);
-            unpack_stack.push(m);
+            let r_u32 = r as u32;
+            if r_u32 >= n_def {
+                unpack_stack.push(r_u32);
+            }
+            if m >= n_def {
+                unpack_stack.push(m);
+            }
+            max_unpack_depth = max_unpack_depth.max(unpack_stack.len());
         }
     }
 
     while let Some(b) = unpack_stack.pop() {
-        if b < arena.num_defects {
-            continue;
-        }
+        debug_assert!(b >= n_def);
         let (start, len) = arena.blossom_span[b as usize];
         let s = start as usize;
         let l = len as usize;
-        unpack_stack.push(arena.blossom_children_pool[s]);
+        let c0 = arena.blossom_children_pool[s];
+        if c0 >= n_def {
+            unpack_stack.push(c0);
+        }
         let mut i = 1usize;
         while i < l {
             let c1 = arena.blossom_children_pool[s + i];
@@ -1940,12 +1931,8 @@ fn extract_matching<const IS_TORUS: bool, const UNIT_WEIGHT: bool>(
             let (weight, crossing) = if UNIT_WEIGHT {
                 grid.manhattan_distance(u, v)
             } else {
-                let w = dual_sum_2x_to_weight_u32(leaf_dual_sum_below_lca(
-                    arena,
-                    lu,
-                    lv,
-                    &mut anc_scratch,
-                ))?;
+                let w =
+                    dual_sum_2x_to_weight_u32(leaf_dual_sum_below_ancestor(arena, lu, lv, b))?;
                 let c = if let Some(ew) = torus_ew {
                     weighted_torus_crossing_lazy(grid, ew, &mut torus_finder, u, v, w)?
                 } else {
@@ -1964,14 +1951,19 @@ fn extract_matching<const IS_TORUS: bool, const UNIT_WEIGHT: bool>(
                 torus_crossing: crossing,
             });
             total_weight += u64::from(weight);
-            unpack_stack.push(c1);
-            unpack_stack.push(c2);
+            if c1 >= n_def {
+                unpack_stack.push(c1);
+            }
+            if c2 >= n_def {
+                unpack_stack.push(c2);
+            }
             i += 2;
         }
+        max_unpack_depth = max_unpack_depth.max(unpack_stack.len());
     }
 
     let homology_winding = if IS_TORUS { Some(winding) } else { None };
-    Ok((pairs, total_weight, homology_winding))
+    Ok(((pairs, total_weight, homology_winding), max_unpack_depth))
 }
 
 fn compute_dual_objective_2x(arena: &SolverArena) -> i64 {
@@ -2390,5 +2382,74 @@ mod tests {
         assert_eq!(res, Err(WarpError::InvalidDimensions));
         assert_eq!(arena.num_defects, 7);
         assert_eq!(arena.top_owner.len(), 1);
+    }
+
+    #[test]
+    fn extract_matching_skips_leaves_and_handles_deep_nested_weighted_blossoms() {
+        let grid = ImplicitGrid::new(Topology::PlanarGrid2D {
+            width: 32,
+            height: 32,
+            boundary_mode: crate::BoundaryMode::Free,
+        })
+        .expect("grid");
+        let mut arena = SolverArena::new(1024, 64);
+        arena.num_defects = 4;
+        for i in 0..4u32 {
+            arena.push_region(i, STATE_FROZEN, 2, NONE_U32, NONE_U32);
+        }
+        arena.match_region[0] = 1;
+        arena.match_my_leaf[0] = 0;
+        arena.match_peer_leaf[0] = 1;
+        arena.match_region[1] = 0;
+        arena.match_my_leaf[1] = 1;
+        arena.match_peer_leaf[1] = 0;
+        arena.match_region[2] = 3;
+        arena.match_my_leaf[2] = 2;
+        arena.match_peer_leaf[2] = 3;
+        arena.match_region[3] = 2;
+        arena.match_my_leaf[3] = 3;
+        arena.match_peer_leaf[3] = 2;
+
+        let ((pairs, total_w, _), max_depth) =
+            extract_matching_with_stats::<false, false>(&grid, &arena, None).expect("extract");
+        assert_eq!(pairs.len(), 2);
+        assert_eq!(total_w, 4);
+        assert_eq!(max_depth, 0);
+
+        let depth = 1_024u32;
+        let mut deep = SolverArena::new(4096, 64);
+        deep.num_defects = 2 * depth + 2;
+        for i in 0..deep.num_defects {
+            deep.push_region(i, STATE_FROZEN, 1, NONE_U32, NONE_U32);
+        }
+        let mut prev_b = 0u32;
+        for k in 0..depth {
+            let c1 = 2 * k + 1;
+            let c2 = 2 * k + 2;
+            let b = deep.push_region(NONE_U32, STATE_FROZEN, 2, NONE_U32, NONE_U32);
+            let start = deep.blossom_children_pool.len() as u32;
+            deep.blossom_children_pool.extend_from_slice(&[prev_b, c1, c2]);
+            deep.blossom_edges_pool
+                .extend_from_slice(&[(0, 0), (c1, c2), (0, 0)]);
+            deep.blossom_span[b as usize] = (start, 3);
+            deep.parent_blossom[prev_b as usize] = b;
+            deep.parent_blossom[c1 as usize] = b;
+            deep.parent_blossom[c2 as usize] = b;
+            prev_b = b;
+        }
+        let outer_leaf = deep.num_defects - 1;
+        deep.match_region[prev_b as usize] = outer_leaf;
+        deep.match_my_leaf[prev_b as usize] = 0;
+        deep.match_peer_leaf[prev_b as usize] = outer_leaf;
+        deep.match_region[outer_leaf as usize] = prev_b;
+        deep.match_my_leaf[outer_leaf as usize] = outer_leaf;
+        deep.match_peer_leaf[outer_leaf as usize] = 0;
+
+        let ((deep_pairs, deep_w, _), deep_depth) =
+            extract_matching_with_stats::<false, false>(&grid, &deep, None).expect("deep");
+        assert_eq!(deep_pairs.len(), (depth + 1) as usize);
+        let expected_top_w = depth + 1;
+        assert_eq!(deep_w, u64::from(expected_top_w) + u64::from(depth));
+        assert!(deep_depth >= 1);
     }
 }

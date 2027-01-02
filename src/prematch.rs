@@ -1,55 +1,86 @@
 use crate::arena::{SolverArena, NONE_U32, STATE_FROZEN};
 use crate::grid::ImplicitGrid;
 
-pub fn prematch_distance_1<const IS_TORUS: bool>(
-    grid: &ImplicitGrid,
-    arena: &mut SolverArena,
-) -> u32 {
-    let n_def = arena.num_defects as usize;
+pub(crate) fn prematch_two_pass<Ctx, E, N, C>(
+    ctx: &mut Ctx,
+    start_r: u32,
+    end_r: u32,
+    mut is_eligible: E,
+    mut candidate_neighbors: N,
+    mut pair_commit: C,
+) -> u32
+where
+    E: FnMut(&Ctx, u32) -> bool,
+    N: FnMut(&Ctx, u32) -> [u32; 4],
+    C: FnMut(&mut Ctx, u32, u32),
+{
     let mut paired = 0u32;
 
-    for r in 0..n_def {
-        if arena.match_region[r] != NONE_U32 {
+    for r in start_r..end_r {
+        if !is_eligible(ctx, r) {
             continue;
         }
-        let u = arena.leaf_node[r];
-        let mut deg = 0u32;
+        let mut deg = 0u8;
         let mut last_nbr_r = NONE_U32;
-        for dir in 0..4u8 {
-            if let Some(v) = grid.neighbor_dir::<IS_TORUS>(u, dir) {
-                let vr = arena.defect_region[v as usize];
-                if vr != NONE_U32 && vr != (r as u32) && arena.match_region[vr as usize] == NONE_U32
-                {
-                    deg += 1;
+        for vr in candidate_neighbors(ctx, r) {
+            if vr != NONE_U32 && vr != r && is_eligible(ctx, vr) {
+                if deg == 0 {
+                    deg = 1;
                     last_nbr_r = vr;
-                }
-            }
-        }
-        if deg == 1 && last_nbr_r != NONE_U32 {
-            pair_dist1(arena, r as u32, last_nbr_r);
-            paired += 1;
-        }
-    }
-
-    for r in 0..n_def {
-        if arena.match_region[r] != NONE_U32 {
-            continue;
-        }
-        let u = arena.leaf_node[r];
-        for dir in 0..4u8 {
-            if let Some(v) = grid.neighbor_dir::<IS_TORUS>(u, dir) {
-                let vr = arena.defect_region[v as usize];
-                if vr != NONE_U32 && vr != (r as u32) && arena.match_region[vr as usize] == NONE_U32
-                {
-                    pair_dist1(arena, r as u32, vr);
-                    paired += 1;
+                } else {
+                    deg = 2;
                     break;
                 }
             }
         }
+        if deg == 1 {
+            pair_commit(ctx, r, last_nbr_r);
+            paired += 1;
+        }
+    }
+
+    for r in start_r..end_r {
+        if !is_eligible(ctx, r) {
+            continue;
+        }
+        let mut found = NONE_U32;
+        for vr in candidate_neighbors(ctx, r) {
+            if vr != NONE_U32 && vr != r && is_eligible(ctx, vr) {
+                found = vr;
+                break;
+            }
+        }
+        if found != NONE_U32 {
+            pair_commit(ctx, r, found);
+            paired += 1;
+        }
     }
 
     paired
+}
+
+pub fn prematch_distance_1<const IS_TORUS: bool>(
+    grid: &ImplicitGrid,
+    arena: &mut SolverArena,
+) -> u32 {
+    let n_def = arena.num_defects;
+    prematch_two_pass(
+        arena,
+        0,
+        n_def,
+        |a, r| a.match_region[r as usize] == NONE_U32,
+        |a, r| {
+            let u = a.leaf_node[r as usize];
+            let mut out = [NONE_U32; 4];
+            for (dir, slot) in out.iter_mut().enumerate() {
+                if let Some(v) = grid.neighbor_dir::<IS_TORUS>(u, dir as u8) {
+                    *slot = a.defect_region[v as usize];
+                }
+            }
+            out
+        },
+        pair_dist1,
+    )
 }
 
 #[inline]
