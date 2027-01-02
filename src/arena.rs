@@ -384,8 +384,9 @@ impl SolverArena {
 
         let live_pool_len = self.live_pool_entries;
         let pool_headroom = (live_pool_len / 8).max(1024);
-        let mut new_children = Vec::with_capacity(live_pool_len + pool_headroom);
-        let mut new_edges = Vec::with_capacity(live_pool_len + pool_headroom);
+        let est_live = (n_reg - n_def)
+            .saturating_sub(self.unreclaimed_dead_blossoms as usize + self.free_blossom_ids.len());
+        let mut live_spans: Vec<(u32, u32)> = Vec::with_capacity(est_live);
 
         self.free_blossom_ids.clear();
         for r in n_def..n_reg {
@@ -408,20 +409,38 @@ impl SolverArena {
                 self.blossom_span[r] = (0, 0);
                 self.free_blossom_ids.push(r as u32);
             } else {
-                let (old_start, len) = self.blossom_span[r];
-                let s = old_start as usize;
-                let l = len as usize;
-                let new_start = new_children.len() as u32;
-                new_children.extend_from_slice(&self.blossom_children_pool[s..s + l]);
-                new_edges.extend_from_slice(&self.blossom_edges_pool[s..s + l]);
-                self.blossom_span[r] = (new_start, len);
+                live_spans.push((self.blossom_span[r].0, r as u32));
             }
         }
-        debug_assert_eq!(new_children.len(), live_pool_len);
         self.free_blossom_ids.reverse();
 
-        self.blossom_children_pool = new_children;
-        self.blossom_edges_pool = new_edges;
+        live_spans.sort_unstable_by_key(|&(start, _)| start);
+        let mut write_pos = 0usize;
+        for (old_start, r) in live_spans {
+            let ri = r as usize;
+            let len = self.blossom_span[ri].1;
+            let src = old_start as usize;
+            let l = len as usize;
+            debug_assert!(src >= write_pos);
+            if src != write_pos {
+                self.blossom_children_pool
+                    .copy_within(src..src + l, write_pos);
+                self.blossom_edges_pool
+                    .copy_within(src..src + l, write_pos);
+                self.blossom_span[ri] = (write_pos as u32, len);
+            }
+            write_pos += l;
+        }
+        debug_assert_eq!(write_pos, live_pool_len);
+        self.blossom_children_pool.truncate(live_pool_len);
+        self.blossom_edges_pool.truncate(live_pool_len);
+        let target_cap = live_pool_len + pool_headroom;
+        if self.blossom_children_pool.capacity() > target_cap.saturating_add(target_cap / 4) {
+            self.blossom_children_pool.shrink_to(target_cap);
+        }
+        if self.blossom_edges_pool.capacity() > target_cap.saturating_add(target_cap / 4) {
+            self.blossom_edges_pool.shrink_to(target_cap);
+        }
         self.unreclaimed_dead_blossoms = 0;
         self.unreclaimed_dead_pool_entries = 0;
         self.gc_runs += 1;
@@ -950,5 +969,73 @@ mod tests {
         assert!(arena.source_leaf.iter().all(|&x| x == 0));
         assert!(arena.vert_next.iter().all(|&x| x == 0));
         assert!(arena.frozen_excess.iter().all(|&x| x == 0));
+    }
+
+    #[test]
+    fn solver_arena_gc_physical_pool_order_with_recycled_lower_id() {
+        let mut arena = SolverArena::new(32, 64);
+        arena.num_defects = 4;
+        for i in 0..4u32 {
+            let r = arena.push_region(i, STATE_FROZEN, 0, NONE_U32, NONE_U32);
+            assert_eq!(r, i);
+        }
+        let b0 = arena.alloc_blossom_region(STATE_FROZEN, 0, NONE_U32);
+        let b1 = arena.alloc_blossom_region(STATE_FROZEN, 0, NONE_U32);
+        let s0 = arena.blossom_children_pool.len() as u32;
+        arena.blossom_children_pool.extend_from_slice(&[10, 11, 12]);
+        arena
+            .blossom_edges_pool
+            .extend_from_slice(&[(10, 11), (11, 12), (12, 10)]);
+        arena.blossom_span[b0 as usize] = (s0, 3);
+        let s1 = arena.blossom_children_pool.len() as u32;
+        arena
+            .blossom_children_pool
+            .extend_from_slice(&[20, 21, 22, 23, 24]);
+        arena
+            .blossom_edges_pool
+            .extend_from_slice(&[(20, 21), (21, 22), (22, 23), (23, 24), (24, 20)]);
+        arena.blossom_span[b1 as usize] = (s1, 5);
+        arena.live_pool_entries = 8;
+
+        arena.state[b0 as usize] = STATE_DEAD;
+        arena.live_pool_entries -= 3;
+        arena.free_blossom_ids.push(b0);
+        arena.unreclaimed_dead_blossoms = 1;
+        arena.unreclaimed_dead_pool_entries = 3;
+
+        let b_recycled = arena.alloc_blossom_region(STATE_FROZEN, 0, NONE_U32);
+        assert_eq!(b_recycled, b0);
+        let s_rec = arena.blossom_children_pool.len() as u32;
+        arena
+            .blossom_children_pool
+            .extend_from_slice(&[30, 31, 32, 33]);
+        arena
+            .blossom_edges_pool
+            .extend_from_slice(&[(30, 31), (31, 32), (32, 33), (33, 30)]);
+        arena.blossom_span[b_recycled as usize] = (s_rec, 4);
+        arena.live_pool_entries += 4;
+        assert!(arena.blossom_span[b_recycled as usize].0 > arena.blossom_span[b1 as usize].0);
+
+        arena.gc_dead_blossoms();
+        assert_eq!(arena.blossom_span[b1 as usize], (0, 5));
+        assert_eq!(arena.blossom_span[b_recycled as usize], (5, 4));
+        assert_eq!(
+            &arena.blossom_children_pool[..],
+            &[20, 21, 22, 23, 24, 30, 31, 32, 33]
+        );
+        assert_eq!(
+            &arena.blossom_edges_pool[..],
+            &[
+                (20, 21),
+                (21, 22),
+                (22, 23),
+                (23, 24),
+                (24, 20),
+                (30, 31),
+                (31, 32),
+                (32, 33),
+                (33, 30),
+            ]
+        );
     }
 }
