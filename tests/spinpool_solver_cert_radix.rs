@@ -648,12 +648,16 @@ fn certificate_deeply_nested_blossom_lca_checks() {
         } else {
             BlossomId::NONE
         };
-        let member_nodes: Vec<NodeId> = (1..=(2 * j + 3) as u32).map(NodeId).collect();
+        let direct_member_nodes: Vec<NodeId> = if j == 0 {
+            (1..=3u32).map(NodeId).collect()
+        } else {
+            vec![NodeId((2 * j + 2) as u32), NodeId((2 * j + 3) as u32)]
+        };
         blossom_duals.push(BlossomDualEntry {
             blossom_id: BlossomId(j as u32),
             z_2x: z_each,
             parent,
-            member_nodes,
+            direct_member_nodes,
         });
     }
     let cert = DualCertificate {
@@ -661,14 +665,16 @@ fn certificate_deeply_nested_blossom_lca_checks() {
         blossom_duals,
         primal_weight: total_weight,
         dual_objective_2x,
+        pair_step_witnesses: None,
     };
 
     assert!((k as u32 * z_each) > 4096);
     verify_primal_dual_certificate(&grid, mode, &defects, Some(&ew), &sol, &cert).unwrap();
 
     let mut bad_laminar = cert.clone();
-    bad_laminar.blossom_duals[k / 2].member_nodes.remove(0);
-    bad_laminar.blossom_duals[k / 2].member_nodes.pop();
+    bad_laminar.blossom_duals[k / 2]
+        .direct_member_nodes
+        .push(NodeId(1));
     assert_eq!(
         verify_primal_dual_certificate(&grid, mode, &defects, Some(&ew), &sol, &bad_laminar),
         Err(WarpError::CertificateInvalid)
@@ -773,13 +779,21 @@ fn certificate_deeply_nested_blossom_lca_checks() {
         } else {
             root_id
         };
-        let lo = (2 * m - 2 - 2 * j) as u32;
-        let hi = (2 * m) as u32;
+        let direct_member_nodes = if j == 0 {
+            ((2 * m - 2) as u32..=(2 * m) as u32)
+                .map(NodeId)
+                .collect()
+        } else {
+            vec![
+                NodeId((2 * m - 2 - 2 * j) as u32),
+                NodeId((2 * m - 1 - 2 * j) as u32),
+            ]
+        };
         blossoms2.push(BlossomDualEntry {
             blossom_id: BlossomId(j as u32),
             z_2x: z_branch,
             parent,
-            member_nodes: (lo..=hi).map(NodeId).collect(),
+            direct_member_nodes,
         });
     }
     for j in 0..m {
@@ -788,26 +802,35 @@ fn certificate_deeply_nested_blossom_lca_checks() {
         } else {
             root_id
         };
-        let lo = (2 * m + 1) as u32;
-        let hi = (2 * m + 3 + 2 * j) as u32;
+        let direct_member_nodes = if j == 0 {
+            ((2 * m + 1) as u32..=(2 * m + 3) as u32)
+                .map(NodeId)
+                .collect()
+        } else {
+            vec![
+                NodeId((2 * m + 2 + 2 * j) as u32),
+                NodeId((2 * m + 3 + 2 * j) as u32),
+            ]
+        };
         blossoms2.push(BlossomDualEntry {
             blossom_id: BlossomId((m + j) as u32),
             z_2x: z_branch,
             parent,
-            member_nodes: (lo..=hi).map(NodeId).collect(),
+            direct_member_nodes,
         });
     }
     blossoms2.push(BlossomDualEntry {
         blossom_id: root_id,
         z_2x: z_root,
         parent: BlossomId::NONE,
-        member_nodes: (0..=(4 * m + 2) as u32).map(NodeId).collect(),
+        direct_member_nodes: vec![NodeId((4 * m + 2) as u32)],
     });
     let cert2 = DualCertificate {
         node_duals_2x: vec![2; n2],
         blossom_duals: blossoms2,
         primal_weight: total2,
         dual_objective_2x: dual2,
+        pair_step_witnesses: None,
     };
 
     verify_primal_dual_certificate(&grid2, mode2, &defects2, Some(&ew2), &sol2, &cert2).unwrap();
@@ -905,13 +928,21 @@ fn certificate_deeply_nested_blossom_lca_checks() {
         } else {
             root1_id
         };
-        let lo = (2 * m3 - 2 - 2 * j) as u32;
-        let hi = (2 * m3) as u32;
+        let direct_member_nodes = if j == 0 {
+            ((2 * m3 - 2) as u32..=(2 * m3) as u32)
+                .map(NodeId)
+                .collect()
+        } else {
+            vec![
+                NodeId((2 * m3 - 2 - 2 * j) as u32),
+                NodeId((2 * m3 - 1 - 2 * j) as u32),
+            ]
+        };
         blossoms3.push(BlossomDualEntry {
             blossom_id: BlossomId(j as u32),
             z_2x: if j == 0 { 6 } else { 0 },
             parent,
-            member_nodes: (lo..=hi).map(NodeId).collect(),
+            direct_member_nodes,
         });
     }
     for j in 0..m3 {
@@ -920,26 +951,34 @@ fn certificate_deeply_nested_blossom_lca_checks() {
         } else {
             root1_id
         };
-        let lo = (2 * m3 + 1) as u32;
-        let hi = (2 * m3 + 3 + 2 * j) as u32;
+        let direct_member_nodes = if j == 0 {
+            ((2 * m3 + 1) as u32..=(2 * m3 + 3) as u32)
+                .map(NodeId)
+                .collect()
+        } else {
+            vec![
+                NodeId((2 * m3 + 2 + 2 * j) as u32),
+                NodeId((2 * m3 + 3 + 2 * j) as u32),
+            ]
+        };
         blossoms3.push(BlossomDualEntry {
             blossom_id: BlossomId((m3 + j) as u32),
             z_2x: if j == 0 { 6 } else { 0 },
             parent,
-            member_nodes: (lo..=hi).map(NodeId).collect(),
+            direct_member_nodes,
         });
     }
     blossoms3.push(BlossomDualEntry {
         blossom_id: root1_id,
         z_2x: 20,
         parent: BlossomId::NONE,
-        member_nodes: (0..=(4 * m3 + 2) as u32).map(NodeId).collect(),
+        direct_member_nodes: vec![NodeId((4 * m3 + 2) as u32)],
     });
     blossoms3.push(BlossomDualEntry {
         blossom_id: root2_id,
         z_2x: 4,
         parent: BlossomId::NONE,
-        member_nodes: ((4 * m3 + 3) as u32..=(4 * m3 + 5) as u32)
+        direct_member_nodes: ((4 * m3 + 3) as u32..=(4 * m3 + 5) as u32)
             .map(NodeId)
             .collect(),
     });
@@ -948,6 +987,7 @@ fn certificate_deeply_nested_blossom_lca_checks() {
         blossom_duals: blossoms3,
         primal_weight: total3,
         dual_objective_2x: dual3,
+        pair_step_witnesses: None,
     };
 
     verify_primal_dual_certificate(&grid3, mode3, &defects3, Some(&ew3), &sol3, &cert3).unwrap();

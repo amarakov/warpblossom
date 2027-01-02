@@ -13,7 +13,7 @@ pub mod types;
 pub mod warm_start;
 
 use crate::arena::SolverArena;
-use crate::certificate::verify_primal_dual_certificate;
+use crate::certificate::{populate_grid_certificate_witnesses, verify_primal_dual_certificate};
 use crate::grid::ImplicitGrid;
 use crate::parallel_blossom::{should_use_parallel, solve_parallel_inner};
 use crate::serial_blossom::solve_serial_inner;
@@ -138,6 +138,7 @@ impl WarpBlossomSolver {
                     blossom_duals: Vec::new(),
                     primal_weight: 0,
                     dual_objective_2x: 0,
+                    pair_step_witnesses: None,
                 })
             } else {
                 None
@@ -243,6 +244,21 @@ impl WarpBlossomSolver {
             &self.grid,
             self.weight_mode,
             defects,
+            edge_weights,
+            solution,
+            certificate,
+        )
+    }
+
+    pub fn populate_certificate_witnesses(
+        &self,
+        edge_weights: Option<&GridEdgeWeights>,
+        solution: &MatchingSolution,
+        certificate: &mut DualCertificate,
+    ) -> Result<(), WarpError> {
+        populate_grid_certificate_witnesses(
+            &self.grid,
+            self.weight_mode,
             edge_weights,
             solution,
             certificate,

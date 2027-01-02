@@ -394,6 +394,7 @@ fn lazy_warm_state_exact_parity_across_topologies_weights_and_zero_defects() {
             blossom_duals: Vec::new(),
             primal_weight: 0,
             dual_objective_2x: 0,
+            pair_step_witnesses: None,
         };
         assert_warm_state_exact_parity(topo, &[], &empty_sol, &empty_cert, &empty_warm);
 

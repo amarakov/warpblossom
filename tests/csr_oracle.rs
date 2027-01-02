@@ -612,6 +612,7 @@ fn csr_bug2_forged_certificate_primal_infeasibility_rejected() {
         blossom_duals: Vec::new(),
         primal_weight: 5,
         dual_objective_2x: 10,
+        pair_edge_witnesses: None,
     };
     assert_eq!(
         verify_csr_primal_dual_certificate(&disc_graph, &defects, &forged_sol, &forged_cert),
@@ -667,6 +668,7 @@ fn csr_bug2_forged_certificate_primal_infeasibility_rejected() {
         blossom_duals: Vec::new(),
         primal_weight: 5,
         dual_objective_2x: 10,
+        pair_edge_witnesses: None,
     };
     assert_eq!(
         verify_csr_primal_dual_certificate(

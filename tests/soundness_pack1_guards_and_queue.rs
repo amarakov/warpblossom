@@ -364,6 +364,7 @@ fn defect_validation_precedence_matches_across_all_grid_entry_points() {
             blossom_duals: Vec::new(),
             primal_weight: 0,
             dual_objective_2x: 0,
+            pair_step_witnesses: None,
         };
 
         for &(defs, ref expected) in cases {
