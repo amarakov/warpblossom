@@ -3109,12 +3109,10 @@ fn run_fresh_solve_with_arena<const RECORD_TIMING: bool>(
         stats.prematched_boundary = p_bnd;
     }
 
-    let mut unmatched_count = 0usize;
-    for r in 0..n_def {
-        if arena.regions_hot[r].match_region == NONE_U32 {
-            unmatched_count += 1;
-        }
-    }
+    let unmatched_count = arena.regions_hot[..n_def]
+        .iter()
+        .filter(|rh| rh.match_region == NONE_U32)
+        .count();
     reserve_region_vec(&mut arena.tree_root_region, unmatched_count);
     reserve_region_vec(&mut arena.tree_head, unmatched_count);
 
