@@ -1167,8 +1167,10 @@ impl CsrBatchDecoder {
 
     pub fn shrink_to_fit(&mut self) {
         for worker in &mut self.workers {
+            worker.scratch.clear();
             worker.scratch.shrink_to_fit();
             if let Some(arena) = worker.arena.as_mut() {
+                arena.clear_previous_solve();
                 arena.shrink_to_fit();
             }
         }
@@ -1573,6 +1575,7 @@ impl CsrArena {
             + self.kept_mates.capacity() * size_of::<u32>()
             + self.retained_mates.capacity() * size_of::<u32>()
             + self.released_leaves.capacity() * size_of::<u32>()
+            + self.event_queue.heap_bytes()
             + dijk_bytes
     }
 
@@ -1601,6 +1604,7 @@ impl CsrArena {
         self.kept_mates.shrink_to_fit();
         self.retained_mates.shrink_to_fit();
         self.released_leaves.shrink_to_fit();
+        self.event_queue.shrink_to_fit();
         self.dijk_scratch = None;
     }
 
@@ -1622,11 +1626,6 @@ impl CsrArena {
         let prev_blossoms = self.blossom_spans.len();
         let prev_pool = self.blossom_children_pool.len();
         let prev_trees = self.tree_head.len();
-        let prev_touched_leaves = self.blossom_touched_leaves.len();
-        let prev_peel = self.peel_list.len();
-        let prev_kept = self.kept_mates.len();
-        let prev_retained = self.retained_mates.len();
-        let prev_released = self.released_leaves.len();
         for r in 0..self.regions_cold.len() {
             let rc = self.regions_cold[r];
             let mut v = rc.owned_head;
@@ -1678,7 +1677,7 @@ impl CsrArena {
         shrink_vec_hysteresis(&mut self.regions_cold, prev_regions);
         shrink_vec_hysteresis(&mut self.blossom_spans, prev_blossoms);
         shrink_vec_hysteresis(&mut self.leaf_blossom_touched, prev_defects);
-        shrink_vec_hysteresis(&mut self.blossom_touched_leaves, prev_touched_leaves);
+        shrink_vec_hysteresis(&mut self.blossom_touched_leaves, prev_defects);
         shrink_vec_hysteresis(&mut self.blossom_children_pool, prev_pool);
         shrink_vec_hysteresis(&mut self.blossom_edges_pool, prev_pool);
         shrink_vec_hysteresis(&mut self.blossom_edges_obs_pool, prev_pool);
@@ -1694,10 +1693,10 @@ impl CsrArena {
         shrink_vec_hysteresis(&mut self.new_edges_obs, prev_blossoms);
         shrink_vec_hysteresis(&mut self.rebase_stack, prev_blossoms);
         shrink_vec_hysteresis(&mut self.unpack_stack, prev_regions);
-        shrink_vec_hysteresis(&mut self.peel_list, prev_peel);
-        shrink_vec_hysteresis(&mut self.kept_mates, prev_kept);
-        shrink_vec_hysteresis(&mut self.retained_mates, prev_retained);
-        shrink_vec_hysteresis(&mut self.released_leaves, prev_released);
+        shrink_vec_hysteresis(&mut self.peel_list, prev_regions);
+        shrink_vec_hysteresis(&mut self.kept_mates, prev_regions);
+        shrink_vec_hysteresis(&mut self.retained_mates, prev_regions);
+        shrink_vec_hysteresis(&mut self.released_leaves, prev_regions);
     }
 
     #[inline]
@@ -2584,6 +2583,12 @@ impl CsrSolver {
         extract_weight_and_obs(&mut self.arena)
     }
 
+    #[doc(hidden)]
+    #[inline]
+    pub fn debug_defect_scratch_capacity(&self) -> usize {
+        self.defect_scratch.capacity()
+    }
+
     pub fn solve_weight_and_obs_dense_u8(
         &mut self,
         syndrome: &[u8],
@@ -3191,10 +3196,10 @@ fn extract_dense_u8_defects(
     syndrome: &[u8],
     scratch: &mut Vec<NodeId>,
 ) -> Result<(), WarpError> {
+    scratch.clear();
     if syndrome.len() > n_nodes {
         return Err(WarpError::OutOfBoundsNode);
     }
-    scratch.clear();
     let mut base = 0usize;
 
     #[cfg(target_arch = "aarch64")]
@@ -3275,6 +3280,7 @@ fn extract_bitpacked_defects(
             let tz = w.trailing_zeros() as usize;
             let idx = base + tz;
             if idx >= n_nodes {
+                scratch.clear();
                 return Err(WarpError::OutOfBoundsNode);
             }
             scratch.push(NodeId(idx as u32));
@@ -3288,6 +3294,7 @@ fn extract_bitpacked_defects(
             let tz = b.trailing_zeros() as usize;
             let idx = base + tz;
             if idx >= n_nodes {
+                scratch.clear();
                 return Err(WarpError::OutOfBoundsNode);
             }
             scratch.push(NodeId(idx as u32));
@@ -3786,6 +3793,9 @@ fn prematch_csr(graph: &CsrGraph, arena: &mut CsrArena) -> (u32, u32) {
                 }
             }
         }
+        if u_max_half < 0 {
+            continue;
+        }
         for slot in lo..hi {
             let e = unsafe { *graph.adj.get_unchecked(slot) };
             let to = e.to();
@@ -3796,7 +3806,10 @@ fn prematch_csr(graph: &CsrGraph, arena: &mut CsrArena) -> (u32, u32) {
             {
                 let half_w = i64::from(e.w_2x >> 1);
                 if half_w > u_max_half {
-                    break;
+                    if graph.is_row_sorted(ui) {
+                        break;
+                    }
+                    continue;
                 }
                 if can_prematch_pair_dual_feasible(graph, arena, u, to, half_w, false) {
                     let obs = graph.slot_obs(e, slot);

@@ -157,6 +157,11 @@ fn issue72_batch_decoder_eviction_lazy_reinit_shrink_and_budget() {
     assert_eq!(dec_budget.allocated_worker_arenas(), 1);
     dec_budget.shrink_to_fit();
     assert_eq!(dec_budget.allocated_worker_arenas(), 1);
+    assert_eq!(dec_budget.max_worker_capacities(), (0, 0, 0));
+    let out_after_shrink = dec_budget
+        .decode_batch_bitpacked(&packed, stride)
+        .expect("batch after shrink");
+    assert_eq!(out_after_shrink, ref_out);
 }
 
 #[test]
@@ -181,24 +186,60 @@ fn issue70_defect_scratch_trims_on_ok_and_err_paths() {
     let _ = solver
         .solve_weight_and_obs_dense_u8(&dense_ok)
         .expect("dense ok");
+    assert!(solver.debug_defect_scratch_capacity() >= 18_000);
 
-    let mut dense_odd = vec![0u8; n];
-    for slot in dense_odd.iter_mut().take(17_999) {
-        *slot = 1;
-    }
+    let mut dense_odd_small = vec![0u8; n];
+    dense_odd_small[0] = 1;
+    dense_odd_small[1] = 1;
+    dense_odd_small[2] = 1;
     assert_eq!(
-        solver.solve_weight_and_obs_dense_u8(&dense_odd),
+        solver.solve_weight_and_obs_dense_u8(&dense_odd_small),
         Err(WarpError::OddDefectCount)
     );
+    assert!(
+        solver.debug_defect_scratch_capacity() <= 4_096,
+        "expected defect_scratch shrink on small Err, got {}",
+        solver.debug_defect_scratch_capacity()
+    );
 
-    let mut packed_odd = vec![0u8; n.div_ceil(8)];
-    for i in 0..17_999usize {
-        packed_odd[i >> 3] |= 1u8 << (i & 7);
-    }
+    let _ = solver
+        .solve_weight_and_obs_dense_u8(&dense_ok)
+        .expect("dense burst 2");
+    assert!(solver.debug_defect_scratch_capacity() >= 18_000);
+    let oversized = vec![0u8; n + 1];
     assert_eq!(
-        solver.solve_weight_and_obs_bitpacked(&packed_odd),
+        solver.solve_weight_and_obs_dense_u8(&oversized),
+        Err(WarpError::OutOfBoundsNode)
+    );
+    assert!(
+        solver.debug_defect_scratch_capacity() <= 4_096,
+        "expected defect_scratch shrink on oversized Err, got {}",
+        solver.debug_defect_scratch_capacity()
+    );
+
+    let _ = solver
+        .solve_weight_and_obs_dense_u8(&dense_ok)
+        .expect("dense burst 3");
+    assert!(solver.debug_defect_scratch_capacity() >= 18_000);
+    let mut packed_odd_small = vec![0u8; n.div_ceil(8)];
+    packed_odd_small[0] = 0b111;
+    assert_eq!(
+        solver.solve_weight_and_obs_bitpacked(&packed_odd_small),
         Err(WarpError::OddDefectCount)
     );
+    assert!(
+        solver.debug_defect_scratch_capacity() <= 4_096,
+        "expected defect_scratch shrink on bitpacked Err, got {}",
+        solver.debug_defect_scratch_capacity()
+    );
+
+    let mut packed_oob = vec![0u8; n.div_ceil(8) + 1];
+    packed_oob[n.div_ceil(8)] = 1;
+    assert_eq!(
+        solver.solve_weight_and_obs_bitpacked(&packed_oob),
+        Err(WarpError::OutOfBoundsNode)
+    );
+    assert!(solver.debug_defect_scratch_capacity() <= 4_096);
 
     let mut packed_small = vec![0u8; n.div_ceil(8)];
     packed_small[0] = 0b11;
