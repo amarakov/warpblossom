@@ -429,12 +429,10 @@ fn solve_serial_typed<const IS_TORUS: bool, const OPEN_BOUNDARY: bool, const UNI
         stats.dist1_prematched_pairs = prematch_distance_1::<IS_TORUS>(grid, arena);
     }
 
-    let mut unmatched_count = 0usize;
-    for r in 0..n_def {
-        if arena.match_region[r] == NONE_U32 {
-            unmatched_count += 1;
-        }
-    }
+    let unmatched_count = arena.match_region[..n_def]
+        .iter()
+        .filter(|&&m| m == NONE_U32)
+        .count();
     if arena.tree_root_region.capacity() < unmatched_count {
         arena.tree_root_region.reserve_exact(unmatched_count);
     }
