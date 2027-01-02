@@ -8,6 +8,7 @@ use crate::grid::{
     weighted_torus_crossing_lazy, ImplicitGrid, MagicDiv, WeightedTorusPathFinder, DIR_BOUNDARY,
     DIR_DOWN, DIR_LEFT, DIR_RIGHT, DIR_UP, MAX_EDGE_EVENT_NODES,
 };
+use crate::prematch::prematch_two_pass;
 use crate::spin_pool::SpinPool;
 use crate::traits::{DualGridMetric, MwpmBackend};
 use crate::types::{
@@ -78,8 +79,8 @@ impl GlobalNodeArena {
     }
 
     #[inline]
-    pub(crate) fn as_raw(&mut self) -> GlobalNodeRaw<'_> {
-        GlobalNodeRaw {
+    pub(crate) fn lease(&mut self) -> TileLease<'_> {
+        let raw = GlobalNodeRaw {
             width: self.width,
             height: self.height,
             num_nodes: self.num_nodes,
@@ -88,6 +89,15 @@ impl GlobalNodeArena {
             vert_next: self.vert_next.get_mut().as_mut_ptr(),
             frozen_excess: self.frozen_excess.get_mut().as_mut_ptr(),
             _marker: PhantomData,
+        };
+        TileLease {
+            rect: TileRect {
+                x0: 0,
+                x1: self.width,
+                y0: 0,
+                y1: self.height,
+            },
+            raw,
         }
     }
 
@@ -105,8 +115,95 @@ impl GlobalNodeArena {
     }
 }
 
+pub(crate) struct TileLease<'a> {
+    rect: TileRect,
+    raw: GlobalNodeRaw<'a>,
+}
+
+unsafe impl Send for TileLease<'_> {}
+
+impl<'a> TileLease<'a> {
+    #[inline]
+    pub(crate) const fn rect(&self) -> TileRect {
+        self.rect
+    }
+
+    #[inline]
+    pub(crate) fn split_x(self, cut_x: u32) -> (Self, Self) {
+        assert!(self.rect.x0 < cut_x && cut_x < self.rect.x1);
+        let left = Self {
+            rect: TileRect {
+                x0: self.rect.x0,
+                x1: cut_x,
+                y0: self.rect.y0,
+                y1: self.rect.y1,
+            },
+            raw: self.raw,
+        };
+        let right = Self {
+            rect: TileRect {
+                x0: cut_x,
+                x1: self.rect.x1,
+                y0: self.rect.y0,
+                y1: self.rect.y1,
+            },
+            raw: self.raw,
+        };
+        (left, right)
+    }
+
+    #[inline]
+    pub(crate) fn split_y(self, cut_y: u32) -> (Self, Self) {
+        assert!(self.rect.y0 < cut_y && cut_y < self.rect.y1);
+        let top = Self {
+            rect: TileRect {
+                x0: self.rect.x0,
+                x1: self.rect.x1,
+                y0: self.rect.y0,
+                y1: cut_y,
+            },
+            raw: self.raw,
+        };
+        let bot = Self {
+            rect: TileRect {
+                x0: self.rect.x0,
+                x1: self.rect.x1,
+                y0: cut_y,
+                y1: self.rect.y1,
+            },
+            raw: self.raw,
+        };
+        (top, bot)
+    }
+
+    #[inline]
+    pub(crate) fn reunify(first: Self, second: Self) -> Self {
+        assert_eq!(first.raw.owner, second.raw.owner);
+        assert_eq!(first.raw.source_leaf, second.raw.source_leaf);
+        assert_eq!(first.raw.vert_next, second.raw.vert_next);
+        assert_eq!(first.raw.frozen_excess, second.raw.frozen_excess);
+        assert_eq!(first.raw.width, second.raw.width);
+        assert_eq!(first.raw.height, second.raw.height);
+        assert_eq!(first.raw.num_nodes, second.raw.num_nodes);
+        let a = first.rect;
+        let b = second.rect;
+        let adj_y = a.x0 == b.x0 && a.x1 == b.x1 && (a.y1 == b.y0 || b.y1 == a.y0);
+        let adj_x = a.y0 == b.y0 && a.y1 == b.y1 && (a.x1 == b.x0 || b.x1 == a.x0);
+        assert!(adj_x || adj_y, "TileLease::reunify requires adjacent rects");
+        Self {
+            rect: TileRect {
+                x0: a.x0.min(b.x0),
+                x1: a.x1.max(b.x1),
+                y0: a.y0.min(b.y0),
+                y1: a.y1.max(b.y1),
+            },
+            raw: first.raw,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
-pub(crate) struct GlobalNodeRaw<'a> {
+struct GlobalNodeRaw<'a> {
     width: u32,
     height: u32,
     num_nodes: usize,
@@ -220,7 +317,7 @@ pub(crate) trait NodeBacking {
     ) -> TileStep;
 }
 
-struct LocalNodeBacking;
+pub(crate) struct LocalNodeBacking;
 
 impl NodeBacking for LocalNodeBacking {
     #[inline]
@@ -299,12 +396,17 @@ impl NodeBacking for LocalNodeBacking {
 pub(crate) struct SharedGlobalBacking<'a> {
     raw: GlobalNodeRaw<'a>,
     rect: TileRect,
+    _borrow: PhantomData<&'a mut ()>,
 }
 
 impl<'a> SharedGlobalBacking<'a> {
     #[inline]
-    pub(crate) fn new(raw: GlobalNodeRaw<'a>, rect: TileRect) -> Self {
-        Self { raw, rect }
+    pub(crate) fn new(lease: &'a mut TileLease<'_>) -> Self {
+        Self {
+            raw: lease.raw,
+            rect: lease.rect,
+            _borrow: PhantomData,
+        }
     }
 }
 
@@ -461,15 +563,127 @@ const fn opened_seams(
     opened
 }
 
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct EncodedRegion(pub(crate) u32);
+
+impl EncodedRegion {
+    #[allow(dead_code)]
+    pub(crate) const NONE: Self = Self(0);
+
+    #[inline(always)]
+    pub(crate) const fn encode(r: u32) -> Self {
+        debug_assert!(r == NONE_U32 || r < u32::MAX - 1);
+        Self(r.wrapping_add(1))
+    }
+
+    #[inline(always)]
+    pub(crate) const fn decode(self) -> u32 {
+        self.0.wrapping_sub(1)
+    }
+
+    #[inline(always)]
+    #[allow(dead_code)]
+    pub(crate) const fn is_none(self) -> bool {
+        self.0 == 0
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[allow(dead_code)]
+pub(crate) enum LeafKind {
+    Empty,
+    Leaf(u32),
+    BlossomMeta(u32),
+}
+
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct LeafWord(pub(crate) u32);
+
+impl LeafWord {
+    #[inline(always)]
+    #[allow(dead_code)]
+    pub(crate) const fn decode(self) -> LeafKind {
+        if self.0 == NONE_U32 {
+            LeafKind::Empty
+        } else if (self.0 & BLOSSOM_TAG) != 0 {
+            LeafKind::BlossomMeta(self.0 & !BLOSSOM_TAG)
+        } else {
+            LeafKind::Leaf(self.0)
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) const fn is_blossom(self) -> bool {
+        self.0 != NONE_U32 && (self.0 & BLOSSOM_TAG) != 0
+    }
+
+    #[inline(always)]
+    pub(crate) const fn blossom_meta_index(self) -> usize {
+        debug_assert!(self.is_blossom());
+        (self.0 & !BLOSSOM_TAG) as usize
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[allow(dead_code)]
+pub(crate) enum TreeSlotKind {
+    None,
+    Singleton,
+    Paused(usize),
+    Slot(usize),
+}
+
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct TreeSlotWord(pub(crate) u32);
+
+impl TreeSlotWord {
+    #[inline(always)]
+    #[allow(dead_code)]
+    pub(crate) const fn decode(self) -> TreeSlotKind {
+        if self.0 == NO_TREE_SLOT || self.0 == NONE_U32 {
+            TreeSlotKind::None
+        } else if self.0 == SINGLETON_TREE_TAG {
+            TreeSlotKind::Singleton
+        } else if self.0 >= PAUSED_TAG {
+            TreeSlotKind::Paused((self.0 & !PAUSED_TAG) as usize)
+        } else {
+            TreeSlotKind::Slot((self.0 - 1) as usize)
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) const fn is_real(self) -> bool {
+        self.0 != NO_TREE_SLOT && self.0 < PAUSED_TAG
+    }
+
+    #[inline(always)]
+    pub(crate) const fn real_index(self) -> usize {
+        debug_assert!(self.is_real());
+        (self.0 - 1) as usize
+    }
+
+    #[inline(always)]
+    pub(crate) const fn is_paused(self) -> bool {
+        self.0 >= PAUSED_TAG && self.0 < SINGLETON_TREE_TAG
+    }
+
+    #[inline(always)]
+    pub(crate) const fn is_none(self) -> bool {
+        self.0 == NO_TREE_SLOT || self.0 == NONE_U32
+    }
+}
+
 #[inline]
 pub(crate) const fn encode_opt_region(r: u32) -> u32 {
-    debug_assert!(r == NONE_U32 || r < u32::MAX - 1);
-    r.wrapping_add(1)
+    EncodedRegion::encode(r).0
 }
 
 #[inline]
 pub(crate) const fn decode_opt_region(enc: u32) -> u32 {
-    enc.wrapping_sub(1)
+    EncodedRegion(enc).decode()
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -676,23 +890,22 @@ fn grow_demand_zero_i32(v: &mut Vec<i32>, min_len: usize) {
 
 #[inline]
 const fn is_real_tree_slot(slot: u32) -> bool {
-    slot != NO_TREE_SLOT && slot < PAUSED_TAG
+    TreeSlotWord(slot).is_real()
 }
 
 #[inline]
 const fn real_tree_slot_index(slot: u32) -> usize {
-    debug_assert!(is_real_tree_slot(slot));
-    (slot - 1) as usize
+    TreeSlotWord(slot).real_index()
 }
 
 #[inline]
 const fn is_paused_tree_slot(slot: u32) -> bool {
-    slot >= PAUSED_TAG && slot < SINGLETON_TREE_TAG
+    TreeSlotWord(slot).is_paused()
 }
 
 #[inline]
 const fn is_no_tree_slot(slot: u32) -> bool {
-    slot == NO_TREE_SLOT || slot == NONE_U32
+    TreeSlotWord(slot).is_none()
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1213,37 +1426,32 @@ impl TileArena {
 
     #[inline]
     pub(crate) fn is_blossom(&self, r: u32) -> bool {
-        let tag = self.leaf_node[r as usize];
-        tag != NONE_U32 && (tag & BLOSSOM_TAG) != 0
+        LeafWord(self.leaf_node[r as usize]).is_blossom()
     }
 
     #[inline]
     pub(crate) fn blossom_span_of(&self, r: u32) -> (u32, u32) {
-        let tag = self.leaf_node[r as usize];
-        debug_assert!((tag & BLOSSOM_TAG) != 0 && tag != NONE_U32);
-        let meta = self.compact_blossom_meta[(tag & !BLOSSOM_TAG) as usize];
+        let meta = self.compact_blossom_meta[LeafWord(self.leaf_node[r as usize]).blossom_meta_index()];
         (meta.start, meta.len)
     }
 
     #[inline]
     pub(crate) fn match_my_leaf_of(&self, r: u32) -> u32 {
-        let tag = self.leaf_node[r as usize];
-        if (tag & BLOSSOM_TAG) == 0 {
+        let w = LeafWord(self.leaf_node[r as usize]);
+        if !w.is_blossom() {
             r
         } else {
-            debug_assert!(tag != NONE_U32);
-            self.compact_blossom_meta[(tag & !BLOSSOM_TAG) as usize].match_my_leaf
+            self.compact_blossom_meta[w.blossom_meta_index()].match_my_leaf
         }
     }
 
     #[inline]
     pub(crate) fn set_match_my_leaf(&mut self, r: u32, leaf: u32) {
-        let tag = self.leaf_node[r as usize];
-        if (tag & BLOSSOM_TAG) == 0 {
+        let w = LeafWord(self.leaf_node[r as usize]);
+        if !w.is_blossom() {
             debug_assert!(leaf == r || leaf == NONE_U32);
         } else {
-            debug_assert!(tag != NONE_U32);
-            self.compact_blossom_meta[(tag & !BLOSSOM_TAG) as usize].match_my_leaf = leaf;
+            self.compact_blossom_meta[w.blossom_meta_index()].match_my_leaf = leaf;
         }
     }
 
@@ -1956,11 +2164,6 @@ impl TileArena {
     }
 
     #[inline]
-    pub(crate) fn vertex_top_and_excess(&mut self, v: u32, time: i32) -> (u32, i32) {
-        self.vertex_top_and_excess_with(&LocalNodeBacking, v, time)
-    }
-
-    #[inline]
     pub(crate) fn vertex_top_and_excess_with<S: NodeBacking>(
         &mut self,
         backing: &S,
@@ -2606,21 +2809,23 @@ fn solve_parallel_typed<
 
     let mut global_nodes = GlobalNodeArena::new(w, h);
     let max_workers = config.parallel_threads.saturating_sub(1);
-    let mut root_arena = solve_subtree_shared_owned::<IS_TORUS, OPEN_BOUNDARY, UNIT_WEIGHT>(
-        grid,
-        config,
-        edge_weights,
-        &x_cuts,
-        &y_cuts,
-        defect_tree,
-        0,
-        tx_usize,
-        0,
-        ty_usize,
-        global_nodes.as_raw(),
-        executor,
-        max_workers,
-    )?;
+    let (mut root_arena, root_lease) =
+        solve_subtree_shared_owned::<IS_TORUS, OPEN_BOUNDARY, UNIT_WEIGHT>(
+            grid,
+            config,
+            edge_weights,
+            &x_cuts,
+            &y_cuts,
+            defect_tree,
+            0,
+            tx_usize,
+            0,
+            ty_usize,
+            global_nodes.lease(),
+            executor,
+            max_workers,
+        )?;
+    let _ = root_lease;
 
     debug_assert_eq!(root_arena.rect, TileRect { x0: 0, x1: w, y0: 0, y1: h });
     debug_assert!(root_arena.paused_trees.is_empty());
@@ -2703,6 +2908,7 @@ fn solve_parallel_typed<
 
 #[allow(clippy::too_many_arguments)]
 fn solve_subtree_shared_owned<
+    'a,
     const IS_TORUS: bool,
     const OPEN_BOUNDARY: bool,
     const UNIT_WEIGHT: bool,
@@ -2717,10 +2923,10 @@ fn solve_subtree_shared_owned<
     ix1: usize,
     iy0: usize,
     iy1: usize,
-    global_nodes: GlobalNodeRaw<'_>,
+    lease: TileLease<'a>,
     executor: ParallelExecutor,
     max_workers: usize,
-) -> Result<TileArena, WarpError> {
+) -> Result<(TileArena, TileLease<'a>), WarpError> {
     let nx = ix1 - ix0;
     let ny = iy1 - iy0;
 
@@ -2734,14 +2940,17 @@ fn solve_subtree_shared_owned<
                 y0: y_cuts[iy0],
                 y1: y_cuts[iy1],
             };
-            solve_leaf_tile_shared_owned::<IS_TORUS, OPEN_BOUNDARY, UNIT_WEIGHT>(
+            debug_assert_eq!(lease.rect(), rect);
+            let mut lease = lease;
+            let arena = solve_leaf_tile_shared_owned::<IS_TORUS, OPEN_BOUNDARY, UNIT_WEIGHT>(
                 grid,
                 config,
                 edge_weights,
                 rect,
                 global_defects,
-                global_nodes,
-            )
+                &mut lease,
+            )?;
+            Ok((arena, lease))
         }
         TileDefectTree::Split { first, second } => {
             let rect_w = x_cuts[ix1] - x_cuts[ix0];
@@ -2750,6 +2959,7 @@ fn solve_subtree_shared_owned<
 
             let (first_res, second_res) = if split_y {
                 let im = iy0 + ny / 2;
+                let (lease_first, lease_second) = lease.split_y(y_cuts[im]);
                 exec_join(
                     executor,
                     max_workers,
@@ -2765,7 +2975,7 @@ fn solve_subtree_shared_owned<
                             ix1,
                             iy0,
                             im,
-                            global_nodes,
+                            lease_first,
                             executor,
                             max_workers,
                         )
@@ -2782,7 +2992,7 @@ fn solve_subtree_shared_owned<
                             ix1,
                             im,
                             iy1,
-                            global_nodes,
+                            lease_second,
                             executor,
                             max_workers,
                         )
@@ -2790,6 +3000,7 @@ fn solve_subtree_shared_owned<
                 )
             } else {
                 let im = ix0 + nx / 2;
+                let (lease_first, lease_second) = lease.split_x(x_cuts[im]);
                 exec_join(
                     executor,
                     max_workers,
@@ -2805,7 +3016,7 @@ fn solve_subtree_shared_owned<
                             im,
                             iy0,
                             iy1,
-                            global_nodes,
+                            lease_first,
                             executor,
                             max_workers,
                         )
@@ -2822,7 +3033,7 @@ fn solve_subtree_shared_owned<
                             ix1,
                             iy0,
                             iy1,
-                            global_nodes,
+                            lease_second,
                             executor,
                             max_workers,
                         )
@@ -2830,16 +3041,19 @@ fn solve_subtree_shared_owned<
                 )
             };
 
-            let mut merged = merge_shared_tiles_mode::<UNIT_WEIGHT>(
-                first_res?,
-                second_res?,
-                global_nodes,
+            let (first_arena, first_lease) = first_res?;
+            let (second_arena, second_lease) = second_res?;
+            let (mut merged, mut merged_lease) = merge_shared_tiles_mode::<UNIT_WEIGHT>(
+                first_arena,
+                second_arena,
+                first_lease,
+                second_lease,
                 IS_TORUS,
                 executor,
                 max_workers,
             )?;
 
-            let mut backing = SharedGlobalBacking::new(global_nodes, merged.rect);
+            let mut backing = SharedGlobalBacking::new(&mut merged_lease);
             resume_merged_arena_with_backing::<IS_TORUS, OPEN_BOUNDARY, UNIT_WEIGHT, _>(
                 grid,
                 edge_weights,
@@ -2847,7 +3061,7 @@ fn solve_subtree_shared_owned<
                 &mut backing,
             )?;
 
-            Ok(merged)
+            Ok((merged, merged_lease))
         }
     }
 }
@@ -2855,6 +3069,7 @@ fn solve_subtree_shared_owned<
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn solve_subtree_shared<
+    'a,
     const IS_TORUS: bool,
     const OPEN_BOUNDARY: bool,
     const UNIT_WEIGHT: bool,
@@ -2870,10 +3085,10 @@ fn solve_subtree_shared<
     ix1: usize,
     iy0: usize,
     iy1: usize,
-    global_nodes: GlobalNodeRaw<'_>,
+    lease: TileLease<'a>,
     executor: ParallelExecutor,
     max_workers: usize,
-) -> Result<TileArena, WarpError> {
+) -> Result<(TileArena, TileLease<'a>), WarpError> {
     let mut cloned = tile_defects.to_vec();
     let tree = build_tile_defect_tree(x_cuts, y_cuts, tx_total, &mut cloned, ix0, ix1, iy0, iy1);
     drop(cloned);
@@ -2888,7 +3103,7 @@ fn solve_subtree_shared<
         ix1,
         iy0,
         iy1,
-        global_nodes,
+        lease,
         executor,
         max_workers,
     )
@@ -2905,7 +3120,7 @@ fn solve_leaf_tile_shared<
     edge_weights: Option<&GridEdgeWeights>,
     rect: TileRect,
     global_defects: &[u32],
-    global_nodes: GlobalNodeRaw<'_>,
+    lease: &mut TileLease<'_>,
 ) -> Result<TileArena, WarpError> {
     solve_leaf_tile_shared_owned::<IS_TORUS, OPEN_BOUNDARY, UNIT_WEIGHT>(
         grid,
@@ -2913,7 +3128,7 @@ fn solve_leaf_tile_shared<
         edge_weights,
         rect,
         global_defects.to_vec(),
-        global_nodes,
+        lease,
     )
 }
 
@@ -2927,7 +3142,7 @@ fn solve_leaf_tile_shared_owned<
     edge_weights: Option<&GridEdgeWeights>,
     rect: TileRect,
     global_defects: Vec<u32>,
-    global_nodes: GlobalNodeRaw<'_>,
+    lease: &mut TileLease<'_>,
 ) -> Result<TileArena, WarpError> {
     let mut arena = TileArena::new_shared_for_mode(
         rect,
@@ -2939,7 +3154,7 @@ fn solve_leaf_tile_shared_owned<
         return Ok(arena);
     }
 
-    let mut backing = SharedGlobalBacking::new(global_nodes, rect);
+    let mut backing = SharedGlobalBacking::new(lease);
 
     for (idx, &d_global) in global_defects.iter().enumerate() {
         if backing.owner(&arena, d_global) != NONE_U32 {
@@ -3018,61 +3233,34 @@ fn prematch_distance_1_shared(
     arena: &mut TileArena,
     backing: &SharedGlobalBacking<'_>,
 ) -> u32 {
-    let n_def = arena.num_defects as usize;
+    let n_def = arena.num_defects;
     let rect = arena.rect;
     let gw = grid.width();
-    let mut paired = 0u32;
-
-    for r in 0..n_def {
-        if arena.match_region[r] != NONE_U32 {
-            continue;
-        }
-        let u = arena.leaf_node[r];
-        let (gy, gx) = grid.divmod_width(u);
-        let mut deg = 0u32;
-        let mut last_nbr_r = NONE_U32;
-        let nbrs = [
-            if gx > rect.x0 { Some(u - 1) } else { None },
-            if gx + 1 < rect.x1 { Some(u + 1) } else { None },
-            if gy > rect.y0 { Some(u - gw) } else { None },
-            if gy + 1 < rect.y1 { Some(u + gw) } else { None },
-        ];
-        for nbr in nbrs.into_iter().flatten() {
-            let vr = backing.owner(arena, nbr);
-            if vr != NONE_U32 && vr != (r as u32) && arena.match_region[vr as usize] == NONE_U32 {
-                deg += 1;
-                last_nbr_r = vr;
+    prematch_two_pass(
+        arena,
+        0,
+        n_def,
+        |a, r| a.match_region[r as usize] == NONE_U32,
+        |a, r| {
+            let u = a.leaf_node[r as usize];
+            let (gy, gx) = grid.divmod_width(u);
+            let mut out = [NONE_U32; 4];
+            if gx > rect.x0 {
+                out[0] = backing.owner(a, u - 1);
             }
-        }
-        if deg == 1 && last_nbr_r != NONE_U32 {
-            pair_dist1_tiled(arena, r as u32, last_nbr_r);
-            paired += 1;
-        }
-    }
-
-    for r in 0..n_def {
-        if arena.match_region[r] != NONE_U32 {
-            continue;
-        }
-        let u = arena.leaf_node[r];
-        let (gy, gx) = grid.divmod_width(u);
-        let nbrs = [
-            if gx > rect.x0 { Some(u - 1) } else { None },
-            if gx + 1 < rect.x1 { Some(u + 1) } else { None },
-            if gy > rect.y0 { Some(u - gw) } else { None },
-            if gy + 1 < rect.y1 { Some(u + gw) } else { None },
-        ];
-        for nbr in nbrs.into_iter().flatten() {
-            let vr = backing.owner(arena, nbr);
-            if vr != NONE_U32 && vr != (r as u32) && arena.match_region[vr as usize] == NONE_U32 {
-                pair_dist1_tiled(arena, r as u32, vr);
-                paired += 1;
-                break;
+            if gx + 1 < rect.x1 {
+                out[1] = backing.owner(a, u + 1);
             }
-        }
-    }
-
-    paired
+            if gy > rect.y0 {
+                out[2] = backing.owner(a, u - gw);
+            }
+            if gy + 1 < rect.y1 {
+                out[3] = backing.owner(a, u + gw);
+            }
+            out
+        },
+        pair_dist1_tiled,
+    )
 }
 
 #[inline]
@@ -3380,19 +3568,59 @@ fn remap_owned_heads_with_map_rec(
     va + vb
 }
 
+#[cfg(debug_assertions)]
+fn debug_verify_sparse_ownership(raw: GlobalNodeRaw<'_>, arena: &TileArena) {
+    let mut seen = std::collections::HashSet::with_capacity(arena.owned_count as usize);
+    let n_reg = arena.state.len();
+    for (r, &head) in arena.owned_head.iter().enumerate() {
+        let mut v = head;
+        while v != NONE_U32 {
+            raw.debug_assert_in_rect(arena.rect, v);
+            assert!(
+                seen.insert(v),
+                "sparse ownership cycle or duplicate vertex {v} in region {r}"
+            );
+            unsafe {
+                let o = *raw.owner.add(v as usize);
+                assert_eq!(
+                    o,
+                    (r as u32) + 1,
+                    "sparse ownership owner mismatch at vertex {v}: expected {}, got {o}",
+                    (r as u32) + 1
+                );
+                let sl = *raw.source_leaf.add(v as usize);
+                assert!(
+                    (sl as usize) < n_reg,
+                    "sparse ownership invalid source_leaf {sl} at vertex {v}"
+                );
+                v = *raw.vert_next.add(v as usize);
+            }
+        }
+    }
+    assert_eq!(
+        seen.len(),
+        arena.owned_count as usize,
+        "sparse ownership count mismatch"
+    );
+}
+
 fn remap_global_nodes_inplace(
-    raw: GlobalNodeRaw<'_>,
+    lease: &mut TileLease<'_>,
     second: &TileArena,
     r_off: u32,
     executor: ParallelExecutor,
     max_workers: usize,
 ) {
+    let raw = lease.raw;
     if r_off == 0 || second.owned_count == 0 {
         return;
     }
     let rect = second.rect;
+    debug_assert_eq!(lease.rect, rect);
     let total_rect_nodes = u64::from(rect.num_nodes());
     if u64::from(second.owned_count) * 4 < total_rect_nodes {
+        #[cfg(debug_assertions)]
+        debug_verify_sparse_ownership(raw, second);
         let visited = remap_owned_heads_inplace_rec(
             raw,
             rect,
@@ -3428,18 +3656,22 @@ fn remap_global_nodes_inplace(
 }
 
 fn remap_global_nodes_with_map(
-    raw: GlobalNodeRaw<'_>,
+    lease: &mut TileLease<'_>,
     arena: &TileArena,
     map: &[u32],
     executor: ParallelExecutor,
     max_workers: usize,
 ) {
+    let raw = lease.raw;
     if arena.owned_count == 0 {
         return;
     }
     let rect = arena.rect;
+    debug_assert_eq!(lease.rect, rect);
     let total_rect_nodes = u64::from(rect.num_nodes());
     if u64::from(arena.owned_count) * 4 < total_rect_nodes {
+        #[cfg(debug_assertions)]
+        debug_verify_sparse_ownership(raw, arena);
         let visited = remap_owned_heads_with_map_rec(
             raw,
             rect,
@@ -4460,32 +4692,44 @@ fn merge_demand_zero_i32_exec(
 }
 
 #[cfg(test)]
-fn merge_shared_tiles(
+fn merge_shared_tiles<'a>(
     first: TileArena,
     second: TileArena,
-    raw: GlobalNodeRaw<'_>,
+    first_lease: TileLease<'a>,
+    second_lease: TileLease<'a>,
     is_torus: bool,
     executor: ParallelExecutor,
     max_workers: usize,
-) -> TileArena {
-    merge_shared_tiles_mode::<true>(first, second, raw, is_torus, executor, max_workers)
-        .expect("merge shared tiles")
+) -> (TileArena, TileLease<'a>) {
+    merge_shared_tiles_mode::<true>(
+        first,
+        second,
+        first_lease,
+        second_lease,
+        is_torus,
+        executor,
+        max_workers,
+    )
+    .expect("merge shared tiles")
 }
 
-pub(crate) fn merge_shared_tiles_mode<const UNIT_WEIGHT: bool>(
+pub(crate) fn merge_shared_tiles_mode<'a, const UNIT_WEIGHT: bool>(
     mut first: TileArena,
     mut second: TileArena,
-    raw: GlobalNodeRaw<'_>,
+    mut first_lease: TileLease<'a>,
+    mut second_lease: TileLease<'a>,
     is_torus: bool,
     executor: ParallelExecutor,
     max_workers: usize,
-) -> Result<TileArena, WarpError> {
+) -> Result<(TileArena, TileLease<'a>), WarpError> {
     let merged_rect = TileRect {
         x0: first.rect.x0.min(second.rect.x0),
         x1: first.rect.x1.max(second.rect.x1),
         y0: first.rect.y0.min(second.rect.y0),
         y1: first.rect.y1.max(second.rect.y1),
     };
+    debug_assert_eq!(first_lease.rect(), first.rect);
+    debug_assert_eq!(second_lease.rect(), second.rect);
     debug_assert!(
         (first.rect.x0 == second.rect.x0
             && first.rect.x1 == second.rect.x1
@@ -4581,6 +4825,7 @@ pub(crate) fn merge_shared_tiles_mode<const UNIT_WEIGHT: bool>(
     if second_live > first_live || (second_live == first_live && first_dead > 0 && second_dead == 0)
     {
         std::mem::swap(&mut first, &mut second);
+        std::mem::swap(&mut first_lease, &mut second_lease);
         std::mem::swap(&mut first_n, &mut second_n);
         std::mem::swap(&mut first_dead, &mut second_dead);
         std::mem::swap(&mut first_live, &mut second_live);
@@ -4589,8 +4834,20 @@ pub(crate) fn merge_shared_tiles_mode<const UNIT_WEIGHT: bool>(
         std::mem::swap(&mut first_chunks, &mut second_chunks);
     }
 
-    let opened_first = opened_seams(first.rect, merged_rect, raw.width, raw.height, is_torus);
-    let opened_second = opened_seams(second.rect, merged_rect, raw.width, raw.height, is_torus);
+    let opened_first = opened_seams(
+        first.rect,
+        merged_rect,
+        first_lease.raw.width,
+        first_lease.raw.height,
+        is_torus,
+    );
+    let opened_second = opened_seams(
+        second.rect,
+        merged_rect,
+        second_lease.raw.width,
+        second_lease.raw.height,
+        is_torus,
+    );
 
     let new_r_len = first_live + second_live;
     let total_live_blossoms = first_live_blossoms + sec_live_blossoms;
@@ -4643,12 +4900,12 @@ pub(crate) fn merge_shared_tiles_mode<const UNIT_WEIGHT: bool>(
                     executor,
                     max_workers,
                 );
-                remap_global_nodes_with_map(raw, first_ref, &fmap, executor, max_workers);
+                remap_global_nodes_with_map(&mut first_lease, first_ref, &fmap, executor, max_workers);
                 Some(fmap)
             },
             || {
                 if second_dead == 0 {
-                    remap_global_nodes_inplace(raw, second_ref, r_off, executor, max_workers);
+                    remap_global_nodes_inplace(&mut second_lease, second_ref, r_off, executor, max_workers);
                     None
                 } else {
                     let smap = build_compact_map_exec(
@@ -4658,7 +4915,7 @@ pub(crate) fn merge_shared_tiles_mode<const UNIT_WEIGHT: bool>(
                         executor,
                         max_workers,
                     );
-                    remap_global_nodes_with_map(raw, second_ref, &smap, executor, max_workers);
+                    remap_global_nodes_with_map(&mut second_lease, second_ref, &smap, executor, max_workers);
                     Some(smap)
                 }
             },
@@ -4666,11 +4923,11 @@ pub(crate) fn merge_shared_tiles_mode<const UNIT_WEIGHT: bool>(
     } else if first_dead > 0 {
         let fmap =
             build_compact_map_exec(&first.state, &first_chunks.reg, 0, executor, max_workers);
-        remap_global_nodes_with_map(raw, &first, &fmap, executor, max_workers);
+        remap_global_nodes_with_map(&mut first_lease, &first, &fmap, executor, max_workers);
         (Some(fmap), None)
     } else if second_live > 0 {
         if second_dead == 0 {
-            remap_global_nodes_inplace(raw, &second, r_off, executor, max_workers);
+            remap_global_nodes_inplace(&mut second_lease, &second, r_off, executor, max_workers);
             (None, None)
         } else {
             let smap = build_compact_map_exec(
@@ -4680,12 +4937,13 @@ pub(crate) fn merge_shared_tiles_mode<const UNIT_WEIGHT: bool>(
                 executor,
                 max_workers,
             );
-            remap_global_nodes_with_map(raw, &second, &smap, executor, max_workers);
+            remap_global_nodes_with_map(&mut second_lease, &second, &smap, executor, max_workers);
             (None, Some(smap))
         }
     } else {
         (None, None)
     };
+    let merged_lease = TileLease::reunify(first_lease, second_lease);
 
     first.rect = merged_rect;
     first.tw_div = MagicDiv::new(merged_rect.width());
@@ -5204,7 +5462,7 @@ pub(crate) fn merge_shared_tiles_mode<const UNIT_WEIGHT: bool>(
         .max(second.stats.tile_merge_rounds)
         + 1;
 
-    Ok(first)
+    Ok((first, merged_lease))
 }
 
 #[inline]
@@ -5437,6 +5695,7 @@ pub(crate) fn resume_merged_arena_with_backing<
     Ok(())
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_blossom_loop<
     const IS_TORUS: bool,
@@ -5550,6 +5809,7 @@ pub(crate) fn run_blossom_loop_with_backing<
     Ok(())
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 #[inline]
 pub(crate) fn schedule_outgoing_vertex_tiled<
@@ -7293,61 +7553,33 @@ fn freeze_expanded_pair_tiled<const UNIT_WEIGHT: bool>(
 }
 
 #[inline]
-fn leaf_dual_sum_below_lca_tiled(
+fn leaf_dual_sum_until_tiled(arena: &TileArena, leaf: u32, stop_blossom: u32) -> i64 {
+    let mut sum = 0i64;
+    let mut cur = leaf;
+    while cur != stop_blossom && cur != NONE_U32 {
+        sum += arena.radius_offset_of(cur as usize);
+        cur = arena.parent_blossom_of(cur);
+    }
+    debug_assert_eq!(cur, stop_blossom);
+    sum
+}
+
+#[inline]
+fn leaf_dual_sum_below_ancestor_tiled(
     arena: &TileArena,
     leaf_a: u32,
     leaf_b: u32,
-    anc_a: &mut Vec<u32>,
+    stop_blossom: u32,
 ) -> i64 {
     debug_assert_ne!(leaf_a, leaf_b);
     let pa = arena.parent_blossom[leaf_a as usize];
     let pb = arena.parent_blossom[leaf_b as usize];
     if pa == pb {
+        debug_assert_eq!(decode_opt_region(pa), stop_blossom);
         return arena.radius_offset_of(leaf_a as usize) + arena.radius_offset_of(leaf_b as usize);
     }
-    leaf_dual_sum_below_lca_tiled_slow(arena, leaf_a, leaf_b, anc_a)
-}
-
-fn leaf_dual_sum_below_lca_tiled_slow(
-    arena: &TileArena,
-    leaf_a: u32,
-    leaf_b: u32,
-    anc_a: &mut Vec<u32>,
-) -> i64 {
-    let mut sum = 0i64;
-    anc_a.clear();
-    let mut cur = leaf_a;
-    while cur != NONE_U32 {
-        anc_a.push(cur);
-        cur = arena.parent_blossom_of(cur);
-    }
-    let mut lca = NONE_U32;
-    let mut cur_b = leaf_b;
-    while cur_b != NONE_U32 {
-        if anc_a.contains(&cur_b) {
-            lca = cur_b;
-            break;
-        }
-        sum += arena.radius_offset_of(cur_b as usize);
-        cur_b = arena.parent_blossom_of(cur_b);
-    }
-    for &r in anc_a.iter() {
-        if r == lca {
-            break;
-        }
-        sum += arena.radius_offset_of(r as usize);
-    }
-    sum
-}
-
-fn leaf_dual_sum_total_tiled(arena: &TileArena, leaf: u32) -> i64 {
-    let mut sum = 0i64;
-    let mut cur = leaf;
-    while cur != NONE_U32 {
-        sum += arena.radius_offset_of(cur as usize);
-        cur = arena.parent_blossom_of(cur);
-    }
-    sum
+    leaf_dual_sum_until_tiled(arena, leaf_a, stop_blossom)
+        + leaf_dual_sum_until_tiled(arena, leaf_b, stop_blossom)
 }
 
 pub(crate) type ExtractedMatching = (Vec<MatchedPair>, u64, Option<[bool; 2]>);
@@ -7366,10 +7598,19 @@ pub(crate) fn extract_matching_tiled_inner<const IS_TORUS: bool, const UNIT_WEIG
     arena: &TileArena,
     edge_weights: Option<&GridEdgeWeights>,
 ) -> Result<(ExtractedMatching, bool), WarpError> {
+    extract_matching_tiled_with_stats::<IS_TORUS, UNIT_WEIGHT>(grid, arena, edge_weights)
+        .map(|(extracted, used_pf, _)| (extracted, used_pf))
+}
+
+fn extract_matching_tiled_with_stats<const IS_TORUS: bool, const UNIT_WEIGHT: bool>(
+    grid: &ImplicitGrid,
+    arena: &TileArena,
+    edge_weights: Option<&GridEdgeWeights>,
+) -> Result<(ExtractedMatching, bool, usize), WarpError> {
     let n_regions = arena.state.len();
     let mut pairs = Vec::with_capacity((arena.num_defects as usize).div_ceil(2));
     let mut unpack_stack: Vec<u32> = Vec::new();
-    let mut anc_scratch: Vec<u32> = Vec::new();
+    let mut max_unpack_depth = 0usize;
     let mut torus_finder: Option<WeightedTorusPathFinder> = None;
     let torus_ew = if IS_TORUS && !UNIT_WEIGHT {
         Some(edge_weights.ok_or(WarpError::WeightLengthMismatch)?)
@@ -7390,7 +7631,7 @@ pub(crate) fn extract_matching_tiled_inner<const IS_TORUS: bool, const UNIT_WEIG
             let weight = if UNIT_WEIGHT {
                 grid.boundary_distance(u.0)
             } else {
-                dual_sum_2x_to_weight_u32(leaf_dual_sum_total_tiled(arena, leaf))?
+                dual_sum_2x_to_weight_u32(leaf_dual_sum_until_tiled(arena, leaf, NONE_U32))?
             };
             pairs.push(MatchedPair {
                 u,
@@ -7401,7 +7642,11 @@ pub(crate) fn extract_matching_tiled_inner<const IS_TORUS: bool, const UNIT_WEIG
             total_weight = total_weight
                 .checked_add(u64::from(weight))
                 .ok_or(WarpError::WeightOverflow)?;
-            unpack_stack.push(r as u32);
+            let r_u32 = r as u32;
+            if arena.is_blossom(r_u32) {
+                unpack_stack.push(r_u32);
+                max_unpack_depth = max_unpack_depth.max(unpack_stack.len());
+            }
         } else if m != NONE_U32 && (r as u32) < m {
             let lu = arena.match_my_leaf_of(r as u32);
             let lv = arena.match_my_leaf_of(m);
@@ -7410,11 +7655,8 @@ pub(crate) fn extract_matching_tiled_inner<const IS_TORUS: bool, const UNIT_WEIG
             let (weight, crossing) = if UNIT_WEIGHT {
                 grid.manhattan_distance(u, v)
             } else {
-                let w = dual_sum_2x_to_weight_u32(leaf_dual_sum_below_lca_tiled(
-                    arena,
-                    lu,
-                    lv,
-                    &mut anc_scratch,
+                let w = dual_sum_2x_to_weight_u32(leaf_dual_sum_below_ancestor_tiled(
+                    arena, lu, lv, NONE_U32,
                 ))?;
                 let c = if let Some(ew) = torus_ew {
                     weighted_torus_crossing_lazy(grid, ew, &mut torus_finder, u, v, w)?
@@ -7436,19 +7678,26 @@ pub(crate) fn extract_matching_tiled_inner<const IS_TORUS: bool, const UNIT_WEIG
             total_weight = total_weight
                 .checked_add(u64::from(weight))
                 .ok_or(WarpError::WeightOverflow)?;
-            unpack_stack.push(r as u32);
-            unpack_stack.push(m);
+            let r_u32 = r as u32;
+            if arena.is_blossom(r_u32) {
+                unpack_stack.push(r_u32);
+            }
+            if arena.is_blossom(m) {
+                unpack_stack.push(m);
+            }
+            max_unpack_depth = max_unpack_depth.max(unpack_stack.len());
         }
     }
 
     while let Some(b) = unpack_stack.pop() {
-        if !arena.is_blossom(b) {
-            continue;
-        }
+        debug_assert!(arena.is_blossom(b));
         let (start, len) = arena.blossom_span_of(b);
         let s = start as usize;
         let l = len as usize;
-        unpack_stack.push(arena.blossom_children_pool[s]);
+        let c0 = arena.blossom_children_pool[s];
+        if arena.is_blossom(c0) {
+            unpack_stack.push(c0);
+        }
         let mut i = 1usize;
         while i < l {
             let c1 = arena.blossom_children_pool[s + i];
@@ -7459,11 +7708,8 @@ pub(crate) fn extract_matching_tiled_inner<const IS_TORUS: bool, const UNIT_WEIG
             let (weight, crossing) = if UNIT_WEIGHT {
                 grid.manhattan_distance(u, v)
             } else {
-                let w = dual_sum_2x_to_weight_u32(leaf_dual_sum_below_lca_tiled(
-                    arena,
-                    lu,
-                    lv,
-                    &mut anc_scratch,
+                let w = dual_sum_2x_to_weight_u32(leaf_dual_sum_below_ancestor_tiled(
+                    arena, lu, lv, b,
                 ))?;
                 let c = if let Some(ew) = torus_ew {
                     weighted_torus_crossing_lazy(grid, ew, &mut torus_finder, u, v, w)?
@@ -7485,15 +7731,20 @@ pub(crate) fn extract_matching_tiled_inner<const IS_TORUS: bool, const UNIT_WEIG
             total_weight = total_weight
                 .checked_add(u64::from(weight))
                 .ok_or(WarpError::WeightOverflow)?;
-            unpack_stack.push(c1);
-            unpack_stack.push(c2);
+            if arena.is_blossom(c1) {
+                unpack_stack.push(c1);
+            }
+            if arena.is_blossom(c2) {
+                unpack_stack.push(c2);
+            }
             i += 2;
         }
+        max_unpack_depth = max_unpack_depth.max(unpack_stack.len());
     }
 
     let homology_winding = if IS_TORUS { Some(winding) } else { None };
     let used_path_finder = torus_finder.is_some();
-    Ok(((pairs, total_weight, homology_winding), used_path_finder))
+    Ok(((pairs, total_weight, homology_winding), used_path_finder, max_unpack_depth))
 }
 
 pub(crate) fn compute_dual_objective_2x_tiled(arena: &TileArena) -> i64 {
@@ -7635,7 +7886,7 @@ mod tests {
             tile_defects[iy * 2 + ix].push(d.0);
         }
         let mut global_nodes = GlobalNodeArena::new(64, 64);
-        let root = solve_subtree_shared::<true, false, true>(
+        let (root, _root_lease) = solve_subtree_shared::<true, false, true>(
             &grid,
             &cfg,
             None,
@@ -7647,7 +7898,7 @@ mod tests {
             2,
             0,
             2,
-            global_nodes.as_raw(),
+            global_nodes.lease(),
             ParallelExecutor::SpinPool,
             3,
         )
@@ -7688,7 +7939,7 @@ mod tests {
             y1: 8,
         };
         let mut global_nodes = GlobalNodeArena::new(16, 8);
-        let raw = global_nodes.as_raw();
+        let (mut left_lease, mut right_lease) = global_nodes.lease().split_x(8);
         let left_defects = vec![4 * 16 + 1, 4 * 16 + 4, 4 * 16 + 6];
         let left = solve_leaf_tile_shared::<false, false, true>(
             &grid,
@@ -7696,7 +7947,7 @@ mod tests {
             None,
             left_rect,
             &left_defects,
-            raw,
+            &mut left_lease,
         )
         .expect("left leaf solve");
         assert_eq!(left.paused_trees.len(), 1);
@@ -7721,16 +7972,24 @@ mod tests {
             None,
             right_rect,
             &[4 * 16 + 10],
-            raw,
+            &mut right_lease,
         )
         .expect("right leaf solve");
-        let mut merged = merge_shared_tiles(left, right, raw, false, ParallelExecutor::SpinPool, 1);
+        let (mut merged, mut merged_lease) = merge_shared_tiles(
+            left,
+            right,
+            left_lease,
+            right_lease,
+            false,
+            ParallelExecutor::SpinPool,
+            1,
+        );
         assert!(merged.owner.is_empty());
         assert!(merged.source_leaf.is_empty());
         assert!(merged.vert_next.is_empty());
         assert!(merged.frozen_excess.is_empty());
         assert_eq!(merged.paused_trees.len(), 2);
-        let mut backing = SharedGlobalBacking::new(raw, merged.rect);
+        let mut backing = SharedGlobalBacking::new(&mut merged_lease);
         resume_merged_arena_with_backing::<false, false, true, _>(
             &grid,
             None,
@@ -7788,7 +8047,7 @@ mod tests {
             tile_defects[iy * 2 + ix].push(d);
         }
         let mut global_nodes = GlobalNodeArena::new(l, l);
-        let root = solve_subtree_shared::<true, false, true>(
+        let (root, _root_lease) = solve_subtree_shared::<true, false, true>(
             &grid,
             &cfg,
             None,
@@ -7800,7 +8059,7 @@ mod tests {
             2,
             0,
             2,
-            global_nodes.as_raw(),
+            global_nodes.lease(),
             ParallelExecutor::SpinPool,
             3,
         )
@@ -7922,14 +8181,14 @@ mod tests {
         }
 
         let mut global_nodes = GlobalNodeArena::new(w, h);
-        let raw = global_nodes.as_raw();
+        let (mut left_lease, mut right_lease) = global_nodes.lease().split_x(w / 2);
         let left = solve_leaf_tile_shared::<true, false, true>(
             &grid,
             &cfg,
             None,
             left_rect,
             &left_defects,
-            raw,
+            &mut left_lease,
         )
         .expect("left leaf");
         let right = solve_leaf_tile_shared::<true, false, true>(
@@ -7938,7 +8197,7 @@ mod tests {
             None,
             right_rect,
             &right_defects,
-            raw,
+            &mut right_lease,
         )
         .expect("right leaf");
 
@@ -7974,7 +8233,15 @@ mod tests {
                 .min(total_live_blossoms.max(64).saturating_add(paused_total.saturating_mul(2)))
         };
 
-        let mut merged = merge_shared_tiles(left, right, raw, true, ParallelExecutor::SpinPool, 1);
+        let (mut merged, mut merged_lease) = merge_shared_tiles(
+            left,
+            right,
+            left_lease,
+            right_lease,
+            true,
+            ParallelExecutor::SpinPool,
+            1,
+        );
         assert_eq!(merged.count_dead_regions(), 0);
         assert_eq!(merged.state.len(), new_r_len);
         assert_eq!(merged.tw_div.divisor(), merged.rect.width());
@@ -8004,7 +8271,7 @@ mod tests {
                 >= merged.blossom_edges_pool.len() + expected_span_headroom * 6
         );
 
-        let mut backing = SharedGlobalBacking::new(raw, merged.rect);
+        let mut backing = SharedGlobalBacking::new(&mut merged_lease);
         resume_merged_arena_with_backing::<true, false, true, _>(
             &grid,
             None,
@@ -8064,9 +8331,12 @@ mod tests {
             ..SolverConfig::default()
         };
         let mut global_nodes = GlobalNodeArena::new(w, h);
-        let raw = global_nodes.as_raw();
+        let (top_lease, bot_lease) = global_nodes.lease().split_y(h / 2);
+        let (mut tl_lease, mut tr_lease) = top_lease.split_x(w / 2);
+        let (mut bl_lease, mut br_lease) = bot_lease.split_x(w / 2);
 
-        let solve_shared_quad = |rect: TileRect| -> TileArena {
+        let solve_shared_quad = |lease: &mut TileLease<'_>| -> TileArena {
+            let rect = lease.rect();
             let mut quad_defs = Vec::new();
             for &d in &defects_u32 {
                 let (gy, gx) = grid.divmod_width(d);
@@ -8074,42 +8344,23 @@ mod tests {
                     quad_defs.push(d);
                 }
             }
-            solve_leaf_tile_shared::<false, false, true>(&grid, &cfg, None, rect, &quad_defs, raw)
+            solve_leaf_tile_shared::<false, false, true>(&grid, &cfg, None, rect, &quad_defs, lease)
                 .expect("shared quad")
         };
 
-        let tl = solve_shared_quad(TileRect {
-            x0: 0,
-            x1: w / 2,
-            y0: 0,
-            y1: h / 2,
-        });
-        let tr = solve_shared_quad(TileRect {
-            x0: w / 2,
-            x1: w,
-            y0: 0,
-            y1: h / 2,
-        });
-        let bl = solve_shared_quad(TileRect {
-            x0: 0,
-            x1: w / 2,
-            y0: h / 2,
-            y1: h,
-        });
-        let br = solve_shared_quad(TileRect {
-            x0: w / 2,
-            x1: w,
-            y0: h / 2,
-            y1: h,
-        });
+        let tl = solve_shared_quad(&mut tl_lease);
+        let tr = solve_shared_quad(&mut tr_lease);
+        let bl = solve_shared_quad(&mut bl_lease);
+        let br = solve_shared_quad(&mut br_lease);
         assert!(tl.count_dead_regions() + tr.count_dead_regions() > 0);
         assert!(bl.count_dead_regions() + br.count_dead_regions() > 0);
 
-        let mut top = merge_shared_tiles(tl, tr, raw, false, ParallelExecutor::SpinPool, 1);
+        let (mut top, mut top_lease) =
+            merge_shared_tiles(tl, tr, tl_lease, tr_lease, false, ParallelExecutor::SpinPool, 1);
         assert_eq!(top.count_dead_regions(), 0);
         assert!(top.state.capacity() >= top.state.len() + 64);
         assert!(top.compact_blossom_meta.capacity() >= top.compact_blossom_meta.len() + 64);
-        let mut top_backing = SharedGlobalBacking::new(raw, top.rect);
+        let mut top_backing = SharedGlobalBacking::new(&mut top_lease);
         resume_merged_arena_with_backing::<false, false, true, _>(
             &grid,
             None,
@@ -8118,9 +8369,10 @@ mod tests {
         )
         .expect("resume top");
 
-        let mut bot = merge_shared_tiles(bl, br, raw, false, ParallelExecutor::SpinPool, 1);
+        let (mut bot, mut bot_lease) =
+            merge_shared_tiles(bl, br, bl_lease, br_lease, false, ParallelExecutor::SpinPool, 1);
         assert_eq!(bot.count_dead_regions(), 0);
-        let mut bot_backing = SharedGlobalBacking::new(raw, bot.rect);
+        let mut bot_backing = SharedGlobalBacking::new(&mut bot_lease);
         resume_merged_arena_with_backing::<false, false, true, _>(
             &grid,
             None,
@@ -8129,10 +8381,11 @@ mod tests {
         )
         .expect("resume bot");
 
-        let mut full = merge_shared_tiles(top, bot, raw, false, ParallelExecutor::SpinPool, 1);
+        let (mut full, mut full_lease) =
+            merge_shared_tiles(top, bot, top_lease, bot_lease, false, ParallelExecutor::SpinPool, 1);
         assert_eq!(full.count_dead_regions(), 0);
         assert!(full.state.capacity() >= full.state.len());
-        let mut full_backing = SharedGlobalBacking::new(raw, full.rect);
+        let mut full_backing = SharedGlobalBacking::new(&mut full_lease);
         resume_merged_arena_with_backing::<false, false, true, _>(
             &grid,
             None,
@@ -8564,7 +8817,7 @@ mod tests {
             tile_defects[usize::from(gy >= open_l / 2) * 2 + usize::from(gx >= open_l / 2)].push(d);
         }
         let mut global_nodes = GlobalNodeArena::new(open_l, open_l);
-        let open_root = solve_subtree_shared::<false, true, true>(
+        let (open_root, _open_lease) = solve_subtree_shared::<false, true, true>(
             &open_grid,
             &cfg,
             None,
@@ -8576,7 +8829,7 @@ mod tests {
             2,
             0,
             2,
-            global_nodes.as_raw(),
+            global_nodes.lease(),
             ParallelExecutor::SpinPool,
             3,
         )
@@ -8642,7 +8895,7 @@ mod tests {
             w_tile_defects[usize::from(gx >= l / 2)].push(d);
         }
         let mut w_global = GlobalNodeArena::new(l, l);
-        let w_root = solve_subtree_shared::<true, false, false>(
+        let (w_root, _w_lease) = solve_subtree_shared::<true, false, false>(
             &w_grid,
             &cfg,
             Some(&ew),
@@ -8654,7 +8907,7 @@ mod tests {
             2,
             0,
             1,
-            w_global.as_raw(),
+            w_global.lease(),
             ParallelExecutor::Rayon,
             3,
         )
@@ -8770,23 +9023,30 @@ mod tests {
 
         {
             let mut global = GlobalNodeArena::new(w, h);
-            let raw = global.as_raw();
+            let (mut left_lease, right_lease) = global.lease().split_x(64);
             let left = solve_leaf_tile_shared::<false, false, true>(
                 &grid,
                 &cfg,
                 None,
                 left_rect,
                 &left_defs,
-                raw,
+                &mut left_lease,
             )
             .expect("left");
             assert!(left.count_dead_regions() > 0);
             let right_empty = TileArena::new_shared(right_rect, 64, 0);
-            let mut merged =
-                merge_shared_tiles(left, right_empty, raw, false, ParallelExecutor::SpinPool, 1);
+            let (mut merged, mut merged_lease) = merge_shared_tiles(
+                left,
+                right_empty,
+                left_lease,
+                right_lease,
+                false,
+                ParallelExecutor::SpinPool,
+                1,
+            );
             assert_eq!(merged.count_dead_regions(), 0);
             assert_eq!(merged.tw_div.divisor(), w);
-            let mut backing = SharedGlobalBacking::new(raw, merged.rect);
+            let mut backing = SharedGlobalBacking::new(&mut merged_lease);
             resume_merged_arena_with_backing::<false, false, true, _>(
                 &grid,
                 None,
@@ -8823,14 +9083,14 @@ mod tests {
             let mut all_defs = left_defs.clone();
             all_defs.extend_from_slice(&right_sparse);
             let mut global = GlobalNodeArena::new(w, h);
-            let raw = global.as_raw();
+            let (mut left_lease, mut right_lease) = global.lease().split_x(64);
             let left = solve_leaf_tile_shared::<false, false, true>(
                 &grid,
                 &cfg,
                 None,
                 left_rect,
                 &left_defs,
-                raw,
+                &mut left_lease,
             )
             .expect("left dense");
             let right = solve_leaf_tile_shared::<false, false, true>(
@@ -8839,15 +9099,22 @@ mod tests {
                 None,
                 right_rect,
                 &right_sparse,
-                raw,
+                &mut right_lease,
             )
             .expect("right sparse");
             assert!(left.count_dead_regions() > 0);
             assert_eq!(right.count_dead_regions(), 0);
-            let mut merged =
-                merge_shared_tiles(left, right, raw, false, ParallelExecutor::SpinPool, 1);
+            let (mut merged, mut merged_lease) = merge_shared_tiles(
+                left,
+                right,
+                left_lease,
+                right_lease,
+                false,
+                ParallelExecutor::SpinPool,
+                1,
+            );
             assert_eq!(merged.count_dead_regions(), 0);
-            let mut backing = SharedGlobalBacking::new(raw, merged.rect);
+            let mut backing = SharedGlobalBacking::new(&mut merged_lease);
             resume_merged_arena_with_backing::<false, false, true, _>(
                 &grid,
                 None,
@@ -8901,14 +9168,14 @@ mod tests {
             let mut all_defs = left_sparse.clone();
             all_defs.extend_from_slice(&right_trimmed);
             let mut global = GlobalNodeArena::new(w, h);
-            let raw = global.as_raw();
+            let (mut left_lease, mut right_lease) = global.lease().split_x(64);
             let left = solve_leaf_tile_shared::<false, false, true>(
                 &grid,
                 &cfg,
                 None,
                 left_rect,
                 &left_sparse,
-                raw,
+                &mut left_lease,
             )
             .expect("left clean");
             let right = solve_leaf_tile_shared::<false, false, true>(
@@ -8917,15 +9184,23 @@ mod tests {
                 None,
                 right_rect,
                 &right_trimmed,
-                raw,
+                &mut right_lease,
             )
             .expect("right dead");
             assert_eq!(left.count_dead_regions(), 0);
             assert!(right.count_dead_regions() > 0);
             assert!(left.state.len() > right.state.len() - right.count_dead_regions());
-            let mut merged = merge_shared_tiles(left, right, raw, false, ParallelExecutor::Rayon, 2);
+            let (mut merged, mut merged_lease) = merge_shared_tiles(
+                left,
+                right,
+                left_lease,
+                right_lease,
+                false,
+                ParallelExecutor::Rayon,
+                2,
+            );
             assert_eq!(merged.count_dead_regions(), 0);
-            let mut backing = SharedGlobalBacking::new(raw, merged.rect);
+            let mut backing = SharedGlobalBacking::new(&mut merged_lease);
             resume_merged_arena_with_backing::<false, false, true, _>(
                 &grid,
                 None,
@@ -8989,7 +9264,8 @@ mod tests {
         };
         let mut dummy = TileArena::new_shared_for_mode(rect, 64, 4, true);
         {
-            let mut backing = SharedGlobalBacking::new(g.as_raw(), rect);
+            let mut lease = g.lease();
+            let mut backing = SharedGlobalBacking::new(&mut lease);
             assert_eq!(backing.owner(&dummy, 0), NONE_U32);
             assert_eq!(backing.owner(&dummy, 255), NONE_U32);
 
@@ -9088,14 +9364,14 @@ mod tests {
         };
 
         let mut global = GlobalNodeArena::new(w, h);
-        let raw = global.as_raw();
+        let (mut left_lease, mut right_lease) = global.lease().split_x(32);
         let left = solve_leaf_tile_shared::<false, false, true>(
             &grid,
             &cfg,
             None,
             left_rect,
             &left_defs,
-            raw,
+            &mut left_lease,
         )
         .expect("left");
         let right = solve_leaf_tile_shared::<false, false, true>(
@@ -9104,7 +9380,7 @@ mod tests {
             None,
             right_rect,
             &right_defs,
-            raw,
+            &mut right_lease,
         )
         .expect("right");
 
@@ -9117,8 +9393,16 @@ mod tests {
         assert!(!right.paused_trees[0].intact);
         assert!(right.paused_trees[0].members.is_empty());
 
-        let mut merged = merge_shared_tiles(left, right, raw, false, ParallelExecutor::SpinPool, 1);
-        let mut backing = SharedGlobalBacking::new(raw, merged.rect);
+        let (mut merged, mut merged_lease) = merge_shared_tiles(
+            left,
+            right,
+            left_lease,
+            right_lease,
+            false,
+            ParallelExecutor::SpinPool,
+            1,
+        );
+        let mut backing = SharedGlobalBacking::new(&mut merged_lease);
         resume_merged_arena_with_backing::<false, false, true, _>(
             &grid,
             None,
@@ -9193,7 +9477,7 @@ mod tests {
         let x_cuts = [0u32, 64, 128];
         let y_cuts = [0u32, 64, 128];
         let mut global = GlobalNodeArena::new(w, h);
-        let root = solve_subtree_shared::<true, false, true>(
+        let (root, _root_lease) = solve_subtree_shared::<true, false, true>(
             &grid,
             &cfg,
             None,
@@ -9205,7 +9489,7 @@ mod tests {
             2,
             0,
             2,
-            global.as_raw(),
+            global.lease(),
             ParallelExecutor::SpinPool,
             3,
         )
@@ -9285,7 +9569,7 @@ mod tests {
         let x_cuts = [0u32, 32, 64];
         let y_cuts = [0u32, 32, 64];
         let mut global = GlobalNodeArena::new(w, h);
-        let mut root = solve_subtree_shared::<false, true, true>(
+        let (mut root, _root_lease) = solve_subtree_shared::<false, true, true>(
             &open_grid,
             &cfg,
             None,
@@ -9297,11 +9581,12 @@ mod tests {
             2,
             0,
             2,
-            global.as_raw(),
+            global.lease(),
             ParallelExecutor::SpinPool,
             3,
         )
         .expect("open solve");
+        let _ = _root_lease;
         drop(global);
 
         root.release_solver_only_buffers(false);
@@ -9370,14 +9655,14 @@ mod tests {
 
         {
             let mut global = GlobalNodeArena::new(w, h);
-            let raw = global.as_raw();
+            let (mut left_lease, mut right_lease) = global.lease().split_x(32);
             let left = solve_leaf_tile_shared::<false, false, true>(
                 &grid,
                 &cfg,
                 None,
                 left_rect,
                 &[4 * w + 4, 4 * w + 5, 16 * w + 10, 16 * w + 11],
-                raw,
+                &mut left_lease,
             )
             .expect("left");
             let right = solve_leaf_tile_shared::<false, false, true>(
@@ -9386,12 +9671,20 @@ mod tests {
                 None,
                 right_rect,
                 &[8 * w + 40, 8 * w + 41, 20 * w + 50, 20 * w + 51],
-                raw,
+                &mut right_lease,
             )
             .expect("right");
             assert!(left.paused_trees.is_empty());
             assert!(right.paused_trees.is_empty());
-            let merged = merge_shared_tiles(left, right, raw, false, ParallelExecutor::SpinPool, 1);
+            let (merged, _merged_lease) = merge_shared_tiles(
+                left,
+                right,
+                left_lease,
+                right_lease,
+                false,
+                ParallelExecutor::SpinPool,
+                1,
+            );
             assert!(merged.paused_trees.is_empty());
             assert!(merged.tree_slot.is_empty());
             assert_eq!(merged.tree_slot.capacity(), 0);
@@ -9400,14 +9693,14 @@ mod tests {
 
         {
             let mut global = GlobalNodeArena::new(w, h);
-            let raw = global.as_raw();
+            let (mut left_lease, mut right_lease) = global.lease().split_x(32);
             let left = solve_leaf_tile_shared::<false, false, true>(
                 &grid,
                 &cfg,
                 None,
                 left_rect,
                 &[12 * w + 31],
-                raw,
+                &mut left_lease,
             )
             .expect("left paused");
             let right = solve_leaf_tile_shared::<false, false, true>(
@@ -9416,10 +9709,18 @@ mod tests {
                 None,
                 right_rect,
                 &[12 * w + 32],
-                raw,
+                &mut right_lease,
             )
             .expect("right paused");
-            let merged = merge_shared_tiles(left, right, raw, false, ParallelExecutor::SpinPool, 1);
+            let (merged, _merged_lease) = merge_shared_tiles(
+                left,
+                right,
+                left_lease,
+                right_lease,
+                false,
+                ParallelExecutor::SpinPool,
+                1,
+            );
             assert_eq!(merged.paused_trees.len(), 2);
             assert!(merged.tree_slot.len() >= merged.state.len());
             assert!(merged.tree_slot.iter().all(|&x| x == NO_TREE_SLOT));
@@ -9554,9 +9855,11 @@ mod tests {
         let defects_u32 = [8u32, 8 * w + 40, 8 * w + 42, (h - 1) * w + 8];
         let defects: Vec<NodeId> = defects_u32.iter().copied().map(NodeId).collect();
         let mut global = GlobalNodeArena::new(w, h);
-        let raw = global.as_raw();
+        let (top_l, bot_l) = global.lease().split_y(32);
+        let (mut l0, mut l1) = top_l.split_x(32);
+        let (mut l2, mut l3) = bot_l.split_x(32);
 
-        let t0 = solve_leaf_tile_shared::<true, false, true>(&grid, &cfg, None, r0, &[8], raw)
+        let t0 = solve_leaf_tile_shared::<true, false, true>(&grid, &cfg, None, r0, &[8], &mut l0)
             .expect("t0");
         assert_eq!(t0.paused_trees.len(), 1);
         assert_eq!(t0.paused_trees[0].blocking_seam_mask, SEAM_TOP);
@@ -9567,16 +9870,17 @@ mod tests {
             None,
             r1,
             &[8 * w + 40, 8 * w + 42],
-            raw,
+            &mut l1,
         )
         .expect("t1");
         assert!(t1.paused_trees.is_empty());
 
-        let mut top = merge_shared_tiles(t0, t1, raw, true, ParallelExecutor::SpinPool, 1);
+        let (mut top, mut top_lease) =
+            merge_shared_tiles(t0, t1, l0, l1, true, ParallelExecutor::SpinPool, 1);
         assert_eq!(top.paused_trees.len(), 1);
         assert_eq!(top.paused_trees[0].blocking_seam_mask, SEAM_TOP);
 
-        let mut backing_top = SharedGlobalBacking::new(raw, top.rect);
+        let mut backing_top = SharedGlobalBacking::new(&mut top_lease);
         resume_merged_arena_with_backing::<true, false, true, _>(
             &grid,
             None,
@@ -9594,17 +9898,18 @@ mod tests {
             None,
             r2,
             &[(h - 1) * w + 8],
-            raw,
+            &mut l2,
         )
         .expect("t2");
         assert_eq!(t2.paused_trees.len(), 1);
         assert_eq!(t2.paused_trees[0].blocking_seam_mask, SEAM_BOTTOM);
-        let t3 = solve_leaf_tile_shared::<true, false, true>(&grid, &cfg, None, r3, &[], raw)
+        let t3 = solve_leaf_tile_shared::<true, false, true>(&grid, &cfg, None, r3, &[], &mut l3)
             .expect("t3");
-        let mut bot = merge_shared_tiles(t2, t3, raw, true, ParallelExecutor::SpinPool, 1);
+        let (mut bot, mut bot_lease) =
+            merge_shared_tiles(t2, t3, l2, l3, true, ParallelExecutor::SpinPool, 1);
         assert_eq!(bot.paused_trees.len(), 1);
         assert_eq!(bot.paused_trees[0].blocking_seam_mask, SEAM_BOTTOM);
-        let mut backing_bot = SharedGlobalBacking::new(raw, bot.rect);
+        let mut backing_bot = SharedGlobalBacking::new(&mut bot_lease);
         resume_merged_arena_with_backing::<true, false, true, _>(
             &grid,
             None,
@@ -9615,13 +9920,14 @@ mod tests {
         assert_eq!(bot.paused_trees.len(), 1);
         assert_eq!(bot.paused_trees[0].blocking_seam_mask, SEAM_BOTTOM);
 
-        let mut full = merge_shared_tiles(top, bot, raw, true, ParallelExecutor::SpinPool, 1);
+        let (mut full, mut full_lease) =
+            merge_shared_tiles(top, bot, top_lease, bot_lease, true, ParallelExecutor::SpinPool, 1);
         assert_eq!(full.paused_trees.len(), 2);
         assert!(full
             .paused_trees
             .iter()
             .all(|pt| pt.blocking_seam_mask == SEAM_ALL));
-        let mut backing_full = SharedGlobalBacking::new(raw, full.rect);
+        let mut backing_full = SharedGlobalBacking::new(&mut full_lease);
         resume_merged_arena_with_backing::<true, false, true, _>(
             &grid,
             None,
@@ -9704,7 +10010,9 @@ mod tests {
         let all_defects: Vec<NodeId> = all_defects_u32.iter().copied().map(NodeId).collect();
 
         let mut global = GlobalNodeArena::new(w, h);
-        let raw = global.as_raw();
+        let (top_l, bot_l) = global.lease().split_y(32);
+        let (mut l0, mut l1) = top_l.split_x(32);
+        let (mut l2, mut l3) = bot_l.split_x(32);
 
         let t0 = solve_leaf_tile_shared::<true, false, true>(
             &grid,
@@ -9712,7 +10020,7 @@ mod tests {
             None,
             r0,
             &[a_node, b_node, c_node],
-            raw,
+            &mut l0,
         )
         .expect("t0");
         assert_eq!(t0.paused_trees.len(), 1);
@@ -9721,18 +10029,19 @@ mod tests {
         assert_eq!(t0.paused_trees[0].blocking_seam_mask, SEAM_TOP);
 
         let t1 =
-            solve_leaf_tile_shared::<true, false, true>(&grid, &cfg, None, r1, &[d_node], raw)
+            solve_leaf_tile_shared::<true, false, true>(&grid, &cfg, None, r1, &[d_node], &mut l1)
                 .expect("t1");
         assert_eq!(t1.paused_trees.len(), 1);
         assert_eq!(t1.paused_trees[0].blocking_seam_mask, SEAM_LEFT);
 
-        let mut top = merge_shared_tiles(t0, t1, raw, true, ParallelExecutor::SpinPool, 1);
+        let (mut top, mut top_lease) =
+            merge_shared_tiles(t0, t1, l0, l1, true, ParallelExecutor::SpinPool, 1);
         assert_eq!(top.paused_trees.len(), 2);
         assert_eq!(top.paused_trees[0].blocking_seam_mask, SEAM_TOP);
         assert!(top.paused_trees[0].intact);
         assert_eq!(top.paused_trees[1].blocking_seam_mask, SEAM_ALL);
 
-        let mut backing_top = SharedGlobalBacking::new(raw, top.rect);
+        let mut backing_top = SharedGlobalBacking::new(&mut top_lease);
         resume_merged_arena_with_backing::<true, false, true, _>(
             &grid,
             None,
@@ -9754,16 +10063,16 @@ mod tests {
             "expected active tree to disturb kept outer-seam paused tree via ensure_tree_slot"
         );
 
-        let t2 =
-            solve_leaf_tile_shared::<true, false, true>(&grid, &cfg, None, r2, &[], raw)
-                .expect("t2");
-        let t3 =
-            solve_leaf_tile_shared::<true, false, true>(&grid, &cfg, None, r3, &[], raw)
-                .expect("t3");
-        let bot = merge_shared_tiles(t2, t3, raw, true, ParallelExecutor::SpinPool, 1);
+        let t2 = solve_leaf_tile_shared::<true, false, true>(&grid, &cfg, None, r2, &[], &mut l2)
+            .expect("t2");
+        let t3 = solve_leaf_tile_shared::<true, false, true>(&grid, &cfg, None, r3, &[], &mut l3)
+            .expect("t3");
+        let (bot, bot_lease) =
+            merge_shared_tiles(t2, t3, l2, l3, true, ParallelExecutor::SpinPool, 1);
 
-        let mut full = merge_shared_tiles(top, bot, raw, true, ParallelExecutor::SpinPool, 1);
-        let mut backing_full = SharedGlobalBacking::new(raw, full.rect);
+        let (mut full, mut full_lease) =
+            merge_shared_tiles(top, bot, top_lease, bot_lease, true, ParallelExecutor::SpinPool, 1);
+        let mut backing_full = SharedGlobalBacking::new(&mut full_lease);
         resume_merged_arena_with_backing::<true, false, true, _>(
             &grid,
             None,
@@ -9823,9 +10132,9 @@ mod tests {
         let n_regs = 10_500usize;
         for exec in [ParallelExecutor::SpinPool, ParallelExecutor::Rayon] {
             let mut global_inplace = GlobalNodeArena::new(w, h);
-            let raw_in = global_inplace.as_raw();
+            let mut lease_in = global_inplace.lease();
             let mut arena_in = TileArena::new_shared(rect, 64, n_regs);
-            let mut backing_in = SharedGlobalBacking::new(raw_in, rect);
+            let mut backing_in = SharedGlobalBacking::new(&mut lease_in);
             let mut owned_nodes = Vec::with_capacity(n_regs * 2);
             for i in 0..n_regs {
                 let v0 = (i as u32) * 19;
@@ -9845,16 +10154,17 @@ mod tests {
             assert!(u64::from(arena_in.owned_count) * 4 < u64::from(rect.num_nodes()));
 
             let r_off = 5_000u32;
-            remap_global_nodes_inplace(raw_in, &arena_in, r_off, exec, 3);
+            remap_global_nodes_inplace(&mut lease_in, &arena_in, r_off, exec, 3);
+            let backing_in = SharedGlobalBacking::new(&mut lease_in);
             for &(v, orig_r) in &owned_nodes {
                 assert_eq!(backing_in.owner(&arena_in, v), orig_r + r_off);
                 assert_eq!(backing_in.source_leaf(&arena_in, v), orig_r + r_off);
             }
 
             let mut global_map = GlobalNodeArena::new(w, h);
-            let raw_map = global_map.as_raw();
+            let mut lease_map = global_map.lease();
             let mut arena_map = TileArena::new_shared(rect, 64, n_regs + 2_000);
-            let mut backing_map = SharedGlobalBacking::new(raw_map, rect);
+            let mut backing_map = SharedGlobalBacking::new(&mut lease_map);
             let mut map = Vec::with_capacity(n_regs + 2_000);
             let mut next_id = 7_000u32;
             let mut expected = Vec::with_capacity(n_regs * 2);
@@ -9882,7 +10192,8 @@ mod tests {
             assert!(arena_map.owned_head.len() > 8_192);
             assert!(u64::from(arena_map.owned_count) * 4 < u64::from(rect.num_nodes()));
 
-            remap_global_nodes_with_map(raw_map, &arena_map, &map, exec, 3);
+            remap_global_nodes_with_map(&mut lease_map, &arena_map, &map, exec, 3);
+            let backing_map = SharedGlobalBacking::new(&mut lease_map);
             for &(v, exp_r) in &expected {
                 assert_eq!(backing_map.owner(&arena_map, v), exp_r);
                 assert_eq!(backing_map.source_leaf(&arena_map, v), exp_r);
@@ -9956,14 +10267,14 @@ mod tests {
                 ..SolverConfig::default()
             };
             let mut global_zz = GlobalNodeArena::new(w, h);
-            let raw_zz = global_zz.as_raw();
+            let (mut tl_zz_l, mut tr_zz_l) = global_zz.lease().split_x(w / 2);
             let tl_zz = solve_leaf_tile_shared::<true, false, true>(
                 &grid,
                 &cfg_d1,
                 None,
                 left_rect,
                 &left_zero_dead,
-                raw_zz,
+                &mut tl_zz_l,
             )
             .expect("tl_zz");
             let tr_zz = solve_leaf_tile_shared::<true, false, true>(
@@ -9972,13 +10283,14 @@ mod tests {
                 None,
                 right_rect,
                 &right_zero_dead,
-                raw_zz,
+                &mut tr_zz_l,
             )
             .expect("tr_zz");
             assert_eq!(tl_zz.count_dead_regions(), 0);
             assert_eq!(tr_zz.count_dead_regions(), 0);
             assert!(tl_zz.state.len() >= 32_768 && tr_zz.state.len() >= 32_768);
-            let merged_zz = merge_shared_tiles(tl_zz, tr_zz, raw_zz, true, exec, 3);
+            let (merged_zz, _merged_zz_l) =
+                merge_shared_tiles(tl_zz, tr_zz, tl_zz_l, tr_zz_l, true, exec, 3);
             assert_eq!(merged_zz.count_dead_regions(), 0);
             let (_, w_zz, _) =
                 extract_matching_tiled::<true, true>(&grid, &merged_zz, None).expect("extract");
@@ -9992,14 +10304,14 @@ mod tests {
                 ..SolverConfig::default()
             };
             let mut global_zn = GlobalNodeArena::new(w, h);
-            let raw_zn = global_zn.as_raw();
+            let (mut tl_zn_l, mut tr_zn_l) = global_zn.lease().split_x(w / 2);
             let tl_zn = solve_leaf_tile_shared::<true, false, true>(
                 &grid,
                 &cfg_d1,
                 None,
                 left_rect,
                 &left_zero_dead,
-                raw_zn,
+                &mut tl_zn_l,
             )
             .expect("tl_zn");
             let right_smaller: Vec<u32> = right_defs.iter().copied().take(34_000).collect();
@@ -10009,16 +10321,17 @@ mod tests {
                 None,
                 right_rect,
                 &right_smaller,
-                raw_zn,
+                &mut tr_zn_l,
             )
             .expect("tr_zn");
             assert_eq!(tl_zn.count_dead_regions(), 0);
             assert!(tr_zn.count_dead_regions() > 0);
             assert!(tl_zn.state.len() >= 32_768 && tr_zn.state.len() >= 32_768);
             assert!(tl_zn.state.len() > tr_zn.state.len() - tr_zn.count_dead_regions());
-            let mut merged_zn = merge_shared_tiles(tl_zn, tr_zn, raw_zn, true, exec, 3);
+            let (mut merged_zn, mut merged_zn_l) =
+                merge_shared_tiles(tl_zn, tr_zn, tl_zn_l, tr_zn_l, true, exec, 3);
             assert_eq!(merged_zn.count_dead_regions(), 0);
-            let mut backing_zn = SharedGlobalBacking::new(raw_zn, merged_zn.rect);
+            let mut backing_zn = SharedGlobalBacking::new(&mut merged_zn_l);
             resume_merged_arena_with_backing::<true, false, true, _>(
                 &grid,
                 None,
@@ -10063,14 +10376,14 @@ mod tests {
             };
             for exec in [ParallelExecutor::SpinPool, ParallelExecutor::Rayon] {
                 let mut global = GlobalNodeArena::new(w, h);
-                let raw = global.as_raw();
+                let (mut l_lease, mut r_lease) = global.lease().split_x(w / 2);
                 let t_left = solve_leaf_tile_shared::<true, false, true>(
                     &grid,
                     &cfg,
                     None,
                     left_rect,
                     &left_defs,
-                    raw,
+                    &mut l_lease,
                 )
                 .expect("left");
                 let t_right = solve_leaf_tile_shared::<true, false, true>(
@@ -10079,7 +10392,7 @@ mod tests {
                     None,
                     right_rect,
                     &right_defs,
-                    raw,
+                    &mut r_lease,
                 )
                 .expect("right");
                 assert!(t_left.state.len() >= 32_768);
@@ -10088,8 +10401,9 @@ mod tests {
                     assert!(t_left.count_dead_regions() > 0 && t_right.count_dead_regions() > 0);
                 }
 
-                let mut merged = merge_shared_tiles(t_left, t_right, raw, true, exec, 3);
-                let mut backing = SharedGlobalBacking::new(raw, merged.rect);
+                let (mut merged, mut merged_lease) =
+                    merge_shared_tiles(t_left, t_right, l_lease, r_lease, true, exec, 3);
+                let mut backing = SharedGlobalBacking::new(&mut merged_lease);
                 resume_merged_arena_with_backing::<true, false, true, _>(
                     &grid,
                     None,
@@ -10518,5 +10832,101 @@ mod tests {
         assert_eq!(arena.free_tree_slots.len(), 3);
         assert!(arena.shrink_gen_counter > stale_gen);
         assert_eq!(arena.peak_tree_slots, 4);
+    }
+
+    #[test]
+    fn tiled_extraction_skips_leaves_and_handles_deep_nested_blossoms() {
+        let grid = ImplicitGrid::new(Topology::PlanarGrid2D {
+            width: 32,
+            height: 32,
+            boundary_mode: BoundaryMode::Free,
+        })
+        .expect("grid");
+        let rect = TileRect {
+            x0: 0,
+            x1: 32,
+            y0: 0,
+            y1: 32,
+        };
+        let mut arena = TileArena::new_shared_for_mode(rect, 64, 4, false);
+        arena.num_defects = 4;
+        for i in 0..4u32 {
+            arena.push_region(i, STATE_FROZEN, 2, NONE_U32, NONE_U32);
+        }
+        arena.match_region[0] = 1;
+        arena.match_region[1] = 0;
+        arena.match_region[2] = 3;
+        arena.match_region[3] = 2;
+        let ((pairs, total_w, _), _, max_depth) =
+            extract_matching_tiled_with_stats::<false, false>(&grid, &arena, None)
+                .expect("extract");
+        assert_eq!(pairs.len(), 2);
+        assert_eq!(total_w, 4);
+        assert_eq!(max_depth, 0);
+
+        let depth = 1_024u32;
+        let mut deep = TileArena::new_shared_for_mode(rect, 64, (2 * depth + 2) as usize, false);
+        deep.num_defects = 2 * depth + 2;
+        for i in 0..deep.num_defects {
+            deep.push_region(i, STATE_FROZEN, 1, NONE_U32, NONE_U32);
+        }
+        let mut prev_b = 0u32;
+        for k in 0..depth {
+            let c1 = 2 * k + 1;
+            let c2 = 2 * k + 2;
+            let b = deep.push_region(NONE_U32, STATE_FROZEN, 2, NONE_U32, NONE_U32);
+            let start = deep.blossom_children_pool.len() as u32;
+            deep.blossom_children_pool.extend_from_slice(&[prev_b, c1, c2]);
+            deep.blossom_edges_pool
+                .extend_from_slice(&[(0, 0), (c1, c2), (0, 0)]);
+            let meta_idx = deep.compact_blossom_meta.len() as u32;
+            deep.compact_blossom_meta.push(CompactBlossomMeta {
+                start,
+                len: 3,
+                match_my_leaf: 0,
+            });
+            deep.leaf_node[b as usize] = BLOSSOM_TAG | meta_idx;
+            deep.set_parent_blossom(prev_b, b);
+            deep.set_parent_blossom(c1, b);
+            deep.set_parent_blossom(c2, b);
+            prev_b = b;
+        }
+        let outer_leaf = deep.num_defects - 1;
+        deep.match_region[prev_b as usize] = outer_leaf;
+        deep.set_match_my_leaf(prev_b, 0);
+        deep.match_region[outer_leaf as usize] = prev_b;
+        let ((deep_pairs, deep_w, _), _, deep_depth) =
+            extract_matching_tiled_with_stats::<false, false>(&grid, &deep, None).expect("deep");
+        assert_eq!(deep_pairs.len(), (depth + 1) as usize);
+        let expected_top_w = depth + 1;
+        assert_eq!(deep_w, u64::from(expected_top_w) + u64::from(depth));
+        assert!(deep_depth >= 1);
+    }
+
+    #[test]
+    #[should_panic(expected = "TileLease::reunify requires adjacent rects")]
+    fn tile_lease_reunify_rejects_non_adjacent_rects() {
+        let mut g = GlobalNodeArena::new(16, 16);
+        let (left, right) = g.lease().split_x(8);
+        let (top_left, _bot_left) = left.split_y(8);
+        let (_top_right, bot_right) = right.split_y(8);
+        let _ = TileLease::reunify(top_left, bot_right);
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "sparse ownership cycle or duplicate vertex")]
+    fn debug_verify_sparse_ownership_catches_cycle() {
+        let mut g = GlobalNodeArena::new(16, 16);
+        let mut lease = g.lease();
+        let rect = lease.rect();
+        let mut arena = TileArena::new_shared_for_mode(rect, 64, 2, true);
+        let r = arena.push_region(1, STATE_FROZEN, 1, 1, NONE_U32);
+        let mut backing = SharedGlobalBacking::new(&mut lease);
+        backing.set_owner(&mut arena, 1, r);
+        backing.set_source_leaf(&mut arena, 1, r);
+        backing.set_vert_next(&mut arena, 1, 1);
+        arena.owned_count = 1;
+        debug_verify_sparse_ownership(lease.raw, &arena);
     }
 }
