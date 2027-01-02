@@ -231,10 +231,18 @@ impl<T> CircularBucketQueue<T> {
                 }
             }
         }
-        self.overflow
-            .peek()
-            .map(|entry| entry.0)
-            .filter(|&t| t >= start)
+        if let Some(entry) = self.overflow.peek() {
+            if entry.0 >= start {
+                return Some(entry.0);
+            }
+            return self
+                .overflow
+                .iter()
+                .map(|e| e.0)
+                .filter(|&t| t >= start)
+                .min();
+        }
+        None
     }
 }
 
@@ -348,5 +356,16 @@ mod tests {
         assert_eq!(q.peek_next_time(6), Some(10));
         assert_eq!(q.peek_next_time(10), Some(10));
         assert_eq!(q.peek_next_time(11), None);
+
+        let mut q2 = CircularBucketQueue::new(4);
+        q2.push(5, 50u32);
+        q2.push(10, 100u32);
+        assert_eq!(q2.peek_next_time(0), Some(5));
+        assert_eq!(q2.peek_next_time(5), Some(5));
+        assert_eq!(q2.peek_next_time(6), Some(10));
+        assert_eq!(q2.peek_next_time(10), Some(10));
+        assert_eq!(q2.peek_next_time(11), None);
+        q2.push(7, 70u32);
+        assert_eq!(q2.peek_next_time(6), Some(7));
     }
 }

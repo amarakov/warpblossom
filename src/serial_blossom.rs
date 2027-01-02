@@ -271,13 +271,14 @@ pub(crate) fn solve_serial_inner(
         return Err(WarpError::InvalidDimensions);
     }
     let n_nodes = grid.num_nodes() as usize;
-    if arena.num_nodes < n_nodes
-        || arena.top_owner.len() < n_nodes
-        || arena.owner.len() < n_nodes
-        || arena.source_leaf.len() < n_nodes
-        || arena.vert_next.len() < n_nodes
-        || arena.frozen_excess.len() < n_nodes
-        || arena.defect_region.len() < n_nodes
+    let req_len = arena.num_nodes;
+    if req_len < n_nodes
+        || arena.top_owner.len() < req_len
+        || arena.owner.len() < req_len
+        || arena.source_leaf.len() < req_len
+        || arena.vert_next.len() < req_len
+        || arena.frozen_excess.len() < req_len
+        || arena.defect_region.len() < req_len
     {
         return Err(WarpError::InvalidDimensions);
     }

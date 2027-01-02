@@ -85,6 +85,41 @@ fn solve_serial_rejects_undersized_and_truncated_arena_without_mutation() {
         assert_eq!(arena.num_defects, 5);
         assert_eq!(arena.edge_queue.len(), 1);
     }
+
+    let big_grid = ImplicitGrid::new(Topology::PlanarGrid2D {
+        width: 5,
+        height: 2,
+        boundary_mode: BoundaryMode::Free,
+    })
+    .expect("big grid");
+    let small_grid = ImplicitGrid::new(Topology::PlanarGrid2D {
+        width: 2,
+        height: 2,
+        boundary_mode: BoundaryMode::Free,
+    })
+    .expect("small grid");
+    let mut dirty = SolverArena::new(10, cfg.bucket_queue_radix);
+    let _ = solve_serial(
+        &big_grid,
+        WeightMode::UnitWeight,
+        &cfg,
+        &mut dirty,
+        &[NodeId(0), NodeId(9)],
+        None,
+        false,
+    )
+    .expect("big solve");
+    dirty.owner.truncate(4);
+    let res_dirty = solve_serial(
+        &small_grid,
+        WeightMode::UnitWeight,
+        &cfg,
+        &mut dirty,
+        &[NodeId(0), NodeId(1)],
+        None,
+        false,
+    );
+    assert_eq!(res_dirty, Err(WarpError::InvalidDimensions));
 }
 
 #[test]
@@ -219,6 +254,48 @@ fn chained_torus_window_warm_preserves_nonzero_placement_and_retention() {
     });
     assert_eq!(
         solver.re_solve_window(&bad_origin, p2, &defects2, None).unwrap_err(),
+        WarpError::TopologyMismatch
+    );
+    let bad_new_origin = WindowPlacement {
+        torus_width: w,
+        torus_height: h,
+        origin_x: w,
+        origin_y: 0,
+    };
+    assert_eq!(
+        solver
+            .re_solve_window(&warm1, bad_new_origin, &defects2, None)
+            .unwrap_err(),
+        WarpError::TopologyMismatch
+    );
+    assert_eq!(
+        solver
+            .re_solve_incremental(&bad_origin, &defects2, None)
+            .unwrap_err(),
+        WarpError::TopologyMismatch
+    );
+
+    let planar_topo = Topology::PlanarGrid2D {
+        width: 8,
+        height: 8,
+        boundary_mode: BoundaryMode::Free,
+    };
+    let mut planar_solver =
+        WarpBlossomSolver::new(planar_topo, WeightMode::UnitWeight, cfg).expect("planar solver");
+    let (_, planar_warm) = planar_solver
+        .solve_with_warm_state(&[NodeId(0), NodeId(1)], None)
+        .expect("planar seed");
+    let bad_planar_old = planar_warm.clone().with_placement(WindowPlacement {
+        torus_width: 12,
+        torus_height: 12,
+        origin_x: 12,
+        origin_y: 0,
+    });
+    let good_planar_new = WindowPlacement::from_origin(12, 12, 0, 0);
+    assert_eq!(
+        planar_solver
+            .re_solve_window(&bad_planar_old, good_planar_new, &[NodeId(0), NodeId(1)], None)
+            .unwrap_err(),
         WarpError::TopologyMismatch
     );
 }

@@ -892,6 +892,8 @@ pub(crate) fn solve_incremental_warm(
         || placement.torus_height == 0
         || new_dims.0 > placement.torus_width
         || new_dims.1 > placement.torus_height
+        || placement.origin_x >= placement.torus_width
+        || placement.origin_y >= placement.torus_height
     {
         return Err(WarpError::TopologyMismatch);
     }
@@ -939,6 +941,8 @@ pub(crate) fn solve_window_warm(
         || new_placement.torus_height == 0
         || new_w > new_placement.torus_width
         || new_h > new_placement.torus_height
+        || new_placement.origin_x >= new_placement.torus_width
+        || new_placement.origin_y >= new_placement.torus_height
     {
         return Err(WarpError::TopologyMismatch);
     }
@@ -972,6 +976,8 @@ pub(crate) fn solve_window_warm(
                 || p.torus_height != new_placement.torus_height
                 || width > p.torus_width
                 || height > p.torus_height
+                || p.origin_x >= p.torus_width
+                || p.origin_y >= p.torus_height
             {
                 return Err(WarpError::TopologyMismatch);
             }
