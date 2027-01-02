@@ -151,7 +151,8 @@ fn find_kept_top_and_total_radius(
 impl WarmArenaSnapshot {
     #[inline]
     fn is_blossom(&self, r: usize) -> bool {
-        (self.leaf_node[r] & BLOSSOM_TAG) != 0
+        let tag = self.leaf_node[r];
+        tag != NONE_U32 && (tag & BLOSSOM_TAG) != 0
     }
 
     #[inline]
@@ -948,7 +949,19 @@ pub(crate) fn solve_window_warm(
     }
 
     let old_placement = match (warm_state.topology, warm_state.placement) {
-        (Topology::TorusGrid2D { width, height }, _) => {
+        (Topology::TorusGrid2D { width, height }, Some(p)) => {
+            if width != new_placement.torus_width
+                || height != new_placement.torus_height
+                || p.torus_width != width
+                || p.torus_height != height
+                || p.origin_x >= width
+                || p.origin_y >= height
+            {
+                return Err(WarpError::TopologyMismatch);
+            }
+            p
+        }
+        (Topology::TorusGrid2D { width, height }, None) => {
             if width != new_placement.torus_width || height != new_placement.torus_height {
                 return Err(WarpError::TopologyMismatch);
             }
@@ -1178,11 +1191,13 @@ fn solve_mapped_warm_typed<
         return Ok((sol, next_warm, cert));
     }
 
-    let mut new_defect_mask = vec![0u64; n_new_usize.div_ceil(64)];
     for &d in new_defects {
         if d.0 >= n_new {
             return Err(WarpError::OutOfBoundsNode);
         }
+    }
+    let mut new_defect_mask = vec![0u64; n_new_usize.div_ceil(64)];
+    for &d in new_defects {
         let di = d.0 as usize;
         let word = di >> 6;
         let bit = 1u64 << (di & 63);
@@ -4047,5 +4062,37 @@ mod tests {
         assert_eq!(peel[0], 1);
         assert_eq!(peel[3], 1);
         assert_eq!(peel[4], 1);
+    }
+
+    #[test]
+    fn warm_snapshot_is_blossom_and_is_leaf_reject_dead_none_u32_region() {
+        let snap = WarmArenaSnapshot {
+            width: 4,
+            height: 4,
+            num_defects: 1,
+            owner: vec![NONE_U32; 16],
+            source_leaf: vec![0; 16],
+            vert_next: vec![NONE_U32; 16],
+            frozen_excess: vec![0; 16],
+            defect_region: vec![NONE_U32; 16],
+            leaf_node: vec![0, BLOSSOM_TAG, BLOSSOM_TAG | 5, NONE_U32],
+            parent_blossom: vec![NONE_U32; 4],
+            state: vec![STATE_FROZEN, STATE_FROZEN, STATE_FROZEN, STATE_DEAD],
+            radius_offset: vec![0; 4],
+            owned_head: vec![NONE_U32; 4],
+            match_region: vec![NONE_U32; 4],
+            compact_blossom_meta: Vec::new(),
+            blossom_children_pool: Vec::new(),
+            blossom_edges_pool: Vec::new(),
+            edge_weights: None,
+        };
+        assert!(snap.is_leaf(0));
+        assert!(!snap.is_blossom(0));
+        assert!(!snap.is_leaf(1));
+        assert!(snap.is_blossom(1));
+        assert!(!snap.is_leaf(2));
+        assert!(snap.is_blossom(2));
+        assert!(!snap.is_leaf(3));
+        assert!(!snap.is_blossom(3));
     }
 }

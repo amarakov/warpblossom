@@ -1119,7 +1119,8 @@ impl TileArena {
 
     #[inline]
     pub(crate) fn is_blossom(&self, r: u32) -> bool {
-        (self.leaf_node[r as usize] & BLOSSOM_TAG) != 0
+        let tag = self.leaf_node[r as usize];
+        tag != NONE_U32 && (tag & BLOSSOM_TAG) != 0
     }
 
     #[inline]
@@ -8325,7 +8326,7 @@ pub(crate) fn build_dual_certificate_tiled(
     let mut node_duals_2x = vec![0i32; num_nodes];
     let n_regions = arena.state.len();
     for r in 0..n_regions {
-        if !arena.is_blossom(r as u32) {
+        if arena.state[r] != STATE_DEAD && !arena.is_blossom(r as u32) {
             let leaf = arena.leaf_node[r];
             node_duals_2x[leaf as usize] = arena.radius_offset[r];
         }
@@ -10991,5 +10992,25 @@ mod tests {
             arena_dead.repair_dead_uf_parents::<false>(),
             Err(WarpError::WeightOverflow)
         );
+    }
+
+    #[test]
+    fn tile_arena_is_blossom_rejects_dead_none_u32_region() {
+        let rect = TileRect {
+            x0: 0,
+            x1: 8,
+            y0: 0,
+            y1: 8,
+        };
+        let mut arena = TileArena::new_shared_for_mode(rect, 64, 4, false);
+        let leaf = arena.push_region(0, STATE_FROZEN, 0, 0, NONE_U32);
+        let blossom = arena.push_region(BLOSSOM_TAG, STATE_FROZEN, 0, NONE_U32, NONE_U32);
+        let blossom_nonzero =
+            arena.push_region(BLOSSOM_TAG | 7, STATE_FROZEN, 0, NONE_U32, NONE_U32);
+        let dead = arena.push_region(NONE_U32, STATE_DEAD, 0, NONE_U32, NONE_U32);
+        assert!(!arena.is_blossom(leaf));
+        assert!(arena.is_blossom(blossom));
+        assert!(arena.is_blossom(blossom_nonzero));
+        assert!(!arena.is_blossom(dead));
     }
 }

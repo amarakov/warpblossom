@@ -163,8 +163,34 @@ impl<T> CircularBucketQueue<T> {
     }
 
     pub fn advance_to(&mut self, new_time: i32) {
-        if new_time <= self.current_time {
+        assert!(
+            new_time >= self.current_time,
+            "bucket queue time moved backward"
+        );
+        if new_time == self.current_time {
             return;
+        }
+        if self.ring_count > 0 {
+            let delta = i64::from(new_time) - i64::from(self.current_time);
+            let radix = i64::from(self.radix);
+            if delta >= radix {
+                panic!("bucket queue advanced past undrained entry");
+            }
+            let steps = delta as usize;
+            let base = self.current_time as usize;
+            for dt in 0..steps {
+                let slot = base.wrapping_add(dt) & self.mask;
+                assert!(
+                    self.ring[slot].is_empty(),
+                    "bucket queue advanced past undrained entry"
+                );
+            }
+        }
+        if let Some(entry) = self.overflow.peek() {
+            assert!(
+                entry.0 >= new_time,
+                "bucket queue advanced past undrained overflow entry"
+            );
         }
         self.current_time = new_time;
         if !self.overflow.is_empty() {
@@ -191,10 +217,12 @@ impl<T> CircularBucketQueue<T> {
         if self.count == 0 {
             return None;
         }
-        if self.ring_count > 0 {
-            let max_scan = self.radix;
+        let start = from_time.max(self.current_time);
+        let window_end = i64::from(self.current_time) + i64::from(self.radix);
+        if self.ring_count > 0 && i64::from(start) < window_end {
+            let max_scan = (window_end - i64::from(start)) as i32;
             for dt in 0..max_scan {
-                if let Some(t) = from_time.checked_add(dt) {
+                if let Some(t) = start.checked_add(dt) {
                     if !self.ring[(t as usize) & self.mask].is_empty() {
                         return Some(t);
                     }
@@ -203,7 +231,10 @@ impl<T> CircularBucketQueue<T> {
                 }
             }
         }
-        self.overflow.peek().map(|entry| entry.0)
+        self.overflow
+            .peek()
+            .map(|entry| entry.0)
+            .filter(|&t| t >= start)
     }
 }
 
@@ -241,5 +272,81 @@ mod tests {
         let mut q = CircularBucketQueue::new(4);
         q.advance_to(3);
         q.push(2, 7u32);
+    }
+
+    #[test]
+    #[should_panic(expected = "bucket queue time moved backward")]
+    fn bucket_queue_rejects_advance_backward() {
+        let mut q = CircularBucketQueue::<u32>::new(4);
+        q.advance_to(3);
+        q.advance_to(2);
+    }
+
+    #[test]
+    #[should_panic(expected = "bucket queue advanced past undrained entry")]
+    fn bucket_queue_rejects_advance_past_undrained_ring_entry() {
+        let mut q = CircularBucketQueue::new(4);
+        q.push(1, 42u32);
+        q.advance_to(2);
+    }
+
+    #[test]
+    #[should_panic(expected = "bucket queue advanced past undrained entry")]
+    fn bucket_queue_rejects_advance_by_full_radix_with_ring_entry() {
+        let mut q = CircularBucketQueue::new(4);
+        q.push(1, 42u32);
+        q.advance_to(5);
+    }
+
+    #[test]
+    #[should_panic(expected = "bucket queue advanced past undrained overflow entry")]
+    fn bucket_queue_rejects_advance_past_undrained_overflow_entry() {
+        let mut q = CircularBucketQueue::new(4);
+        q.push(5, 55u32);
+        q.advance_to(6);
+    }
+
+    #[test]
+    fn bucket_queue_advance_panic_leaves_state_unchanged() {
+        let mut q = CircularBucketQueue::new(4);
+        q.push(1, 42u32);
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            q.advance_to(2);
+        }));
+        assert!(res.is_err());
+        assert!(q.has_at(1));
+        assert!(!q.has_at(5));
+        assert_eq!(q.pop_at(1), Some(42));
+        assert!(q.is_empty());
+        q.advance_to(2);
+    }
+
+    #[test]
+    fn bucket_queue_peek_next_time_prevents_aliasing() {
+        let mut q = CircularBucketQueue::new(4);
+        q.push(1, 42u32);
+        assert_eq!(q.peek_next_time(i32::MIN), Some(1));
+        assert_eq!(q.peek_next_time(0), Some(1));
+        assert_eq!(q.peek_next_time(1), Some(1));
+        assert_eq!(q.peek_next_time(2), None);
+        assert_eq!(q.peek_next_time(4), None);
+        assert_eq!(q.peek_next_time(6), None);
+        assert_eq!(q.pop_at(1), Some(42));
+
+        q.push(5, 55u32);
+        q.advance_to(2);
+        assert_eq!(q.peek_next_time(0), Some(5));
+        assert_eq!(q.peek_next_time(1), Some(5));
+        assert_eq!(q.peek_next_time(2), Some(5));
+        assert_eq!(q.peek_next_time(5), Some(5));
+        assert_eq!(q.peek_next_time(6), None);
+        assert_eq!(q.pop_at(5), Some(55));
+        assert!(q.is_empty());
+
+        q.push(10, 99u32);
+        assert_eq!(q.peek_next_time(0), Some(10));
+        assert_eq!(q.peek_next_time(6), Some(10));
+        assert_eq!(q.peek_next_time(10), Some(10));
+        assert_eq!(q.peek_next_time(11), None);
     }
 }
